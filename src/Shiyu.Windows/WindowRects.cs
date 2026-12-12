@@ -36,6 +36,17 @@ public static class WindowRects
         => NativeMethods.MoveWindow(handle, x, y, width, height, repaint: true);
 
     /// <summary>
+    /// 图片缩放时整幅内容都要重画。保留窗口层级和焦点，丢掉旧客户区像素，
+    /// 让 WPF 在下一次合成时绘制新尺寸，不用 MoveWindow 立即同步重绘。
+    /// </summary>
+    public static void ResizeLayered(IntPtr handle, int x, int y, int width, int height)
+    {
+        const uint noZOrder = 0x0004, noCopyBits = 0x0100;
+        NativeMethods.SetWindowPos(handle, IntPtr.Zero, x, y, width, height,
+            NativeMethods.SwpNoActivate | noZOrder | noCopyBits);
+    }
+
+    /// <summary>
     /// Enters the system's caption-drag loop and returns when it ends (the
     /// button comes back up). Callers tell a click from a drag by comparing
     /// the rectangle before and after: this HTCAPTION route instead of WPF's

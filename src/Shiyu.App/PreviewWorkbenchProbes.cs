@@ -17,7 +17,7 @@ namespace Shiyu.App;
 /// preview-churn 的管理窗编排（用户实录 2026-10-20：预览弹窗新旧内容叠显、跨条串台、图片
 /// 缩放卡顿——测试方案的复现与测量段）。判断在应用里做完，日志只收 ASCII；不碰真剪贴板：
 /// 动作矩阵里只点 save-as-new（只写探针自己的库）与 copy-image（对没有原图文件的条目
-/// 是无操作）。唯一动真光标的是 preview-anchor（脚本侧有 Test-UserPresent 守卫）。
+/// 是无操作）。工作台拖动、锚点和缩放测试会移动光标，脚本侧有 Test-UserPresent 守卫。
 /// </summary>
 internal partial class BarWindow
 {
@@ -559,8 +559,12 @@ internal partial class BarWindow
         var scale2 = preview.ProbeScale;
         var u2 = preview.ProbeLocalUnderCursor;
         var drift = ProbeDistance(u1, u2);
+        // 同一落点连续缩回适应档：从框内平移过渡到收紧外框，落点不能随收框跳走。
+        for (var tick = 0; tick < 8; tick++) preview.ProbeWheel(-120);
+        await Task.Delay(250);
+        var shrinkDrift = ProbeDistance(u2, preview.ProbeLocalUnderCursor);
         log.AppendLine(FormattableString.Invariant(
-            $"anchor|scale1={scale1:F6}|u1={u1}|originBeforePan={originBeforePan}|originAfterPan={originAfterPan}|overflow={overflow:F4}|start={start}|end={end}|scale2={scale2:F6}|u2={u2}|drift={drift:F3}"));
+            $"anchor|scale1={scale1:F6}|u1={u1}|originBeforePan={originBeforePan}|originAfterPan={originAfterPan}|overflow={overflow:F4}|start={start}|end={end}|scale2={scale2:F6}|u2={u2}|drift={drift:F3}|shrinkDrift={shrinkDrift:F3}|fit={preview.ProbeScale:F6}|settled={preview.ProbeOverflow:F6}"));
         await ClosePreviewAsync();
         return log.ToString();
     }
@@ -734,7 +738,8 @@ internal partial class BarWindow
         log.AppendLine("zoomcost|img=" + label + "|" + preview.ProbeZoomCosts());
 
         // 放大后换上原图全部像素（用户反馈 2026-10-22：放大越看越糊）：等后台解码落位。
-        for (var waited = 0; waited < 60 && preview.ProbeSourcePixels == fitPixels; waited++)
+        var sourcePixels = $"{card.PixelWidth}x{card.PixelHeight}";
+        for (var waited = 0; waited < 60 && preview.ProbeSourcePixels != sourcePixels; waited++)
         {
             await Task.Delay(50);
         }
@@ -774,6 +779,9 @@ internal partial class BarWindow
 
         await Task.Delay(150);
         Emit("wind", watch, latFrom, gapFrom, busyFrom);
+        var downPixels = preview.ProbeDisplayedPixels();
+        log.AppendLine(FormattableString.Invariant(
+            $"windcost|img={label}|displayLong={Math.Max(downPixels.Width, downPixels.Height):F1}|expectedLong={64 * VisualTreeHelper.GetDpi(preview).DpiScaleX:F1}|overflow={preview.ProbeOverflow:F5}|{preview.ProbeZoomCosts()}"));
         log.AppendLine(FormattableString.Invariant(
             $"clamps|img={label}|scaleAfterUp={scaleAfterUp:F6}|scaleAfterDown={preview.ProbeScale:F6}|origin={preview.ProbeOrigin}"));
 

@@ -477,7 +477,8 @@ internal partial class PreviewWindow : Window
 
     // 图片的缩放状态（用户需求 2026-10-28，算术在 PreviewImageZoom）：_zoom 是显示尺寸 ÷ 原图一比一的尺寸，
     // _natural 是一比一时的 DIP 尺寸，_fitZoom 是打开时塞进面板的那一档。屏幕装得下时框贴着图、弹窗跟着变；
-    // 装不下时框停在上限，_overflow（≥ 1）是框内还要放大的倍数，_imageOrigin 是框内平移。
+    // 装不下时框停在上限，_overflow 是框内倍率，_imageOrigin 是框内平移。
+    // 只有快速缩小、等外框跟上时，框内倍率才会短暂小于 1。
     private double _zoom = 1;
     private double _fitZoom = 1;
     private (double Width, double Height) _natural;
@@ -659,7 +660,7 @@ internal partial class PreviewWindow : Window
     /// 缩放到 <paramref name="zoom"/>：光标下（<paramref name="anchor"/>，图片内容坐标；null = 框中心）那一点的
     /// 图像位置不动。框贴着图时挪窗口来保持，框停在上限后改框内平移。窗口最后收进工作区。
     /// </summary>
-    private void SetZoom(double zoom, Point? anchor)
+    private void SetZoom(double zoom, Point? anchor, bool deferShrink = false)
     {
         if (_natural.Width <= 0 || _natural.Height <= 0)
         {
@@ -679,6 +680,19 @@ internal partial class PreviewWindow : Window
         var (fx, fy) = (p.X / oldWidth, p.Y / oldHeight);
         var (qx, qy) = (_imageOrigin.X + _overflow * p.X, _imageOrigin.Y + _overflow * p.Y);
         var (shownWidth, shownHeight) = (boxWidth * overflow, boxHeight * overflow);
+
+        // 分层窗口每次改尺寸都要重建绘制表面。连续缩小时先在现有表面上
+        // 按光标位置缩图，停手后一次收紧外框；放大仍立即扩窗，不能裁掉新内容。
+        if (deferShrink && overflow == 1 && boxWidth < oldWidth && boxHeight < oldHeight)
+        {
+            _zoom = zoom;
+            _overflow = Math.Min(boxWidth / oldWidth, boxHeight / oldHeight);
+            _imageOrigin = new Point(
+                Math.Clamp(qx - p.X * _overflow, 0, oldWidth * (1 - _overflow)),
+                Math.Clamp(qy - p.Y * _overflow, 0, oldHeight * (1 - _overflow)));
+            ApplyImageTransform();
+            return;
+        }
 
         double shiftX = 0, shiftY = 0;
         if (overflow <= 1.001)
@@ -732,7 +746,7 @@ internal partial class PreviewWindow : Window
         top = Math.Clamp(top, _workArea.Top, Math.Max(_workArea.Top, _workArea.Bottom - heightPx));
         if (left != old.Left || top != old.Top || widthPx != old.Width || heightPx != old.Height)
         {
-            WindowRects.Move(handle, left, top, widthPx, heightPx);
+            WindowRects.ResizeLayered(handle, left, top, widthPx, heightPx);
         }
     }
 
@@ -873,7 +887,7 @@ internal partial class PreviewWindow : Window
         var position = _square ? (Point?)null : LiveDrag.PositionIn(ImageHost, e);
         _pendingWheel = (zoom, position);
 
-        // 一次 MoveWindow 可能耗去一整帧。允许同一帧内多格滚轮累积倍率，
+        // 一次调整尺寸可能耗去一整帧。允许同一帧内多格滚轮累积倍率，
         // 始终按第一次输入定时，不能让连续滚动把最后一次绘制无限推后。
         if (_wheelFrame is null)
         {
@@ -881,13 +895,18 @@ internal partial class PreviewWindow : Window
             {
                 Interval = TimeSpan.FromMilliseconds(16),
             };
-            _wheelFrame.Tick += (_, _) => FlushWheel();
+            _wheelFrame.Tick += (_, _) =>
+            {
+                if (_pendingWheel is null && _overflow < 1 && Environment.TickCount64 < _shrinkAfter) return;
+                FlushWheel(deferShrink: true);
+            };
         }
         if (!_wheelFrame.IsEnabled) _wheelFrame.Start();
     }
 
     private (double Zoom, Point? Anchor)? _pendingWheel;
     private System.Windows.Threading.DispatcherTimer? _wheelFrame;
+    private long _shrinkAfter;
 
     private void CancelWheel()
     {
@@ -895,11 +914,17 @@ internal partial class PreviewWindow : Window
         _pendingWheel = null;
     }
 
-    private void FlushWheel()
+    private void FlushWheel(bool deferShrink = false)
     {
-        if (_pendingWheel is not { } target) return;
+        var pending = _pendingWheel;
         CancelWheel();
-        if (!IsVisible || !_square && target.Zoom == _zoom) return;
+        if (!IsVisible) return;
+        if (pending is not { } target || (!_square && target.Zoom == _zoom))
+        {
+            if (_overflow < 1) SetZoom(_zoom, anchor: null);
+            return;
+        }
+        var wasSquare = _square;
         LeaveSquare();
 
         // 滚着的时候用 Linear 重采样，停手一拍再换回 HighQuality：框贴着图时每一格都要按新尺寸把整张原图重滤一遍。
@@ -907,7 +932,14 @@ internal partial class PreviewWindow : Window
         _zoomSettle ??= NewZoomSettle();
         _zoomSettle.Stop();
         _zoomSettle.Start();
-        SetZoom(target.Zoom, target.Anchor);
+        SetZoom(target.Zoom, target.Anchor, deferShrink && !wasSquare);
+        if (_overflow < 1)
+        {
+            // 复用同一计时器。换卡和关窗的 CancelWheel 同时取消这次收框；
+            // 鼠标按下则同步收框，拖动按最终几何计算。
+            _shrinkAfter = Environment.TickCount64 + 40;
+            _wheelFrame!.Start();
+        }
     }
 
     private const int ZoomSettleMs = 150;

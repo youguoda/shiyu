@@ -64,7 +64,7 @@ foreach ($line in Get-Content $log -Encoding UTF8) {
             CountSent = [int]$Matches[3]; Max = $Matches[4]; P95 = $Matches[5]
         }
     }
-    if ($line -match '^(zoom|pan|panMoved|wind)\|img=(\w+)\|(.*)$') {
+    if ($line -match '^(zoom|pan|panMoved|wind|windcost)\|img=(\w+)\|(.*)$') {
         $fields = @{}
         foreach ($pair in $Matches[3].Split('|')) {
             $kv = $pair.Split('=', 2)
@@ -150,6 +150,11 @@ foreach ($size in 'large', 'small') {
     $wind = Get-Segment "wind:$size"
     $ok = Test-Bounds $wind
     Add-Check "perf:preview-zoom-out-$size" $(if ($ok) { 'PASS' } else { 'FAIL' }) (Describe $wind)
+    $final = Get-Line "windcost:$size"
+    $displayed = ConvertTo-InvariantDouble (Field $final 'displayLong' '-1')
+    $expected = ConvertTo-InvariantDouble (Field $final 'expectedLong' '-1')
+    $ok = ($expected -gt 0) -and ([math]::Abs($displayed - $expected) -le 2) -and ((Field $final 'overflow' '?') -eq '1.00000')
+    Add-Check "flow:preview-zoom-settled-$size" $(if ($ok) { 'PASS' } else { 'FAIL' }) "final long edge $displayed px (expected $expected), scale=$(Field $final 'overflow' '?'), layouts=$(Field $final 'n' '?')"
     foreach ($delta in 120, -120) {
         $ticks = if ($delta -gt 0) { 120 } else { 40 }
         $wheel = Get-Line "wheel:${size}:$delta"

@@ -5,7 +5,8 @@
 # The DEBUG command "preview-anchor" pins the seeded 800x500 image, waits for
 # the original, zooms 4 ticks at the image centre, pans (40, 20), then zooms 4
 # more ticks with the cursor parked on the SAME screen pixel. The image point
-# under that pixel is read before and after: drift = |u1 - u2|.
+# under that pixel is read before and after: drift = |u1 - u2|. A burst of
+# eight ticks back to fit must preserve the same point as the window shrinks.
 #
 # This probe moves the REAL cursor onto the probe's own preview window, so it
 # stands down (SKIP) whenever someone is at the machine.
@@ -105,7 +106,10 @@ $ok = ($overflow -gt 1.001) -and ($originStart -ne '?') -and ($originPan -ne '?'
 Add-Check 'flow:anchor-pan-moves-origin' $(if ($ok) { 'PASS' } else { 'FAIL' }) "pan origin $originStart -> $originPan (overflow $overflow), zoom continued: $scale1 -> $scale2 (expected $expectedScale2)"
 
 $drift = ConvertTo-InvariantDouble (Field $anchor 'drift' '-1')
-$ok = ($drift -ge 0) -and ($drift -le 2.0)
-Add-Check 'defect:preview-anchor-drift' $(if ($ok) { 'PASS' } else { 'FAIL' }) "image point under the fixed cursor moved: $drift DIP (u1=$(Field $anchor 'u1' '?') u2=$(Field $anchor 'u2' '?'))"
+$shrink = ConvertTo-InvariantDouble (Field $anchor 'shrinkDrift' '-1')
+$fit = ConvertTo-InvariantDouble (Field $anchor 'fit' '-1')
+$settled = ConvertTo-InvariantDouble (Field $anchor 'settled' '-1')
+$ok = ($drift -ge 0) -and ($drift -le 2.0) -and ($shrink -ge 0) -and ($shrink -le 2.0) -and ($fit -eq 1) -and ($settled -eq 1)
+Add-Check 'defect:preview-anchor-drift' $(if ($ok) { 'PASS' } else { 'FAIL' }) "fixed cursor drift: zoom in $drift DIP, back to fit $shrink DIP (fit=$fit, settled=$settled)"
 
 return $script:Checks
