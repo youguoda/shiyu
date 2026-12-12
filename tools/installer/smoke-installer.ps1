@@ -57,6 +57,24 @@ $p = Start-Process -FilePath $Setup -Wait -PassThru -ArgumentList @(
 Check "setup exits 0 (got $($p.ExitCode))" ($p.ExitCode -eq 0)
 Check 'Shiyu.App.exe is in the chosen folder' (Test-Path (Join-Path $dir 'Shiyu.App.exe'))
 Check 'the uninstaller is there' (Test-Path (Join-Path $dir 'unins000.exe'))
+
+# A developer SDK on the runner must not mask a missing or stale bundled runtime.
+. (Join-Path $PSScriptRoot '..\build-paths.ps1')
+$tfm = Get-ShiyuFramework Core
+$config = Join-Path $dir 'Shiyu.App.runtimeconfig.json'
+$options = $null
+if (Test-Path $config) {
+    $options = (Get-Content -Raw -LiteralPath $config | ConvertFrom-Json).runtimeOptions
+}
+Check "installed runtime target is $tfm" ($options.tfm -eq $tfm)
+foreach ($framework in 'Microsoft.NETCore.App', 'Microsoft.WindowsDesktop.App') {
+    $included = @($options.includedFrameworks | Where-Object { $_.name -eq $framework })
+    Check "self-contained $framework for $tfm" ($included.Count -eq 1 -and $included[0].version -like "$($tfm.Substring(3)).*")
+}
+foreach ($file in 'coreclr.dll', 'PresentationFramework.dll', 'e_sqlite3.dll', 'Assets\dictionary.db') {
+    Check "installed $file" (Test-Path -LiteralPath (Join-Path $dir $file) -PathType Leaf)
+}
+
 $setupLog = if (Test-Path $log) { Get-Content $log -Raw } else { '' }
 Check 'on Windows 10 setup says it is not verified there, then installs anyway' (
     $setupLog.Contains('Windows build 19045 is before Windows 11'))

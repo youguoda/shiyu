@@ -6,6 +6,8 @@ name: CI
 on:
   push:
     branches: [master]
+    # 发布标签可以先于主线快进。让同一提交在合入前就有 Windows、安装包和服务端检查。
+    tags: ['v*']
   pull_request:
 
 permissions:
