@@ -10,6 +10,8 @@ internal partial class BarWindow
 {
     // --- preview panel ---------------------------------------------------------
 
+    private bool TemporaryPreviewOpen => _preview is { IsTemporary: true };
+
     /// <summary>
     /// Executes one policy decision. Open and Retarget carry the panel to the
     /// card it belongs beside; Close takes it away. Everything time-based
@@ -31,12 +33,14 @@ internal partial class BarWindow
                 SetAsideIfPinned(opening);
                 EnsurePreview().ShowFor(opening, PlacementAnchor(AnchorFor(opening) ?? WindowRect()), slide: false,
                     scaleX: scale.M11, scaleY: scale.M22, band: ZBandPolicy.FollowsHost(Topmost));
+                RefreshEscapeHint();
                 break;
 
             case PreviewCommand.Retarget when CardById(_previewPolicy.Card) is { } moving:
                 SetAsideIfPinned(moving);
                 EnsurePreview().ShowFor(moving, PlacementAnchor(AnchorFor(moving) ?? WindowRect()), slide: true,
                     scaleX: scale.M11, scaleY: scale.M22, band: ZBandPolicy.FollowsHost(Topmost));
+                RefreshEscapeHint();
                 break;
 
             case PreviewCommand.Close:
@@ -71,9 +75,10 @@ internal partial class BarWindow
     {
         if (_preview is null)
         {
-            _preview = new PreviewWindow(_fileIcons, _fileProbe);
+            _preview = new PreviewWindow(_fileIcons, _fileProbe) { TryReservePin = TryReservePreviewPin };
             _preview.PointerRestingOnPanel += OnPreviewPointerResting;
             _preview.PointerLeftPanel += OnPreviewPointerLeft;
+            _preview.TemporaryPreviewEnded += OnTemporaryPreviewEnded;
             _preview.WorkbenchAction += RunWorkbenchAction;
 
             // Born into the bar's z-tier (票 39): the panel never hovers above
@@ -84,14 +89,41 @@ internal partial class BarWindow
         return _preview;
     }
 
-    private void OnPreviewPointerResting() => RunPreviewCommand(_previewPolicy.PreviewEntered());
+    private void OnPreviewPointerResting()
+    {
+        if (TemporaryPreviewOpen) RunPreviewCommand(_previewPolicy.PreviewEntered());
+    }
 
-    private void OnPreviewPointerLeft() => RunPreviewCommand(_previewPolicy.PreviewLeft());
+    private void OnPreviewPointerLeft()
+    {
+        if (TemporaryPreviewOpen) RunPreviewCommand(_previewPolicy.PreviewLeft());
+    }
+
+    private void OnTemporaryPreviewEnded()
+    {
+        // 钉住之后，SpaceUp、Esc 和收边都不再拥有这扇窗。
+        if (_preview is { IsPinned: true })
+        {
+            _previewPolicy.Escape();
+            ArmPreviewTick();
+        }
+        RefreshEscapeHint();
+        if (EdgeDockActive && !_summoned && !_edgeCollapsed)
+        {
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (IsVisible && !_edgeCollapsed && OpenMenu is null && !CursorOverBar())
+                {
+                    DockCollapse();
+                }
+            });
+        }
+    }
 
     // --- 同时钉住多扇（用户需求 2026-10-28）--------------------------------------------------
     //
     // 钉住的那扇先照常挂在窄条上；要看另一张卡时才把它挪到一旁、另开一扇——只钉一扇时什么都不变。
-    // 挪到一旁的不再随悬停开收，取消钉住（它自己收起）就关掉；最多留 8 扇，再多先关最早钉的。
+    // 临时预览不占名额。钉住时才检查上限，避免只看下一张就关掉用户的窗口。
 
     private readonly List<PreviewWindow> _pinnedPreviews = [];
 
@@ -106,18 +138,31 @@ internal partial class BarWindow
 
         pinned.PointerRestingOnPanel -= OnPreviewPointerResting;
         pinned.PointerLeftPanel -= OnPreviewPointerLeft;
+        pinned.TemporaryPreviewEnded -= OnTemporaryPreviewEnded;
         pinned.IsVisibleChanged += OnSetAsideVisibility;
         _pinnedPreviews.Add(pinned);
         _preview = null;
+    }
 
-        while (_pinnedPreviews.Count > PinnedPreviewsKept)
+    // 按钮和 Ctrl+T 都在 Pin 之前检查，此时当前窗口尚未钉住。
+    private bool TryReservePreviewPin()
+    {
+        if (_pinnedPreviews.Count(window => window.IsPinned) < PinnedPreviewsKept)
         {
-            var oldest = _pinnedPreviews[0];
-            _pinnedPreviews.RemoveAt(0);
-            oldest.IsVisibleChanged -= OnSetAsideVisibility;
-            oldest.TakeDown(force: true);
-            oldest.Close();
+            return true;
         }
+
+        var oldest = _pinnedPreviews.FirstOrDefault(window => window.IsPinned && !window.HasEditedText);
+        if (oldest is null)
+        {
+            DeadDragNotice?.Invoke($"已钉住 {PinnedPreviewsKept} 个有修改的预览，请先保存并关闭其中一个。");
+            return false;
+        }
+
+        _pinnedPreviews.Remove(oldest);
+        oldest.IsVisibleChanged -= OnSetAsideVisibility;
+        oldest.Close();
+        return true;
     }
 
     /// <summary>挪到一旁的那扇取消钉住后自己收起：收完就关，不留着空窗。</summary>

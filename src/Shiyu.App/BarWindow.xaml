@@ -579,6 +579,7 @@
                         <TextBox x:Name="SearchBox" Style="{DynamicResource SearchBox}"
                                  local:InputProps.Placeholder="搜索…"
                                  local:InputProps.RightGutter="28"
+                                 PreviewMouseLeftButtonDown="OnSearchPressed"
                                  TextChanged="OnSearchChanged"/>
                         <!-- F: focus search. -->
                         <ContentControl x:Name="SearchKeyBadge" Style="{DynamicResource KeyCap}"
@@ -798,6 +799,8 @@
             <Grid>
                 <TextBlock x:Name="CountLabel" FontSize="{DynamicResource Type.Caption}"
                            Foreground="{DynamicResource Brush.TextTertiary}"
+                           TextTrimming="CharacterEllipsis" Margin="0,0,18,0"
+                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
                            VerticalAlignment="Center"/>
                 <DockPanel x:Name="FeedbackHost" LastChildFill="False"
                            VerticalAlignment="Center" Visibility="Collapsed">

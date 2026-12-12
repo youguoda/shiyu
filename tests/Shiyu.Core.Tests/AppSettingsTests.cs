@@ -53,6 +53,20 @@ public class AppSettingsTests
     }
 
     [Fact]
+    public void Repinning_the_bar_does_not_reenable_edge_dock()
+    {
+        var docked = new AppSettings { BarPinned = true, BarEdgeDock = true };
+        Assert.True(docked.WithBarPinned(true).BarEdgeDock);
+
+        var unpinned = docked.WithBarPinned(false);
+        Assert.False(unpinned.BarPinned);
+        Assert.False(unpinned.BarEdgeDock);
+        var repinned = unpinned.WithBarPinned(true);
+        Assert.True(repinned.BarPinned);
+        Assert.False(repinned.BarEdgeDock);
+    }
+
+    [Fact]
     public void Hardware_acceleration_stays_on_for_older_files_and_a_switch_off_survives_a_save()
     {
         using var file = new TempFile();

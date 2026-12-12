@@ -25,6 +25,29 @@ internal partial class BarWindow
 
     private bool HasQuery => SearchBox.Text.Length > 0;
 
+    // 自动聚焦时保留编号直贴；一旦明确搜索，删到空串也不把下一个数字误当粘贴。
+    private bool _explicitSearch;
+    private bool _composingSearch;
+
+    private void SetSearchIntent(bool searching)
+    {
+        _explicitSearch = searching;
+        InputProps.SetPlaceholder(SearchBox, searching ? "搜索文字或数字…" : "搜索…");
+    }
+
+    private void FocusSearch()
+    {
+        SetSearchIntent(true);
+        SearchBox.Focus();
+        SearchBox.SelectAll();
+    }
+
+    private void OnSearchPressed(object sender, MouseButtonEventArgs e) => SetSearchIntent(true);
+
+    private bool UseRowNumber(ModifierKeys modifiers)
+        => BarKeyboard.DigitPastes(KeyFocus, HasQuery, _explicitSearch,
+            plain: modifiers == ModifierKeys.None, controlOnly: modifiers == ModifierKeys.Control);
+
     /// <summary>卡片动作字母这一下算不算动作（规则在 <see cref="BarKeyboard.LetterActs"/>）。</summary>
     private bool LetterActs(bool isCopy = false)
         => BarKeyboard.LetterActs(
@@ -40,6 +63,7 @@ internal partial class BarWindow
     /// </summary>
     private void StartPicking()
     {
+        SetSearchIntent(false);
         if (KeyFocus == BarKeyboard.Focus.Search)
         {
             Cards.Focus();
@@ -49,6 +73,7 @@ internal partial class BarWindow
     /// <summary>回到「搜」：焦点交还搜索框，光标落在末尾，接下来的字接着打进去。</summary>
     private void ResumeSearch()
     {
+        SetSearchIntent(true);
         SearchBox.Focus();
         SearchBox.CaretIndex = SearchBox.Text.Length;
     }
@@ -254,6 +279,34 @@ internal partial class BarWindow
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (_edgeCollapsed)
+        {
+            e.Handled = true;
+            return;
+        }
+        if (e.Handled)
+        {
+            return;
+        }
+
+        // 选词优先于粘贴、预览和清空。列表上没有输入光标，仍可按字母执行卡片动作。
+        if (_composingSearch || (e.Key == Key.ImeProcessed &&
+            (KeyFocus != BarKeyboard.Focus.List || e.ImeProcessedKey is not (>= Key.A and <= Key.Z))))
+        {
+            return;
+        }
+
+        if (e.Key != Key.Escape && (KeyFocus == BarKeyboard.Focus.OtherField || OpenMenu is not null))
+        {
+            // 输入框和弹层处理自己的键；焦点仍在下层列表/搜索框时不让字符漏到下面。
+            if (KeyFocus != BarKeyboard.Focus.OtherField && (Cards.IsKeyboardFocusWithin
+                || PinnedList.IsKeyboardFocusWithin || SearchBox.IsKeyboardFocusWithin))
+            {
+                e.Handled = true;
+            }
+            return;
+        }
+
         if (e.Key is Key.LeftCtrl or Key.RightCtrl)
         {
             SetKeyHints(true);
@@ -275,6 +328,21 @@ internal partial class BarWindow
             _ => e.Key,
         };
 
+        // 长按 D 原来会逐条删除，P / S 会反复切换状态。只拦动作，搜索框仍允许连续输入。
+        if (e.IsRepeat && ((key is Key.D or Key.P or Key.S or Key.N or Key.G or Key.O && LetterActs())
+            || (key == Key.S && Keyboard.Modifiers == ModifierKeys.Alt)))
+        {
+            e.Handled = true;
+            return;
+        }
+
+        // 防抖还没到点就按 Enter / ↑↓ / Ctrl+动作时，不能用上一轮查询的结果。
+        if (_searchDebounce.IsEnabled && (key is Key.Enter or Key.Up or Key.Down ||
+            (Keyboard.Modifiers == ModifierKeys.Control && key != Key.F)))
+        {
+            ApplyFilter();
+        }
+
         switch (key)
         {
             case Key.Escape:
@@ -288,18 +356,10 @@ internal partial class BarWindow
                     return;
                 }
 
-                // The tray's ⋯ popup is a layer the same way.
-                if (_trayMorePopup is { IsOpen: true })
+                // 筛选、标签、归组和更多菜单都是独立的一层；不要隔着弹窗清搜索或关闭窄条。
+                if (OpenMenu is { } menu)
                 {
-                    _trayMorePopup.IsOpen = false;
-                    return;
-                }
-
-                // The header's group menu is a layer the same way (票 39): it
-                // goes before any filter the stack would clear underneath it.
-                if (_groupMenu is { IsOpen: true })
-                {
-                    _groupMenu.IsOpen = false;
+                    menu.IsOpen = false;
                     return;
                 }
 
@@ -308,14 +368,13 @@ internal partial class BarWindow
 
             case Key.F when Keyboard.Modifiers == ModifierKeys.Control:
                 e.Handled = true;
-                SearchBox.Focus();
-                SearchBox.SelectAll();
+                FocusSearch();
                 break;
 
             // 钉住预览（用户需求 2026-10-28）：搜、挑两种状态都认；规则见 PinPreviewFromKey。
             case Key.T when Keyboard.Modifiers == ModifierKeys.Control && KeyFocus != BarKeyboard.Focus.OtherField:
                 e.Handled = true;
-                PinPreviewFromKey();
+                if (!e.IsRepeat) PinPreviewFromKey();
                 break;
 
             // Tab trades focus navigation for filter cycling: Ctrl+F is the
@@ -374,7 +433,7 @@ internal partial class BarWindow
 
             case Key.Enter:
                 e.Handled = true;
-                if (_selected is { } enter)
+                if (!e.IsRepeat && _selected is { } enter)
                 {
                     // Modifier+Enter pastes as plain text; for stored text the
                     // two coincide until formatted entries exist (ticket 07).
@@ -467,8 +526,7 @@ internal partial class BarWindow
 
     private void NumberedRow(int oneBased, KeyEventArgs e)
     {
-        // 搜到一半时数字是打字（能搜「2024」、电话号码），Ctrl+数字照样粘贴。
-        if (!BarKeyboard.DigitPastes(KeyFocus, HasQuery, controlOnly: Keyboard.Modifiers == ModifierKeys.Control))
+        if (!UseRowNumber(Keyboard.Modifiers))
         {
             return;
         }
@@ -478,28 +536,17 @@ internal partial class BarWindow
         if (oneBased <= rows.Count)
         {
             e.Handled = true;
-            PasteEntry(rows[oneBased - 1]);
+            if (!e.IsRepeat) PasteEntry(rows[oneBased - 1]);
         }
     }
 
-    /// <summary>Escape peels the most recent layer; only an empty stack hides the window.</summary>
+    private BarKeyboard.EscapeAction NextBarEscape()
+        => BarKeyboard.NextEscape(TemporaryPreviewOpen, HasQuery, _subtypeIndex != 0,
+            _selectedTag != AnyTag, _kindIndex != 0, FavoriteOnly.IsChecked == true, _selectedGroup is not null);
+
     private void StepEscape()
     {
-        var hasQuery = SearchBox.Text.Length > 0;
-        var hasSubtype = _subtypeIndex != 0;
-        var hasTag = _selectedTag != AnyTag;
-        var hasKind = _kindIndex != 0;
-        var hasFavorite = FavoriteOnly.IsChecked == true;
-        var hasGroup = _selectedGroup is not null;
-
-        switch (BarKeyboard.NextEscape(
-            previewOpen: _preview is { IsVisible: true },
-            hasQuery,
-            hasSubtype,
-            hasTag,
-            hasKind,
-            hasFavorite,
-            hasGroup))
+        switch (NextBarEscape())
         {
             case BarKeyboard.EscapeAction.ClosePreview:
                 // The panel's level in the stack, ready since the keyboard
@@ -509,6 +556,8 @@ internal partial class BarWindow
 
             case BarKeyboard.EscapeAction.ClearQuery:
                 SearchBox.Clear();
+                // 显式退出查询不是连续输入；现在就恢复列表，避免点到旧结果。
+                ApplyFilter();
                 break;
 
             case BarKeyboard.EscapeAction.ClearSubtypeFilter:

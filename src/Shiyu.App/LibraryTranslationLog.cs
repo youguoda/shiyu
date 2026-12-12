@@ -149,6 +149,8 @@ public partial class LibraryWindow
     /// </summary>
     private void ReloadLog(int? keepIndex = null)
     {
+        _logSearchDebounce?.Stop();
+        _logDrag = null;
         var query = LogSearchBox.Text.Trim();
         var searching = query.Length > 0;
         var previous = (LogList.SelectedItem as TranslationLogItem)?.Id;
@@ -262,16 +264,25 @@ public partial class LibraryWindow
         var any = LogList.SelectedItems.Count > 0;
         LogCopyButton.IsEnabled = any;
         LogCopyOriginalButton.IsEnabled = any;
+        LogEditButton.IsEnabled = any;
         LogDeleteButton.IsEnabled = any;
     }
 
     /// <summary>选中的行，按列表里的先后（多选时 SelectedItems 是点选的先后）。</summary>
     private List<TranslationLogItem> SelectedLogItems()
-        => LogList.SelectedItems.Cast<TranslationLogItem>()
-            .OrderBy(item => LogList.Items.IndexOf(item))
-            .ToList();
+    {
+        var selection = LogList.SelectedItems.Cast<TranslationLogItem>().ToHashSet();
+        return selection.Count < 2 ? [.. selection] : LogList.Items.Cast<TranslationLogItem>().Where(selection.Contains).ToList();
+    }
+
+    private static string LogText(IEnumerable<TranslationLogItem> items, bool translated)
+        => string.Join(Environment.NewLine + Environment.NewLine,
+            items.Select(item => translated ? item.Record.Translated : item.Record.Original));
 
     private void OnLogCopyTranslation(object sender, RoutedEventArgs e) => CopyLog(translated: true);
+
+    private void OnEditTranslation(object sender, RoutedEventArgs e)
+        => App.EditResult(LogText(SelectedLogItems(), translated: true));
 
     private void OnLogCopyOriginal(object sender, RoutedEventArgs e) => CopyLog(translated: false);
 
@@ -296,9 +307,7 @@ public partial class LibraryWindow
             return;
         }
 
-        var text = string.Join(
-            Environment.NewLine + Environment.NewLine,
-            selected.Select(item => translated ? item.Record.Translated : item.Record.Original));
+        var text = LogText(selected, translated);
         if (_clipboard?.SetText(text) != true)
         {
             ShowLightFeedback("复制失败：剪贴板被其他程序占用，稍后再试");
@@ -310,12 +319,26 @@ public partial class LibraryWindow
     }
 
     /// <summary>按下的地方：只有按在一行上、挪过系统的拖动距离，才算拖出（用户需求 2026-10-28）。</summary>
-    private Point? _logDragOrigin;
+    private (Point Origin, List<TranslationLogItem> Items)? _logDrag;
 
     private void OnLogPressed(object sender, MouseButtonEventArgs e)
-        => _logDragOrigin = ItemsControl.ContainerFromElement(LogList, (DependencyObject)e.OriginalSource) is ListBoxItem
-            ? e.GetPosition(LogList)
-            : null;
+    {
+        _logDrag = null;
+        if (e.ClickCount != 1 || Keyboard.Modifiers != ModifierKeys.None
+            || ItemsControl.ContainerFromElement(LogList, (DependencyObject)e.OriginalSource)
+                is not ListBoxItem { DataContext: TranslationLogItem pressed })
+        {
+            return;
+        }
+
+        // 单击会改变选择、展开正文，越过拖动阈值时鼠标下的行可能已经换了。
+        _logDrag = (e.GetPosition(LogList), LogDragItems(pressed));
+    }
+
+    private List<TranslationLogItem> LogDragItems(TranslationLogItem pressed)
+        => LogList.SelectedItems.Contains(pressed) ? SelectedLogItems() : [pressed];
+
+    private void OnLogReleased(object sender, MouseButtonEventArgs e) => _logDrag = null;
 
     /// <summary>
     /// 把词条拖到别的窗口（用户需求 2026-10-28）：带的是译文，和双击 / Enter / C 复制的同一份；
@@ -325,34 +348,26 @@ public partial class LibraryWindow
     {
         if (e.LeftButton != MouseButtonState.Pressed)
         {
-            _logDragOrigin = null;
+            _logDrag = null;
             return;
         }
 
-        if (_logDragOrigin is not { } origin)
+        if (_logDrag is not { } drag)
         {
             return;
         }
 
         var here = e.GetPosition(LogList);
-        if (Math.Abs(here.X - origin.X) < SystemParameters.MinimumHorizontalDragDistance
-            && Math.Abs(here.Y - origin.Y) < SystemParameters.MinimumVerticalDragDistance)
+        if (Math.Abs(here.X - drag.Origin.X) < SystemParameters.MinimumHorizontalDragDistance
+            && Math.Abs(here.Y - drag.Origin.Y) < SystemParameters.MinimumVerticalDragDistance)
         {
             return;
         }
 
         // 一次按下只拖一次：模态的拖放循环一结束，后面的移动不许再进去。
-        _logDragOrigin = null;
-        if (ItemsControl.ContainerFromElement(LogList, (DependencyObject)e.OriginalSource) is not ListBoxItem { DataContext: TranslationLogItem pressed })
-        {
-            return;
-        }
-
-        var selected = SelectedLogItems();
-        var carried = selected.Contains(pressed) ? selected : [pressed];
+        _logDrag = null;
         var data = new DataObject();
-        data.SetText(string.Join(Environment.NewLine + Environment.NewLine, carried.Select(item => item.Record.Translated)),
-            TextDataFormat.UnicodeText);
+        data.SetText(LogText(drag.Items, translated: true), TextDataFormat.UnicodeText);
         e.Handled = true;
         DragDrop.DoDragDrop(LogList, data, DragDropEffects.Copy);
     }
@@ -483,6 +498,11 @@ public partial class LibraryWindow
         var none = modifiers == ModifierKeys.None;
         var typing = Keyboard.FocusedElement == LogSearchBox;
 
+        if (_logSearchDebounce is { IsEnabled: true } && key is Key.Up or Key.Down or Key.Enter)
+        {
+            ReloadLog();
+        }
+
         switch (key)
         {
             case Key.F when modifiers == ModifierKeys.Control:
@@ -543,6 +563,7 @@ public partial class LibraryWindow
                 if (LogSearchBox.Text.Length > 0)
                 {
                     LogSearchBox.Clear();
+                    ReloadLog();
                 }
 
                 break;
@@ -589,12 +610,19 @@ public partial class LibraryWindow
             $"|single={first?.Expanded}|full={full?.IsVisible}|markdown={full is not null && first is not null && full.Shown == first.Translated}");
         App.RenderToPng(RootGrid, picture);
 
+        var second = LogList.Items.Count > 1 ? LogList.Items[1] as TranslationLogItem : null;
+        var singleDrag = second is not null && LogDragItems(second).SequenceEqual([second]);
         LogList.SelectAll();
         LogList.UpdateLayout();
         var expanded = LogList.Items.OfType<TranslationLogItem>().Count(item => item.Expanded);
+        var carried = second is null ? [] : LogDragItems(second);
+        LogList.UnselectAll();
         LogList.SelectedIndex = 0;
+        var multipleDrag = first is not null && second is not null && carried.SequenceEqual([first, second])
+            && LogText(carried, true) == first.Translated + Environment.NewLine + Environment.NewLine + second.Translated;
 
-        return line + FormattableString.Invariant($"expand{single}|multi={expanded}") + Environment.NewLine;
+        return line + FormattableString.Invariant($"expand{single}|multi={expanded}") + Environment.NewLine
+            + FormattableString.Invariant($"logDrag|single={singleDrag}|multiple={multipleDrag}") + Environment.NewLine;
     }
 #endif
 }

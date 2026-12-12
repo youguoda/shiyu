@@ -12,6 +12,7 @@ internal partial class BarWindow
 
     private void OnSearchChanged(object sender, TextChangedEventArgs e)
     {
+        if (SearchBox.Text.Length > 0) SetSearchIntent(true);
         _searchDebounce.Stop();
         _searchDebounce.Start();
 
@@ -90,14 +91,7 @@ internal partial class BarWindow
         for (var index = 0; index < labels.Length; index++)
         {
             var captured = index;
-            var item = new Button
-            {
-                Content = (_subtypeIndex == captured ? "✓  " : "     ") + labels[captured],
-                Padding = new Thickness(10, 5, 10, 5),
-                Margin = new Thickness(0, 0, 0, 1),
-                Cursor = Cursors.Hand,
-            };
-            item.SetResourceReference(BackgroundProperty, "Brush.Surface");
+            var item = MenuChoice(labels[captured], _subtypeIndex == captured);
             item.Click += (_, _) =>
             {
                 _subtypePopup!.IsOpen = false;
@@ -109,12 +103,13 @@ internal partial class BarWindow
 
         _subtypePopup = new Popup
         {
-            Child = WithPopupFont(MenuSurface(host)),
+            Child = MenuSurface(host),
             PlacementTarget = SubtypeButton,
             Placement = PlacementMode.Bottom,
             StaysOpen = false,
             AllowsTransparency = true,
         };
+        _subtypePopup.Opened += (_, _) => FlipIntoWorkArea(_subtypePopup);
         _subtypePopup.IsOpen = true;
     }
 
@@ -128,9 +123,8 @@ internal partial class BarWindow
         }
     }
 
-    private void ApplyFilter()
-    {
-        _browser.Filter = new HistoryFilter
+    private HistoryFilter CurrentBarFilter()
+        => new()
         {
             Query = SearchBox.Text,
             Tag = _selectedTag != AnyTag ? _selectedTag : null,
@@ -153,6 +147,10 @@ internal partial class BarWindow
             Group = _selectedGroup,
         };
 
+    private void ApplyFilter()
+    {
+        _searchDebounce.Stop();
+        _browser.Filter = CurrentBarFilter();
         UpdateFilterChrome();
         Rebuild();
     }
@@ -212,14 +210,7 @@ internal partial class BarWindow
         foreach (var choice in _tagChoices)
         {
             var captured = choice;
-            var item = new Button
-            {
-                Content = (_selectedTag == captured ? "✓  " : "     ") + captured,
-                Padding = new Thickness(10, 5, 10, 5),
-                Margin = new Thickness(0, 0, 0, 1),
-                Cursor = Cursors.Hand,
-            };
-            item.SetResourceReference(BackgroundProperty, "Brush.Surface");
+            var item = MenuChoice(captured, _selectedTag == captured);
             item.Click += (_, _) =>
             {
                 _tagPopup!.IsOpen = false;
@@ -231,7 +222,7 @@ internal partial class BarWindow
 
         _tagPopup = new Popup
         {
-            Child = WithPopupFont(MenuSurface(host)),
+            Child = ScrollableChoices(host),
             PlacementTarget = TagFilter,
             Placement = PlacementMode.Bottom,
             StaysOpen = false,
@@ -258,14 +249,20 @@ internal partial class BarWindow
     private void RefreshGroups()
     {
         var groups = _store.Groups();
+        if (groups.Count == _groupsById.Count && groups.Count > 0 && _groupsById.Values.SequenceEqual(groups))
+        {
+            return;
+        }
+
         _groupsById.Clear();
         foreach (var group in groups)
         {
             _groupsById[group.Id] = group;
         }
 
-        // A deleted group leaves its id selected on the floor; back to 全部.
-        if (_selectedGroup is { } current && !_groupsById.ContainsKey(current))
+        // 隐藏或删除只撤销组条件。仍存在的空组是有效筛选。
+        if (_selectedGroup is { } current &&
+            (!_groupsById.TryGetValue(current, out var selected) || selected.Hidden))
         {
             _selectedGroup = null;
         }
@@ -296,7 +293,7 @@ internal partial class BarWindow
             _groupChips.Add((group, chip));
         }
 
-        GroupHostBorder.Visibility = groups.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        GroupHostBorder.Visibility = _groupChips.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         SyncGroupChipStates();
         FitGroupRow();
     }
@@ -372,7 +369,10 @@ internal partial class BarWindow
             }
 
             GroupOverflow.Visibility = overflowed.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            BuildOverflowChoices(overflowed.Select(pair => pair.Group).ToList());
+            if (_overflowPopup is { IsOpen: true })
+            {
+                _overflowPopup.IsOpen = false;
+            }
             SyncGroupChipStates();
         }
         finally
@@ -385,34 +385,23 @@ internal partial class BarWindow
 
     private void OnGroupOverflowClicked(object sender, RoutedEventArgs e)
     {
-        if (_overflowPopup is null)
+        if (_overflowPopup is { IsOpen: true })
         {
+            _overflowPopup.IsOpen = false;
             return;
         }
 
-        _overflowPopup.IsOpen = !_overflowPopup.IsOpen;
-    }
-
-    private void BuildOverflowChoices(IReadOnlyList<EntryGroup> overflowed)
-    {
-        if (_overflowPopup is not null)
-        {
-            _overflowPopup.IsOpen = false;
-        }
-
+        // 打开时再读当前分组，既不会留下上一次的选中标记，也不必每次拖宽度都创建菜单。
         var host = new StackPanel { MinWidth = 120 };
-
-        foreach (var group in overflowed)
+        foreach (var (group, chip) in _groupChips)
         {
-            var item = new Button
+            if (chip.Visibility == Visibility.Visible)
             {
-                Content = $"{group.Icon ?? "组"} {group.Name}",
-                Padding = new Thickness(10, 5, 10, 5),
-                Margin = new Thickness(0, 0, 0, 2),
-                Cursor = Cursors.Hand,
-                Tag = group.Id,
-            };
-            item.SetResourceReference(BackgroundProperty, "Brush.Surface");
+                continue;
+            }
+
+            var item = MenuChoice($"{group.Icon ?? "组"} {group.Name}", _selectedGroup == group.Id);
+            item.Tag = group.Id;
             item.Click += (_, _) =>
             {
                 _overflowPopup!.IsOpen = false;
@@ -426,15 +415,15 @@ internal partial class BarWindow
 
         _overflowPopup = new Popup
         {
-            Child = WithPopupFont(host),
+            Child = ScrollableChoices(host),
             PlacementTarget = GroupOverflow,
             Placement = PlacementMode.Bottom,
             StaysOpen = false,
             AllowsTransparency = true,
         };
 
-        // Rebinding after rebuild keeps the anchor when the row re-fits while open.
-        _overflowPopup.IsOpen = false;
+        _overflowPopup.Opened += (_, _) => FlipIntoWorkArea(_overflowPopup);
+        _overflowPopup.IsOpen = true;
     }
 
     private void SyncGroupChipStates()

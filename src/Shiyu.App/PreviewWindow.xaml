@@ -58,6 +58,14 @@
                                    Foreground="{DynamicResource Brush.Accent}"/>
                     </Grid>
                 </Button>
+                <Button x:Name="EditResultButton" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
+                        Content="编辑 / 解释" Visibility="Collapsed" Focusable="False" Click="OnEditResult"
+                        ToolTip="打开选中文字或当前草稿的副本，继续解释"/>
+                <Button x:Name="ResumeEdit" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
+                        Content="继续编辑" Visibility="Collapsed" Click="OnResumeEdit"/>
+                <TextBlock x:Name="DraftState" Visibility="Collapsed" VerticalAlignment="Center"
+                           Text="已修改" FontSize="{DynamicResource Type.Caption}"
+                           Foreground="{DynamicResource Brush.TextSecondary}"/>
                 <TextBlock x:Name="WhenText" DockPanel.Dock="Right"
                            FontSize="{DynamicResource Type.Caption}"
                            Foreground="{DynamicResource Brush.TextTertiary}"
@@ -67,7 +75,7 @@
                            VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
             </DockPanel>
 
-            <Grid Grid.Row="1">
+            <Grid Grid.Row="1" ClipToBounds="True">
                 <!-- 钉住工作台（用户需求 2026-10-20）：文字类可直接编辑；色值卡给颜色条。 -->
                 <TextBox x:Name="EditHost" Visibility="Collapsed"
                          AcceptsReturn="True" TextWrapping="Wrap"
@@ -112,7 +120,6 @@
             <Border x:Name="TeachHost" Grid.Row="2" Margin="0,10,0,0"
                     BorderBrush="{DynamicResource Brush.Divider}" BorderThickness="0,1,0,0"
                     Padding="0,8,0,0" Visibility="Collapsed">
-                <Grid>
                 <ItemsControl x:Name="TeachRow" Focusable="False" IsTabStop="False">
                     <ItemsControl.ItemsPanel>
                         <ItemsPanelTemplate>
@@ -131,25 +138,29 @@
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
-                <!-- 钉住：动作行按形态出芯片（同一槽位与教学行互换）。 -->
-                <ItemsControl x:Name="ActionRow" Focusable="False" IsTabStop="False"
-                              Visibility="Collapsed">
-                    <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <StackPanel Orientation="Horizontal"/>
-                        </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Button Content="{Binding Label}" Tag="{Binding Action}"
-                                    Style="{DynamicResource FlyoutButton}"
-                                    Height="{DynamicResource Control.Height}" Padding="8,0"
-                                    Margin="0,0,8,0" Focusable="False" Cursor="Hand"/>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
-                </Grid>
             </Border>
+            <!-- 钉住时隐藏教学行，工作台操作必须是它的兄弟，不能随父容器一起隐藏。 -->
+            <ItemsControl x:Name="ActionRow" Grid.Row="2" Margin="0,5,0,0" Focusable="False" IsTabStop="False"
+                          Visibility="Collapsed">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <WrapPanel/>
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Button Content="{Binding Label}" Tag="{Binding Action}"
+                                Style="{DynamicResource FlyoutButton}"
+                                Height="{DynamicResource Control.Height}" Padding="8,0"
+                                Margin="0,0,8,0" Focusable="False" Cursor="Hand"/>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+            <StackPanel x:Name="DiscardChoice" Grid.Row="2" Visibility="Collapsed" Orientation="Horizontal"
+                        Background="{DynamicResource Brush.Surface}" VerticalAlignment="Center">
+                <Button x:Name="KeepDraft" Style="{DynamicResource FlyoutButton}" Content="继续编辑" Click="OnResumeEdit"/>
+                <Button x:Name="DiscardDraft" Style="{DynamicResource DangerButton}" Content="放弃并关闭" Click="OnDiscardDraft"/>
+            </StackPanel>
         </Grid>
     </Border>
 </Window>

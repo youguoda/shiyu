@@ -21,6 +21,7 @@ internal sealed class TrayModule
     private const string QuickPasteKey = "quick-paste";
     private const string TranslateClipboardKey = "translate-clipboard";
     private const string ReverseInputKey = "reverse-input";
+    private const string EditResultKey = "edit-result";
     private const string LibraryKey = "library";
     private const string SettingsKey = "settings";
     private const string KeymapKey = "keymap";
@@ -105,6 +106,7 @@ internal sealed class TrayModule
         new(QuickPasteKey, KeyMap.TrayLabel(HotkeyAction.QuickBar), KeyMap.Combination(HotkeyAction.QuickBar, settings)),
         new(TranslateClipboardKey, KeyMap.TrayLabel(HotkeyAction.ClipboardTranslate), KeyMap.Combination(HotkeyAction.ClipboardTranslate, settings)),
         new(ReverseInputKey, KeyMap.TrayLabel(HotkeyAction.ReverseInput), KeyMap.Combination(HotkeyAction.ReverseInput, settings)),
+        new(EditResultKey, "编辑与解释…", null),
         new(string.Empty, null, null),
         new(LibraryKey, KeyMap.TrayLabel(HotkeyAction.Library), KeyMap.Combination(HotkeyAction.Library, settings)),
         new(SettingsKey, "设置…", null),
@@ -137,6 +139,10 @@ internal sealed class TrayModule
                 break;
             case TranslateClipboardKey:
                 shell.TranslateClipboard?.Invoke();
+                break;
+            case EditResultKey:
+                // 不主动读取剪贴板。用户自己粘贴、选中，再决定是否调用模型。
+                RunAfterMenuSettles(() => App.EditResult(string.Empty));
                 break;
             case ReverseInputKey:
                 // 托盘菜单刚收起，前台还在回到用户原来所在应用的路上：等一拍再呼出，否则框记下的
@@ -171,7 +177,10 @@ internal sealed class TrayModule
                 shell.ShowUpdateWindow?.Invoke();
                 break;
             case QuitKey:
-                Application.Current.Shutdown();
+                if (App.ConfirmDiscardForExit(updating: false))
+                {
+                    Application.Current.Shutdown();
+                }
                 break;
         }
     }

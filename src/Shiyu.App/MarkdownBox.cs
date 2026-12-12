@@ -69,6 +69,9 @@ internal sealed class MarkdownBox : RichTextBox
     /// <summary>此刻排在屏幕上的原文（探针与宿主核对用）。</summary>
     public string Shown => _shown ?? string.Empty;
 
+    /// <summary>选区取实际选中的可见文字；无选区时保留生成结果的完整 Markdown，便于继续编辑。</summary>
+    internal string EditableText => Selection.IsEmpty ? Shown : Selection.Text;
+
     /// <summary>此刻是否挂着流式光标块。</summary>
     public bool Streaming => _shownStreaming;
 

@@ -22,6 +22,19 @@ public readonly record struct ForegroundWindow(IntPtr Handle)
     /// </summary>
     public bool IsForeground => IsSomething && NativeMethods.GetForegroundWindow() == Handle;
 
+    /// <summary>只在原窗口没有编辑光标、菜单或移动循环时，非激活面板才可借用 Esc。读不到时让位。</summary>
+    public bool CanLendEscape()
+    {
+        const int menuOrMove = 0x02 | 0x04 | 0x08 | 0x10;
+        var info = new NativeMethods.GuiThreadInfo
+        {
+            cbSize = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.GuiThreadInfo>(),
+        };
+        return IsSomething && NativeMethods.GetGUIThreadInfo(0, ref info) && info.hWndActive == Handle
+            && (info.flags & menuOrMove) == 0 && info.hWndMenuOwner == IntPtr.Zero
+            && info.hWndCaret == IntPtr.Zero;
+    }
+
     /// <summary>
     /// 这个窗口是不是拾语自己的进程里的。托盘菜单刚收起的那一刻，前台可能还是拾语的消息窗口：
     /// 把它当成"用户原来所在的窗口"记下来，回贴时就是往自己身上贴。

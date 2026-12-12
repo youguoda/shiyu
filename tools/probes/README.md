@@ -1,7 +1,7 @@
 # 拾语视觉探针（票 15 / O-26）
 
-对五个界面（窄条、翻译面板、设置窗、管理窗、快速条）做截图与像素/UIA 断言的可重复探针。
-一条命令跑完，结果只写 `%TEMP%\shiyu-probe-results`（截图 + `results.txt`），**仓库里只有脚本和本文档**。
+对窄条、翻译面板、预览窗、结果编辑器等做截图、像素/UIA 断言和流程检查。
+`run-all.ps1` 汇总白名单内的探针，报告和截图写到 `%TEMP%\shiyu-probe-results`，不进仓库。
 
 ## 怎么跑
 
@@ -9,15 +9,41 @@
 # 1) 先构建本工作树的调试版（探针模式只存在于 DEBUG 构建）
 dotnet build src\Shiyu.App\Shiyu.App.csproj -c Debug
 
-# 2) 跑全部（约 1 分钟）
+# 2) 跑白名单全集和两项并存检查；部分探针会使用真实鼠标或键盘，留出空闲桌面
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\probes\run-all.ps1
 
-# 只跑某一个窗口
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\probes\probe-bar.ps1
+# 只验收指定子集，排除两项并存检查，要求所选范围内没有跳过
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\probes\run-all.ps1 -Name "translation-log,result-editor" -SkipCoexistence -Strict
 ```
 
-输出是每个检查一行的 `PASS / FAIL / SKIP(原因)` 表，末尾有总数。
-退出码恒为 0——红绿要看表，不看进程码。
+`-Name` 只筛窗口探针。Windows PowerShell 5.1 的 `-File` 用一个逗号分隔的字符串，单项如 `-Name result-editor`。
+只接受 `run-all.ps1` 中 `$probeNames` 的名字，按清单顺序去重。空项、路径、通配符、清单外名字
+（即使有同名脚本，如 `reverse`、`capture-restore`、`free-engines`）会在启动任何探针前令整次运行失败。
+`-SkipCoexistence` 才会排除开头的两项并存检查，报告标 `EXCLUDED`；这些检查和未选中的探针均不计 `SKIP`。
+子集通过只代表本次所选范围通过。
+
+### 验收规则
+
+控制台和 `results.txt`（UTF-8，每次覆盖）都列出所选范围、严格模式、每项检查及详情，以及 `PASS / FAIL / SKIP`
+各自的总数。自动化请取 `powershell.exe -File ...run-all.ps1` 的进程退出码（PowerShell 中为 `$LASTEXITCODE`）：
+
+- `1`：任何 `FAIL`，包括 `defect:*` 复现已知缺陷、`window:*` 窗口没开、`data:*` 数据异常或 `runner:*` 执行错误。优先于跳过。
+- `2`：加了 `-Strict`，没有 `FAIL` 但至少有一个 `SKIP`。跳过附原因（例如用户在场），不算通过的检查。
+- `0`：没有 `FAIL`，且没有 `SKIP` 或未启用 `-Strict`。默认模式下即使所有检查都跳过也返回 `0`。
+
+脚本缺失、抛错、非零退出、无检查返回、返回格式错误都记为 `runner:* FAIL`。
+保留已返回的有效检查，继续跑后续窗口探针再汇总。初始化失败也会输出报告；写文件失败时控制台仍有结果，进程失败。
+直接调用单个 `probe-*.ps1` 不经过这套验收逻辑。
+
+### 只测试验收脚本（无 UI）
+
+```powershell
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools\probes\test-run-all.ps1
+```
+
+只需 Windows PowerShell 5.1。测试把 `run-all.ps1` 复制到独立临时目录，用假库和假探针启动子进程，
+核对真实退出码、控制台和 `results.txt`，结束时清理。不需要构建、联网或第三方模块，不启动拾语，
+不触碰桌面输入、剪贴板或原有报告。它验证的是验收规则，不覆盖真实界面和并存行为。
 
 ### 不在 `run-all` 里的探针：`probe-reverse.ps1`（票 43）
 
@@ -60,13 +86,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\probes\probe-capture-r
 前台是全屏、置顶、无标题栏的窗（截图工具的框选蒙版）时拖选（不许发 Ctrl+C，之后亲手发的一回要收得到）。
 "别的程序占着剪贴板"由探针实例的另一条线程扮演：它开着剪贴板，拾语的消息窗就打不开。
 
-### 结果怎么读
-
-- `defect:*` 的 **FAIL 是好事**：它表示评审（`docs/review/2026-10-01-ui-design.md`）列出的已知视觉缺陷
-  在当前代码上复现了（先红）。对应的修复票落地后，同一断言应当翻绿，变成回归护栏。
-- `window:*` / `data:*` 的 FAIL 才是探针本身或应用出了问题（窗口没开、种子数据没读出来）。
-- `SKIP` 附带原因，最常见的是「用户在场」跳过了需要真实鼠标的断言（见下）。
-
 ## 探针模式（应用侧）
 
 探针跑的是**你自己工作树构建的** `Shiyu.App.exe`，靠两个环境变量与用户日常实例隔离（`App.xaml.cs`，`#if DEBUG`）：
@@ -88,7 +107,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\probes\probe-capture-r
 
 悬停卡片的动作托盘需要**真实鼠标**（WPF 的 hover 只认真实指针），而抢一个正在用电脑的人的鼠标是不可接受的。
 `lib.ps1` 的 `Test-UserPresent` 在交互前采样两次光标位置（间隔约 2 秒）：位置变了 = 有人在用 → 该断言记
-`SKIP(原因)`，其余非侵入断言照常跑。唯一允许真实鼠标的操作就是这一处悬停；结束时会把光标放回原位。
+`SKIP(原因)`，其余非侵入断言照常跑。悬停结束时会把光标放回原位。
 （局限：在场但恰好没动鼠标会被误判为不在场；不在场但后台程序动了光标会被误判为在场。取安全侧。）
 
 ## 数据纪律
@@ -105,9 +124,11 @@ PowerShell 5 对无 BOM 的非 ASCII `.ps1` 会按系统 ANSI 读出乱码，中
 因此本目录所有 `.ps1` 只含 ASCII；需要匹配非 ASCII 目标（如「←→」键帽）时，在运行时用码位构造：
 `[string][char]0x2190 + [char]0x2192`。中文出现在 C# 种子源码里时同样写成 `\uXXXX` 转义。
 
-## 断言清单（当前基线）
+## 断言清单（早期评审记录）
 
-| 检查 | 目标缺陷（评审出处） | 当前 |
+下表记录 `docs/review/2026-10-01-ui-design.md` 对应的历史测量，不是允许失败的清单；当前结果以本次报告为准。
+
+| 检查 | 目标缺陷（评审出处） | 当时结果 |
 |---|---|---|
 | `defect:bar-double-radius` | 外壳双圆角（§3.1 P0，实测弧半径 ~12 DIP，应与 DWM 的 8 对齐） | 红（测得 15.7 DIP，含描边/AA 系统偏置，阈值 13.5 为经验标定） |
 | `defect:bar-keycap-arrows-clipped` | 按住 Ctrl 后「←→」键帽被裁成横线（§3.2 P0） | 红（徽章内墨迹仅 2.7 DIP 高） |
@@ -128,6 +149,8 @@ PowerShell 5 对无 BOM 的非 ASCII `.ps1` 会按系统 ANSI 读出乱码，中
 2. 度量先于阈值：把测得值原样写进 detail（如对比度、半径、像素数），阈值给依据。
 3. 命名：复现已知缺陷用 `defect:<window>-<short-name>`，FAIL=缺陷在；数据/环境健全性用其它前缀，FAIL=探针出问题。
 4. 保持 ASCII：匹配中文 UI 时用序数特征（元素顺序/尺寸/码位构造的字符串），不要往 `.ps1` 里写中文字面量。
+5. 用 `Add-Check` 登记，最后 `return $script:Checks`。每项须有非空字符串 `Check`、`Detail` 和大写 `Status`
+   （`PASS`、`FAIL`、`SKIP` 三选一）。日志用 `Write-Host`，不要混进成功输出流。新增探针评估副作用后再登记到 `$probeNames`。
 
 ## 其它注意事项
 
@@ -162,8 +185,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\probes\probe-free-engi
   一条，同时校验译文的文字系统，所以"200 OK 但语言不对"不算过）、`tencent:<源>-><目标>`（同上，第一条用 `auto`
   源语言）、`info:tencent-auto`（TranSmart 接不接受 `auto`）、`info:tencent-empty`（`text_list` 里的空行是否原位返回）。
   语言码表是 `FreeEngineLanguages` 的副本，两边要一起改。
-- **输出**：每项一行 `PASS / FAIL / SKIP`，带耗时（毫秒）；末尾汇总并报告发出的请求数。有 FAIL 时退出码为 1
-  （与上面的视觉探针不同——这条要能当发版闸门用）。**离线**（没有任何可用网络接口）时 SKIP，退出码 0；
+- **输出**：每项一行 `PASS / FAIL / SKIP`，带耗时（毫秒）；末尾汇总并报告发出的请求数。有 FAIL 时退出码为 1。
+  **离线**（没有任何可用网络接口）时 SKIP，退出码 0；
   网络在、接口连不上则是 FAIL——用户那边也是同样的结果。
 - **别刷接口**：这是别人的服务器。完整一遍约 17 个请求（`auto` 被拒时 18），同一个目标引擎连续两次失败就不再问
   （剩下的项记 SKIP）；不要放进循环或定时任务。

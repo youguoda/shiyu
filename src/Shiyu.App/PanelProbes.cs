@@ -8,12 +8,19 @@ using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Shiyu.Core;
+using Shiyu.Windows;
 
 namespace Shiyu.App;
 
 /// <summary>翻译面板的调试探针区（只在 Debug 构建存在，同 App.DebugProbes.cs）。</summary>
 public partial class PanelWindow
 {
+    // 探针只持有内存中的作用域，不能像正常实例那样向系统注册 Esc。
+    private sealed class ProbeEscapeScope : IDisposable
+    {
+        public void Dispose() { }
+    }
+
     /// <summary>
     /// 探针命令 translation-log 的面板一段（用户需求 2026-10-09：翻译框能拖）：文字与语言名是
     /// 拖动的把手；按钮、模板列表各管自己的按下。
@@ -25,6 +32,16 @@ public partial class PanelWindow
     internal bool ProbePinned => Pinned;
 
     internal void ProbeEscape() => OnEscape();
+
+    internal bool ProbeYieldedEscape()
+    {
+        // 即便全局通知赶在注销之前，当前输入窗口也优先。只在内存里模拟持有。
+        _escape.Hold();
+        OnGlobalEscape();
+        var ignored = IsVisible && !_escape.IsHeld;
+        ReclaimEscape();
+        return ignored && !_escape.IsHeld;
+    }
 
     internal string ProbeGrips()
         => FormattableString.Invariant(
@@ -69,9 +86,126 @@ public partial class PanelWindow
         log.AppendLine(FormattableString.Invariant(
             $"escape|listWasOpen={openBefore}|listVisible={TemplateList.IsVisible}|panelVisible={IsVisible}"));
 
+        // 经过真实按钮，核对带入的是选区，编辑不改动原译文。探针模式禁用真实模型及剪贴板。
+        var original = _session?.Text;
+        var run = TranslatedText.Document.Blocks.OfType<Paragraph>()
+            .SelectMany(p => p.Inlines.OfType<Run>()).FirstOrDefault(r => r.Text.Contains("hello"));
+        var selected = false;
+        var yielded = false;
+        if (run is not null && EditOutput.IsEnabled)
+        {
+            var start = run.ContentStart.GetPositionAtOffset(run.Text.IndexOf("hello", StringComparison.Ordinal));
+            TranslatedText.Selection.Select(start, start.GetPositionAtOffset(5));
+            _escape.Hold();
+            var heldBefore = _escape.IsHeld;
+            EditOutput.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await Settled();
+            var editor = Application.Current.Windows.OfType<ResultEditorWindow>().FirstOrDefault();
+            if (editor is not null)
+            {
+                selected = editor.Editor.Text == "hello";
+                editor.Editor.Text = "edited";
+                // 模拟注销前排队的通知；不能转发、关闭面板或重挂热键。
+                yielded = heldBefore && !_escape.IsHeld;
+                OnGlobalEscape();
+                ReclaimEscape();
+                yielded &= !_escape.IsHeld && editor.Editor.Text == "edited" && IsVisible;
+                editor.ProbeCloseDiscard();
+            }
+        }
+        log.AppendLine(FormattableString.Invariant(
+            $"editor|selection={selected}|unchanged={original == _session?.Text && IsVisible}|yielded={yielded}"));
+
         return log.ToString();
 
         List<Button> Rows() => Descendants(TemplateList).OfType<Button>().ToList();
+    }
+
+    /// <summary>用合成的外部前台 A/B 驱动在场的面板。实际前台不切换，后台回调的到达次序由探针控制。</summary>
+    internal async Task<string> ProbeForegroundTransitions()
+    {
+        _foregroundTick?.Stop(); // 原面板还要与反向框并存，不由桌面上碰巧切换的前台驱动。
+        var first = new HeldBackend();
+        var second = new HeldBackend();
+        ITranslationBackend backend = first;
+        var logs = 0;
+        var panel = new PanelWindow(_hotkeys, _clipboard, () => backend, _settings with { AutoCopyTranslation = false },
+            logTranslation: (_, _, _) => logs++);
+        var origin = new ForegroundWindow(101);
+        var other = new ForegroundWindow(102);
+        Task Start(string text)
+        {
+            var task = panel.TranslateAsync(text);
+            panel._foregroundTick!.Stop();
+            panel._triggerForeground = origin;
+            panel._pointerOnPanel = false;
+            return task;
+        }
+
+        try
+        {
+            var abandoned = Start("first run");
+            await first.Partial.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            backend = second;
+            var interrupted = Start("second run");
+            await second.Partial.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            first.Release.TrySetResult();
+            await abandoned;
+            panel.ObserveForeground(other);
+            var busy = panel.IsVisible && panel._inFlight is not null && panel.StopGeneration.IsEnabled;
+            panel.StopGeneration.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            second.Release.TrySetResult();
+            await interrupted;
+            await panel.Settled();
+            panel.ObserveForeground(other);
+            var stopped = panel.IsVisible && panel._inFlight is null && panel._streaming is null
+                && panel.TranslatedText.Shown == "partial" && panel.RestartGeneration.IsVisible && logs == 0;
+
+            backend = new WholeTextBackend((_, _) => throw new TranslationFailedException("probe failure"));
+            await Start("failed run");
+            panel.ObserveForeground(origin);
+            var failed = panel.IsVisible && panel.ErrorBar.IsOpen && panel._inFlight is null && logs == 0;
+            panel.ObserveForeground(other);
+            failed &= !panel.IsVisible;
+
+            backend = new DebugFakeBackend();
+            await Start("finished run");
+            panel.ObserveForeground(origin);
+            panel.ObserveForeground(default); // 拾语窗口或暂无前台
+            var kept = panel.IsVisible && panel._inFlight is null && logs == 1;
+            panel.Pin();
+            panel.ObserveForeground(other);
+            var pinned = panel.IsVisible;
+            panel.Unpin();
+            panel._pointerOnPanel = true;
+            panel.ObserveForeground(other);
+            var hovered = panel.IsVisible;
+            panel._pointerOnPanel = false;
+            panel.ObserveForeground(other);
+            return FormattableString.Invariant(
+                $"foreground|busy={busy}|stopped={stopped}|failed={failed}|origin={kept}|pinned={pinned}|hovered={hovered}|hidden={!panel.IsVisible && !panel._escape.IsHeld}{Environment.NewLine}");
+        }
+        finally
+        {
+            first.Release.TrySetResult();
+            second.Release.TrySetResult();
+            panel.CloseForGood();
+        }
+    }
+
+    private sealed class HeldBackend : ITranslationBackend
+    {
+        internal TaskCompletionSource Partial { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async IAsyncEnumerable<string> TranslateAsync(TranslationRequest request,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellation)
+        {
+            yield return "partial";
+            Partial.TrySetResult();
+            await Release.Task; // 模拟不理会取消的后端
+            yield return "late";
+        }
     }
 
     /// <summary>
@@ -199,7 +333,25 @@ public partial class PanelWindow
         var again = RunTranslation();
         var sentence = await MeasureStream("sentence");
         await again;
-        return whole + sentence;
+
+        // 独立一轮，不把停止操作算进上面两轮的性能读数。
+        _sentenceMode = false;
+        ApplySentenceMode();
+        var interrupted = RunTranslation();
+        var waiting = HintText.Text.StartsWith("等待正文") && StopGeneration.IsVisible;
+        for (var i = 0; i < 100 && !HintText.Text.StartsWith("正在生成"); i++)
+        {
+            await Task.Delay(40);
+        }
+
+        var generating = HintText.Text.StartsWith("正在生成") && StopGeneration.IsEnabled;
+        StopGeneration.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await interrupted;
+        var kept = _session is { State: TranslationState.Cancelled, Text.Length: > 0 }
+            && TranslatedText.IsVisible && CopyButton.IsEnabled && !SaveButton.IsEnabled;
+        return whole + sentence + FormattableString.Invariant(
+            $"stop|waiting={waiting}|generating={generating}|kept={kept}|retry={RestartGeneration.IsVisible}")
+            + Environment.NewLine;
     }
 
     private async Task<string> MeasureStream(string pass)

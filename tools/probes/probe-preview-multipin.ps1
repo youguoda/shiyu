@@ -12,6 +12,7 @@
 #   - flow:preview-multipin-hover      a preview for a third card opens in a new, unpinned window
 #   - flow:preview-multipin-unpin      unpinning a set-aside preview closes its window
 #   - flow:preview-multipin-cap        at most 8 pinned previews stay open
+#   - flow:preview-multipin-drafts     do not discard edits to pin another preview
 #   - flow:preview-multipin-delete     deleting a pinned card takes its preview down
 #   - flow:preview-pinkey-toggle       Ctrl+T on the pinned selected card unpins it
 #
@@ -25,6 +26,7 @@ if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
 $names = 'flow:preview-pinkey-opens', 'flow:preview-multipin-two', 'flow:preview-multipin-hover', 'flow:preview-multipin-unpin', 'flow:preview-multipin-cap', 'flow:preview-multipin-delete', 'flow:preview-pinkey-toggle'
+$names += 'flow:preview-multipin-drafts'
 
 $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\preview-multipin'
 & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
@@ -81,10 +83,14 @@ $l = $lines['unpin']
 $ok = $l -and $l['closed'] -eq 'True' -and $l['pinned'] -eq '1' -and $l['aside'] -eq '1'
 Add-Check 'flow:preview-multipin-unpin' $(if ($ok) { 'PASS' } else { 'FAIL' }) (Show 'unpin')
 
-# Ten more pins on top of the one still pinned: the attached newest plus at most 8 set aside.
+# Count all pinned windows, including the newest. Leave the oldest edited one alone.
 $l = $lines['cap']
-$ok = $l -and $l['aside'] -eq '8' -and $l['pinned'] -eq '9' -and $l['newest'] -eq 'True'
+$ok = $l -and $l['peak'] -eq '8' -and $l['pinned'] -eq '8' -and $l['newest'] -eq 'True' -and $l['draft'] -eq 'True'
 Add-Check 'flow:preview-multipin-cap' $(if ($ok) { 'PASS' } else { 'FAIL' }) (Show 'cap')
+
+$l = $lines['drafts']
+$ok = $l -and $l['visibleBefore'] -eq '9' -and $l['pinnedBefore'] -eq '8' -and $l['intact'] -eq 'True' -and $l['ninthPinned'] -eq 'False'
+Add-Check 'flow:preview-multipin-drafts' $(if ($ok) { 'PASS' } else { 'FAIL' }) (Show 'drafts')
 
 $l = $lines['delete']
 $ok = $l -and $l['stillShown'] -eq 'False'

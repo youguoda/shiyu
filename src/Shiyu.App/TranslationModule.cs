@@ -226,6 +226,11 @@ internal sealed class TranslationModule
     /// <summary>探针命令 panel-templates 的入口（见 PanelWindow.ProbeTemplatePicker）。</summary>
     internal async void ProbeTemplatePicker(string text)
     {
+        if (!DebugOverrides.IsProbe || !DebugOverrides.FakeBackend)
+        {
+            return;
+        }
+
         ShowPanel(text);
         for (var waited = 0; waited < 50 && _panel is not { IsVisible: true }; waited++)
         {
@@ -239,6 +244,16 @@ internal sealed class TranslationModule
         {
             ShowPanel("setup");
             log += await _panel.ProbeWordTemplates();
+            try
+            {
+                log += await _panel.ProbeForegroundTransitions();
+                log += await ReverseInputWindow.ProbeEditorHandoff(_shell!.Settings, _panel.ProbeYieldedEscape);
+            }
+            catch (Exception failure)
+            {
+                // expected: 日志缺步骤视作失败，不能让探针异常逃出 async void。
+                log += $"handoffError|type={failure.GetType().Name}{Environment.NewLine}";
+            }
         }
 
         System.IO.File.WriteAllText(

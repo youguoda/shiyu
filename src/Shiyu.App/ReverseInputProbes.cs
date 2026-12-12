@@ -18,6 +18,102 @@ namespace Shiyu.App;
 /// <summary>反向输入框的调试探针区（只在 Debug 构建存在，同 App.DebugProbes.cs）。</summary>
 internal partial class ReverseInputWindow
 {
+    /// <summary>不用 Summon/Restore。只在自己的控件上投递路由事件，剪贴板和贴回端口只计数。</summary>
+    internal static async Task<string> ProbeEditorHandoff(AppSettings settings, Func<bool> panelYielded)
+    {
+        var transport = new ProbeTransport();
+        var logged = 0;
+        var kept = 0;
+        var window = new ReverseInputWindow(settings with { AutoCopyTranslation = true },
+            () => new DebugFakeBackend(), new ReversePaste(transport, new SelectionCapture(transport)),
+            () => { }, _ => { }, (_, _) => kept++, (_, _, _) => logged++);
+        ResultEditorWindow? editor = null;
+        const string input = "reverse editor handoff";
+        try
+        {
+            window.Apply(window._session.Open(PromptTemplates.Standard));
+            window.Show();
+            window.InputBox.Text = input;
+            for (var i = 0; i < 100 && (window._session.SettledOutput is null || !window._session.ShouldHideOnFocusLoss()); i++)
+            {
+                await Task.Delay(50);
+            }
+
+            var output = window._session.SettledOutput;
+            if (output is null || !window.ResultActions.IsVisible)
+            {
+                return "reverseEditor|missing=True" + Environment.NewLine;
+            }
+
+            bool Escape()
+            {
+                var key = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(window)!,
+                    Environment.TickCount, Key.Escape) { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                window.InputBox.RaiseEvent(key);
+                return key.Handled;
+            }
+
+            window._session.SetComposing(true);
+            var ime = !Escape() && window.IsVisible;
+            window._session.SetComposing(false);
+            window.TemplateChip.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            var menu = window._templateList is { IsOpen: true } && Escape()
+                && window._templateList is null && window.IsVisible && panelYielded();
+
+            // 合成目标只作相等比较；不按 Enter，不调用恢复前台的关闭路径。
+            var target = window._returnTo = new ForegroundWindow(103);
+            window.ResultActions.Children.OfType<ButtonBase>().Single(button => Equals(button.Content, "编辑 / 解释"))
+                .RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            editor = Application.Current.Windows.OfType<ResultEditorWindow>().SingleOrDefault();
+            if (editor is null)
+            {
+                return "reverseEditor|missing=True" + Environment.NewLine;
+            }
+
+            bool Intact() => window.IsVisible && !window.Pinned && window.InputBox.Text == input
+                && window._session.SettledOutput == output && window.OutputDoc.Shown == output
+                && window._returnTo == target && !window._session.WantCommit && logged == 0;
+
+            window.OnLostFocus(window, EventArgs.Empty); // Show 返回后迟到的失焦
+            var opened = editor.Editor.Text == output && Intact() && panelYielded();
+            editor.Editor.Text = "only in editor";
+            editor.ProbeCloseDiscard();
+            editor = null;
+            await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            var closed = Intact();
+            window.OnLostFocus(window, EventArgs.Empty);
+            window.OnLostFocus(window, EventArgs.Empty);
+            var lost = !window.IsVisible && logged == 1;
+            return FormattableString.Invariant(
+                $"reverseEditor|ime={ime}|menu={menu}|opened={opened}|closed={closed}|lost={lost}|quiet={transport.Writes == 0 && transport.Pastes == 0 && kept == 0}{Environment.NewLine}");
+        }
+        finally
+        {
+            window._returnTo = default;
+            editor?.ProbeCloseDiscard();
+            window.CloseForGood();
+        }
+    }
+
+    private sealed class ProbeTransport : IReversePasteClipboard, ICapturePlatform
+    {
+        public int Writes { get; private set; }
+        public int Pastes { get; private set; }
+        public ClipboardBackup? Backup() => null;
+        public bool Write(string text) { Writes++; return true; }
+        public uint SequenceNumber() => (uint)Writes;
+        public bool Restore(ClipboardBackup backup) => false;
+        public uint ClipboardSequenceNumber() => SequenceNumber();
+        public string? ReadClipboardText() => null;
+        public bool WriteClipboardText(string? text) => Write(text ?? "");
+        public bool OwnsClipboard() => false;
+        public void SendCopyKeystroke() => throw new NotSupportedException();
+        public void SendPasteKeystroke() => Pastes++;
+        public bool ModifiersHeld() => false;
+        public void Wait(TimeSpan duration) { }
+    }
+
     /// <summary>
     /// 探针命令 reverse-select（用户需求 2026-10-05：译文能用鼠标选取复制）。把一句话放进
     /// 输入框，等后端译完，看结算后的输出是不是可选取的只读框；选中开头几个字，问一声
@@ -27,15 +123,19 @@ internal partial class ReverseInputWindow
     /// </summary>
     internal async Task<string> ProbeSelectableOutput(string text, string picture)
     {
+        var log = new StringBuilder();
+        void State(string stage) => log.AppendLine(FormattableString.Invariant(
+            $"state|stage={stage}|visible={IsVisible}|ending={_ending}|active={IsActive}|status={_session.Status}|composing={_session.Composing}|armed={_tick.IsEnabled}|pending={_session.TimeUntilTick() is not null}"));
+        State("summoned");
         InputBox.Text = text;
+        State("typed");
         for (var waited = 0; waited < 60 && (_session.Running || _session.SettledOutput is null); waited++)
         {
             await Task.Delay(100);
         }
 
         await Dispatcher.Yield(DispatcherPriority.ContextIdle);
-
-        var log = new StringBuilder();
+        State("settled");
         log.AppendLine(FormattableString.Invariant(
             $"settled|box={OutputDoc.IsVisible}|readOnly={OutputDoc.IsReadOnly}|label=False|text={OutputDoc.Shown}"));
 
@@ -67,6 +167,23 @@ internal partial class ReverseInputWindow
             $"selected|text={OutputDoc.Selection.Text}|canCopy={ApplicationCommands.Copy.CanExecute(null, OutputDoc)}"));
 
         SavePicture(picture);
+
+        // 组合期间 TextChanged 已送达，提交时没有第二次 TextChanged。不能提前发，也不能漏发。
+        InputBox.Focus();
+        void Compose(RoutedEvent kind)
+        {
+            var composition = new TextComposition(InputManager.Current, InputBox, "test");
+            InputBox.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice, composition)
+                { RoutedEvent = kind });
+        }
+        Compose(TextCompositionManager.PreviewTextInputStartEvent);
+        InputBox.Text = "ime sample";
+        await Task.Delay(ReverseInputSession.Debounce + TimeSpan.FromMilliseconds(100));
+        var held = _session.Composing && !_session.Running && _session.SettledOutput is null;
+        Compose(TextCompositionManager.PreviewTextInputEvent);
+        for (var i = 0; i < 60 && _session.SettledOutput is null; i++) await Task.Delay(50);
+        var finished = !_session.Composing && _session.SettledOutput == DebugFakeBackend.Prefix + "ime sample";
+        log.AppendLine($"composition|held={held}|finished={finished}");
         return log.ToString();
     }
 

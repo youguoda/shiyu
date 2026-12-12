@@ -115,7 +115,8 @@ internal partial class BarWindow
 
         if (preview.ProbePinned)
         {
-            preview.ProbeClickPin();   // 拔 → 立即收起。
+            preview.ProbeClickPin();
+            if (preview.ProbeDiscardVisible) preview.ProbeConfirmDiscard();
         }
         else
         {
@@ -174,7 +175,8 @@ internal partial class BarWindow
         _preview!.ProbeClickPin();
         await Task.Delay(200);
         var pinChips = _preview.ProbeChipActions;
-        _preview.ProbeSetDraft("DRAFT-A-0123456789");
+        var safe = _preview.ProbeCanResumeDraft("DRAFT-A-0123456789");
+        log.AppendLine($"w|step=draft|safe={safe}|actionsVisible={_preview.ProbeActionRowVisible}");
         await ClosePreviewAsync();
         await ProbeShowPreviewForAsync(textB);
         var shown = _preview!;
@@ -205,8 +207,10 @@ internal partial class BarWindow
         firedBefore = ProbeSinkFired;
         var clickedC = _preview.ProbeChipClick("save-as-new");
         await Task.Delay(500);
+        var saved = !_preview.HasEditedText && _store.Count() == store0 + 1
+            && _workbenchSink.LastOrDefault() == $"save-as-new:{textB.Id}:DRAFT-B-9876543210";
         log.AppendLine(FormattableString.Invariant(
-            $"w|step=C-accumulate|clicked={clickedC}|clicksFired={ProbeSinkFired - firedBefore}|store={_store.Count() - store0}"));
+            $"w|step=C-accumulate|clicked={clickedC}|clicksFired={ProbeSinkFired - firedBefore}|store={_store.Count() - store0}|saved={saved}"));
         await ClosePreviewAsync();
 
         // D. 文字→图片→链接：芯片表随形态换，残留的下一显还带着上一形态。
@@ -236,11 +240,18 @@ internal partial class BarWindow
         await ProbeShowPreviewForAsync(img1);
         _preview!.ProbeClickPin();
         await Task.Delay(300);
+        _ = _preview.ProbeZoomCosts();
+        for (var tick = 0; tick < 4; tick++) _preview.ProbeWheel(120);
+        await Task.Delay(200);
+        var burstScale = _preview.ProbeScale;
+        log.AppendLine(FormattableString.Invariant(
+            $"w|step=burst|scale={burstScale:F6}|{_preview.ProbeZoomCosts()}"));
         var center = _preview.ProbeImageCenter;
         await _preview.ProbePressAtAsync(center.X, center.Y);
         await _preview.ProbeMoveToAsync(center.X + 40, center.Y + 20);
         await _preview.ProbeReleaseAsync();
         var originAfterPan = _preview.ProbeOrigin;
+        _preview.ProbeWheel(120); // 尚未布局的下一拍也不能串到下一张图。
         await ClosePreviewAsync();
         await ProbeShowPreviewForAsync(img2);
         log.AppendLine(FormattableString.Invariant(
@@ -285,10 +296,10 @@ internal partial class BarWindow
             await Task.Delay(60);
         }
 
-        await _preview.ProbeDoubleClickAtAsync(_preview.ProbeImageCenter.X, _preview.ProbeImageCenter.Y);
+        await _preview.ProbeDoubleClickAsync();
         await Task.Delay(250);
         log.AppendLine(FormattableString.Invariant(
-            $"w|step=G-esc-dblclick|editStillVisible={editStillVisible}|scaleAfterDblClick={_preview.ProbeScale:F6}"));
+            $"w|step=G-esc-dblclick|editStillVisible={editStillVisible}|square={_preview.ProbeSquare}|size={_preview.ProbeWindowSize}|scaleAfterDblClick={_preview.ProbeScale:F6}"));
         await ClosePreviewAsync();
 
         // H. 钉住后整窗可拖：拖 (60, 40)（局部 DIP），窗口跟动；同卡再显不回锚。
@@ -297,8 +308,10 @@ internal partial class BarWindow
         await Task.Delay(300);
         var xy0 = _preview.ProbeWindowXY;
         var hCenter = _preview.ProbeImageCenter;
-        await _preview.ProbePressAtAsync(hCenter.X, hCenter.Y);
-        await _preview.ProbeMoveToAsync(hCenter.X + 60, hCenter.Y + 40);
+        var startedDrag = await _preview.ProbePressAtAsync(hCenter.X, hCenter.Y);
+        var atStart = _preview.ProbeDragState();
+        var movedDrag = await _preview.ProbeMoveToAsync(hCenter.X + 60, hCenter.Y + 40);
+        var atMove = _preview.ProbeDragState();
         await _preview.ProbeReleaseAsync();
         await Task.Delay(150);
         var xy1 = _preview.ProbeWindowXY;
@@ -306,7 +319,7 @@ internal partial class BarWindow
         await ProbeSettleAsync();
         var xy2 = _preview.ProbeWindowXY;
         log.AppendLine(FormattableString.Invariant(
-            $"w|step=H-window-drag|xy0={xy0}|xy1={xy1}|xy2={xy2}"));
+            $"w|step=H-window-drag|xy0={xy0}|xy1={xy1}|xy2={xy2}|pressed={startedDrag}|moved={movedDrag}|pinned={_preview.ProbePinned}|start={atStart}|move={atMove}"));
         await ClosePreviewAsync();
 
         // I. 颜色条目：芯片表只有「复制色值」——不碰剪贴板，只验表。
@@ -376,8 +389,9 @@ internal partial class BarWindow
     internal async Task<string> ProbeMultiPinAsync()
     {
         var log = new StringBuilder();
-        var rows = VisibleRows.Where(card => card.Kind != EntryKind.Files).Take(13).ToList();
-        if (rows.Count < 13)
+        var rows = VisibleRows.Where(card => card.Kind != EntryKind.Files)
+            .OrderByDescending(card => card.Kind == EntryKind.Text).Take(13).ToList();
+        if (rows.Count < 13 || rows[7].Kind != EntryKind.Text)
         {
             return FormattableString.Invariant($"multipin|cards={rows.Count}\n");
         }
@@ -397,6 +411,8 @@ internal partial class BarWindow
         (visible, pinned) = ProbePreviewWindows();
         log.AppendLine(FormattableString.Invariant(
             $"second|visible={visible}|pinned={pinned}|aside={_pinnedPreviews.Count}|shows={_preview?.CardId == rows[1].Id}"));
+        var edited = _preview!;
+        edited.ProbeSetDraft("keep this draft");
 
         RunPreviewCommand(_previewPolicy.SpaceDown(rows[2].Id));
         await Settle();
@@ -413,17 +429,19 @@ internal partial class BarWindow
         log.AppendLine(FormattableString.Invariant(
             $"unpin|visible={visible}|pinned={pinned}|aside={_pinnedPreviews.Count}|closed={oldest is not null && !Application.Current.Windows.OfType<PreviewWindow>().Contains(oldest)}"));
 
+        var peak = 0;
         foreach (var card in rows.Skip(3).Take(10))
         {
             Select(card);
             PinPreviewFromKey();
             await Task.Delay(120);
+            peak = Math.Max(peak, ProbePreviewWindows().Pinned);
         }
 
         await Settle();
         (visible, pinned) = ProbePreviewWindows();
         log.AppendLine(FormattableString.Invariant(
-            $"cap|visible={visible}|pinned={pinned}|aside={_pinnedPreviews.Count}|newest={_preview?.CardId == rows[12].Id}"));
+            $"cap|visible={visible}|pinned={pinned}|peak={peak}|draft={edited.IsVisible && edited.ProbeDraftTextIs("keep this draft")}|newest={_preview?.CardId == rows[12].Id}"));
 
         // 删掉一张钉在一旁的卡：钉着它的那扇强制收起、关掉。
         var doomedId = _pinnedPreviews.LastOrDefault()?.CardId;
@@ -443,6 +461,25 @@ internal partial class BarWindow
         log.AppendLine(FormattableString.Invariant(
             $"toggle|newestPinned={Application.Current.Windows.OfType<PreviewWindow>().Any(window => window.IsVisible && window.IsPinned && window.CardId == rows[12].Id)}"));
 
+        ClosePinnedPreviews();
+        foreach (var card in rows.Take(8))
+        {
+            Select(card);
+            PinPreviewFromKey();
+            _preview!.ProbeSetDraft($"draft {card.Id}");
+        }
+
+        // 只预览第九张时不淘汰；八个窗口均有修改时点击图钉也不能丢弃任何一个。
+        RunPreviewCommand(_previewPolicy.SpaceDown(rows[8].Id));
+        await Settle();
+        var beforePin = ProbePreviewWindows();
+        _preview!.ProbeClickPin();
+        await Settle();
+        var intact = rows.Take(8).All(card => _pinnedPreviews.Any(window =>
+            window.CardId == card.Id && window.IsVisible && window.IsPinned && window.ProbeDraftTextIs($"draft {card.Id}")));
+        log.AppendLine(FormattableString.Invariant(
+            $"drafts|visibleBefore={beforePin.Visible}|pinnedBefore={beforePin.Pinned}|intact={intact}|ninthPinned={_preview.IsPinned}"));
+        RunPreviewCommand(_previewPolicy.SpaceUp());
         ClosePinnedPreviews();
         _preview?.TakeDown(force: true);
         return log.ToString();
@@ -479,7 +516,7 @@ internal partial class BarWindow
         {
             if (!await preview.ProbeWheelAtAsync(center.X, center.Y, 120))
             {
-                log.AppendLine("anchor|cursor=False");
+                log.AppendLine($"anchor|cursor=False|error={preview.ProbeCursorError}");
                 return log.ToString();
             }
 
@@ -487,22 +524,30 @@ internal partial class BarWindow
         }
 
         var scale1 = preview.ProbeScale;
+        var originBeforePan = preview.ProbeOrigin;
+        var overflow = preview.ProbeOverflow;
         await preview.ProbePressAtAsync(center.X, center.Y);
+        var start = preview.ProbeDragState();
         await preview.ProbeMoveToAsync(center.X + 40, center.Y + 20);
+        var end = preview.ProbeDragState();
         await preview.ProbeReleaseAsync();
         var originAfterPan = preview.ProbeOrigin;
 
         // 第二段缩放钉在同一个屏幕点——框的可见中心（放大后内容中心早已在框外，绕框外的点放大会撞上平移的边界）：
         // 漂移只许来自处理器自己的锚点算术。起点读数在平移之后、就在这一点上读。
         var fixedScreen = preview.ProbeBoxCenterOnScreen;
-        preview.ProbeCursorToScreen(fixedScreen.X, fixedScreen.Y);
+        if (!preview.ProbeCursorToScreen(fixedScreen.X, fixedScreen.Y))
+        {
+            log.AppendLine($"anchor|cursor=False|error={preview.ProbeCursorError}");
+            return log.ToString();
+        }
         await PreviewWindow.ProbePumpAsync();
         var u1 = preview.ProbeLocalUnderCursor;
         for (var tick = 0; tick < 4; tick++)
         {
             if (!preview.ProbeCursorToScreen(fixedScreen.X, fixedScreen.Y))
             {
-                log.AppendLine("anchor|cursor=False");
+                log.AppendLine($"anchor|cursor=False|error={preview.ProbeCursorError}");
                 return log.ToString();
             }
 
@@ -515,7 +560,7 @@ internal partial class BarWindow
         var u2 = preview.ProbeLocalUnderCursor;
         var drift = ProbeDistance(u1, u2);
         log.AppendLine(FormattableString.Invariant(
-            $"anchor|scale1={scale1:F6}|u1={u1}|originAfterPan={originAfterPan}|scale2={scale2:F6}|u2={u2}|drift={drift:F3}"));
+            $"anchor|scale1={scale1:F6}|u1={u1}|originBeforePan={originBeforePan}|originAfterPan={originAfterPan}|overflow={overflow:F4}|start={start}|end={end}|scale2={scale2:F6}|u2={u2}|drift={drift:F3}"));
         await ClosePreviewAsync();
         return log.ToString();
     }
@@ -548,14 +593,18 @@ internal partial class BarWindow
             return "zoom|cards=False\n";
         }
 
-        await ProbeZoomRoundsAsync(large, "large", log, withPan: true);
-        await ProbeZoomRoundsAsync(small, "small", log, withPan: false);
+        // Rendering 的订阅本身会让 WPF 不停渲染静止窗口。相同负载独立跑两次，
+        // 第一遍测输入、第二遍测帧隙；第二遍的输入延迟也保留在原始日志供交叉排查。
+        await ProbeZoomRoundsAsync(large, "large", log, withPan: true, frames: false);
+        await ProbeZoomRoundsAsync(small, "small", log, withPan: false, frames: false);
+        await ProbeZoomRoundsAsync(large, "largeFrames", log, withPan: true, frames: true);
+        await ProbeZoomRoundsAsync(small, "smallFrames", log, withPan: false, frames: true);
         return log.ToString();
     }
 
     /// <summary>放大 120 拍（+ 平移 30 拍 + 收尾 40 拍）逐段量：Input 针（UI 线程）与
     /// CompositionTarget.Rendering 帧间隙（渲染线程——HighQuality 重滤波的卡顿只有这里抓得到）。</summary>
-    private async Task ProbeZoomRoundsAsync(BarCard card, string label, StringBuilder log, bool withPan)
+    private async Task ProbeZoomRoundsAsync(BarCard card, string label, StringBuilder log, bool withPan, bool frames)
     {
         await ProbeShowPreviewForAsync(card);
         if (_preview is not { IsVisible: true } preview)
@@ -567,7 +616,15 @@ internal partial class BarWindow
         preview.ProbeClickPin();
         await Task.Delay(300);
         await ProbeWaitOriginalAsync();
-        var center = preview.ProbeImageCenter;
+        var wheelAt = preview.ProbeBoxCenterOnScreen;
+        if (!preview.ProbeCursorToScreen(wheelAt.X, wheelAt.Y))
+        {
+            log.AppendLine($"zoom|img={label}|cursor=False|error={preview.ProbeCursorError}");
+            await ClosePreviewAsync();
+            return;
+        }
+        await PreviewWindow.ProbePumpAsync();
+        _ = preview.ProbeZoomCosts(); // 清掉上一张图收尾缩小和双击的样本。
 
         var clock = Stopwatch.StartNew();
         var started = new Dictionary<DispatcherOperation, long>();
@@ -607,7 +664,7 @@ internal partial class BarWindow
             lastFrame = now;
         }
 
-        CompositionTarget.Rendering += OnRendering;
+        if (frames) CompositionTarget.Rendering += OnRendering;
         Dispatcher.Hooks.OperationStarted += OnStarted;
         Dispatcher.Hooks.OperationCompleted += OnEnded;
         Dispatcher.Hooks.OperationAborted += OnEnded;
@@ -633,6 +690,31 @@ internal partial class BarWindow
                 $"{name}|img={label}|ms={watch.Elapsed.TotalMilliseconds:F0}|pings={input.Count}|inputMaxMs={At(input, 0.999):F0}|inputP95Ms={At(input, 0.95):F0}|longestOpMs={longestMs:F0}|busyPct={busyPct:F0}|frames={frame.Count}|gapMaxMs={At(frame, 0.999):F0}|gapP95Ms={At(frame, 0.95):F0}"));
         }
 
+        // UI 线程上的 await Delay 会把后续轮次按 Normal 插到 Input 前面，
+        // 即便只发空轮次也测到了 74ms P95。改从后台按原 16ms 间隔独立投递到输入队列。
+        // 不等 UI 消化上一拍才发下一拍；保留原有采样，另量所有滚轮从入队到处理的时间。
+        async Task WheelBurst(int count, int delta)
+        {
+            var waits = new List<double>();
+            await Task.Run(async () =>
+            {
+                var dispatched = new Task[count];
+                for (var tick = 0; tick < count; tick++)
+                {
+                    var posted = clock.ElapsedTicks;
+                    dispatched[tick] = Dispatcher.InvokeAsync(() =>
+                    {
+                        waits.Add((clock.ElapsedTicks - posted) * 1000.0 / Stopwatch.Frequency);
+                        preview.ProbeWheel(delta);
+                    }, DispatcherPriority.Input).Task;
+                    await Task.Delay(16);
+                }
+                await Task.WhenAll(dispatched);
+            });
+            log.AppendLine(FormattableString.Invariant(
+                $"wheel|img={label}|delta={delta}|count={waits.Count}|maxMs={At(waits, 1):F1}|p95Ms={At(waits, 0.95):F1}"));
+        }
+
         // 适应时图源的像素数：放大一开始就会换全尺寸原图，得在放大前记下。
         var fitPixels = preview.ProbeSourcePixels;
         var fitWindow = preview.ProbeWindowSize;
@@ -642,11 +724,7 @@ internal partial class BarWindow
         var latFrom = latencies.Count;
         var gapFrom = gaps.Count;
         var watch = Stopwatch.StartNew();
-        for (var tick = 0; tick < 120; tick++)
-        {
-            preview.ProbeWheel(120);
-            await Task.Delay(16);
-        }
+        await WheelBurst(120, 120);
 
         await Task.Delay(150);
         var scaleAfterUp = preview.ProbeScale;
@@ -671,16 +749,20 @@ internal partial class BarWindow
             latFrom = latencies.Count;
             gapFrom = gaps.Count;
             watch.Restart();
-            await preview.ProbePressAtAsync(center.X, center.Y);
+            var center = preview.ProbeViewportPoint(0, 0);
+            var origin = preview.ProbeOrigin;
+            var moved = await preview.ProbePressAtAsync(center.X, center.Y);
             for (var step = 1; step <= 30; step++)
             {
-                await preview.ProbeMoveToAsync(center.X + step, center.Y + step / 2.0);
+                var point = preview.ProbeViewportPoint(step * 2, step);
+                moved &= await preview.ProbeMoveToAsync(point.X, point.Y);
                 await Task.Delay(16);
             }
 
             await preview.ProbeReleaseAsync();
             await Task.Delay(150);
             Emit("pan", watch, latFrom, gapFrom, busyFrom);
+            log.AppendLine($"panMoved|img={label}|ok={moved && origin != preview.ProbeOrigin}|start={origin}|end={preview.ProbeOrigin}");
         }
 
         // 收尾段：一路缩到底（顺带核钳制与回零：缩过适应档之后窗口跟着缩，框内不再有平移）。
@@ -688,11 +770,7 @@ internal partial class BarWindow
         latFrom = latencies.Count;
         gapFrom = gaps.Count;
         watch.Restart();
-        for (var tick = 0; tick < 40; tick++)
-        {
-            preview.ProbeWheel(-120);
-            await Task.Delay(16);
-        }
+        await WheelBurst(40, -120);
 
         await Task.Delay(150);
         Emit("wind", watch, latFrom, gapFrom, busyFrom);
@@ -706,17 +784,18 @@ internal partial class BarWindow
         // 双击 → 小方块，再双击 → 原图一比一（用户需求 2026-10-28）。
         await Task.Delay(600);
         var expectedActual = preview.ProbeActualSizeScale;
-        await preview.ProbeDoubleClickAtAsync(center.X, center.Y);
+        await preview.ProbeDoubleClickAsync();
         await Task.Delay(250);
         var square = preview.ProbeSquare;
         var squareWindow = preview.ProbeWindowSize;
         await Task.Delay(600);
-        await preview.ProbeDoubleClickAtAsync(center.X, center.Y);
+        await preview.ProbeDoubleClickAsync();
         await Task.Delay(250);
+        var rendered = preview.ProbeDisplayedPixels();
         log.AppendLine(FormattableString.Invariant(
-            $"actual|img={label}|square={square}|squareWindow={squareWindow}|expected={expectedActual:F4}|scale={preview.ProbeScale:F4}|stillSquare={preview.ProbeSquare}|window={preview.ProbeWindowSize}"));
+            $"actual|img={label}|square={square}|squareWindow={squareWindow}|expected={expectedActual:F4}|scale={preview.ProbeScale:F4}|stillSquare={preview.ProbeSquare}|window={preview.ProbeWindowSize}|pixelsX={rendered.Width:F2}|pixelsY={rendered.Height:F2}"));
 
-        CompositionTarget.Rendering -= OnRendering;
+        if (frames) CompositionTarget.Rendering -= OnRendering;
         Dispatcher.Hooks.OperationStarted -= OnStarted;
         Dispatcher.Hooks.OperationCompleted -= OnEnded;
         Dispatcher.Hooks.OperationAborted -= OnEnded;

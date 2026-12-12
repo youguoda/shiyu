@@ -9,7 +9,7 @@ public static class BarKeyboard
 {
     public enum EscapeAction
     {
-        /// <summary>The innermost layer: whatever preview is open goes away.</summary>
+        /// <summary>Only a temporary preview belongs to the bar's escape stack.</summary>
         ClosePreview,
 
         /// <summary>The search query empties, list returns to full.</summary>
@@ -30,8 +30,8 @@ public static class BarKeyboard
     }
 
     /// <summary>
-    /// Escape undoes the most recent step, not the whole session: the preview,
-    /// then each filter layer from most-recently-touched to coarsest (query,
+    /// Escape follows a fixed priority, not the order in which filters changed:
+    /// the temporary preview, then the filters (query,
     /// subtype, tag, type, favourite, group), and only when every layer is
     /// clear does it hide the window. The footer's "Esc …" hint reads the same
     /// stack, so what the text promises is what the key does.
@@ -87,6 +87,18 @@ public static class BarKeyboard
     public static int Cycle(int current, int delta, int count)
         => count <= 1 ? current : ((current + delta) % count + count) % count;
 
+    public static string EscapeHint(EscapeAction action) => action switch
+    {
+        EscapeAction.ClosePreview => "Esc 收起预览",
+        EscapeAction.ClearQuery => "Esc 清空搜索",
+        EscapeAction.ClearSubtypeFilter => "Esc 清除子类型",
+        EscapeAction.ClearTagFilter => "Esc 清除标签",
+        EscapeAction.ClearTypeFilter => "Esc 清除类型",
+        EscapeAction.ClearFavoriteFilter => "Esc 显示全部收藏状态",
+        EscapeAction.ClearGroupFilter => "Esc 清除分组",
+        _ => "Esc 隐藏",
+    };
+
     // --- 按键归属（用户需求 2026-10-22：选中卡片按 P 置顶，P 却打进了搜索框） -----------------
     //
     // 窄条有两种状态，看你最近一次在做什么：搜（焦点在搜索框，按键是打字）与挑（点了卡片、或搜索框
@@ -119,16 +131,12 @@ public static class BarKeyboard
         };
 
     /// <summary>
-    /// 数字键这一下是编号粘贴还是打字：挑的时候、搜索框空着时是粘贴；搜索框里已经有字时是打字（能搜
-    /// 「2024」、电话号码），要粘贴就 Ctrl+数字。
+    /// 主动搜索（点击搜索框、Ctrl+F 或已经输入过）不同于呼出时自动聚焦。
+    /// 空查询不代表放弃搜索。Shift+数字、Alt+数字等组合绝不触发编号粘贴。
     /// </summary>
-    public static bool DigitPastes(Focus focus, bool hasQuery, bool controlOnly)
-        => focus switch
-        {
-            Focus.List => true,
-            Focus.Search => controlOnly || !hasQuery,
-            _ => false,
-        };
+    public static bool DigitPastes(Focus focus, bool hasQuery, bool explicitSearch, bool plain, bool controlOnly)
+        => focus != Focus.OtherField &&
+            (controlOnly || (plain && (focus == Focus.List || (!explicitSearch && !hasQuery))));
 
     /// <summary>←→ 换类型、按住 Space 预览：挑的时候，或搜索框空着时；搜到一半它们留给光标与空格。</summary>
     public static bool NavigationActs(Focus focus, bool hasQuery)

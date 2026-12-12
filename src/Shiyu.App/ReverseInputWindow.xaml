@@ -62,6 +62,13 @@
                                        TextBlock.LineHeight="{DynamicResource Line.ContentCompact}"
                                        TextBlock.LineStackingStrategy="BlockLineHeight"
                                        AutomationProperties.Name="译文（可选取复制）"/>
+                    <StackPanel x:Name="ResultActions" Orientation="Horizontal" HorizontalAlignment="Right"
+                                Margin="0,4,0,0" Visibility="Collapsed">
+                        <Button Style="{DynamicResource FlyoutButton}" Focusable="False" Padding="8,0"
+                                Content="复制" Click="OnCopyOutput" ToolTip="复制选中的文字或完整结果，不贴回"/>
+                        <Button Style="{DynamicResource FlyoutButton}" Focusable="False" Padding="8,0"
+                                Content="编辑 / 解释" Click="OnEditOutput" ToolTip="编辑选中文字或完整结果，再选词解释"/>
+                    </StackPanel>
                     <local:InfoBar x:Name="ErrorBar" Visibility="Collapsed"
                                    Severity="Danger" IsClosable="False"/>
                     <StackPanel x:Name="ErrorActions" Visibility="Collapsed" Orientation="Horizontal"

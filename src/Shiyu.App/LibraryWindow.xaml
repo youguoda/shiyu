@@ -203,8 +203,10 @@
                                Foreground="{DynamicResource Brush.TextTertiary}"
                                VerticalAlignment="Center" Margin="0,0,8,0"
                                IsHitTestVisible="False"/>
-                    <StackPanel x:Name="TokenHost" DockPanel.Dock="Left" Orientation="Horizontal"
-                                VerticalAlignment="Center"/>
+                    <ScrollViewer x:Name="TokenScroller" DockPanel.Dock="Left"
+                                  HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="TokenHost" Orientation="Horizontal" VerticalAlignment="Center"/>
+                    </ScrollViewer>
                     <TextBox x:Name="SearchBox" Padding="0" MinWidth="60"
                              Background="Transparent" BorderThickness="0"
                              VerticalContentAlignment="Center"
@@ -215,7 +217,7 @@
             </Border>
 
             <Button x:Name="FilterButton" Grid.Column="2" Style="{StaticResource CommandButton}"
-                    Margin="8,0,0,0" Click="OnFilterButtonClick" ToolTip="筛选：类型 / 日期 / 子类型 / 标签">
+                    Margin="8,0,0,0" Click="OnFilterButtonClick" ToolTip="筛选：类型 / 收藏 / 日期 / 子类型 / 自建分组 / 标签">
                 <StackPanel Orientation="Horizontal">
                     <TextBlock Text="&#xE71C;" FontFamily="{DynamicResource Font.Icon}"
                                FontSize="{DynamicResource Size.IconS}" VerticalAlignment="Center"/>
@@ -344,6 +346,8 @@
                                FontSize="{DynamicResource Size.IconS}" HorizontalAlignment="Center"
                                VerticalAlignment="Center"/>
                 </Button>
+                <Button x:Name="LogEditButton" Style="{StaticResource CommandButton}"
+                        Content="编辑 / 解释" Click="OnEditTranslation" ToolTip="打开所选译文的副本，可编辑、复制或继续解释"/>
             </StackPanel>
 
             <Button x:Name="LogClearButton" DockPanel.Dock="Right" Style="{StaticResource CommandButton}"
@@ -387,6 +391,7 @@
                      VirtualizingPanel.ScrollUnit="Pixel"
                      ItemTemplate="{StaticResource LogRowTemplate}"
                      PreviewMouseLeftButtonDown="OnLogPressed"
+                     PreviewMouseLeftButtonUp="OnLogReleased"
                      PreviewMouseMove="OnLogMouseMove"
                      MouseDoubleClick="OnLogDoubleClick"
                      SelectionChanged="OnLogSelectionChanged"/>

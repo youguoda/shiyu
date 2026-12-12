@@ -59,6 +59,10 @@ internal partial class ReverseInputWindow : Window
     private CancellationTokenSource? _inFlight;
     private PendingRestore? _pendingRestore;
     private Popup? _templateList;
+    private bool _ending;
+    private bool _logged;
+    private bool _openingEditor;
+    private ResultEditorWindow? _editor;
 
     /// <summary>不出声地存一条译文（原文、译文）：「自动复制译文」开着时贴回后用。</summary>
     private readonly Action<string, string>? _keepTranslation;
@@ -115,17 +119,18 @@ internal partial class ReverseInputWindow : Window
         _restoreTimer.Tick += (_, _) => FlushPendingRestore();
 
         // 组字状态：WPF 的 TextBox.Text 含着组字中的拼音，防抖要知道用户是不是还在选字。
-        TextCompositionManager.AddPreviewTextInputStartHandler(InputBox, (_, _) => _session.SetComposing(true));
+        TextCompositionManager.AddPreviewTextInputStartHandler(InputBox, (_, _) => SetComposing(true));
         TextCompositionManager.AddPreviewTextInputUpdateHandler(InputBox, OnCompositionUpdate);
-        TextCompositionManager.AddPreviewTextInputHandler(InputBox, (_, _) => _session.SetComposing(false));
-        InputBox.LostKeyboardFocus += (_, _) => _session.SetComposing(false);
+        TextCompositionManager.AddPreviewTextInputHandler(InputBox, (_, _) => SetComposing(false));
+        InputBox.LostKeyboardFocus += (_, _) => SetComposing(false);
 
+        // 从编辑器回到输入框之后，下一次失焦重新走普通规则。
+        Activated += (_, _) => DetachEditor();
         IsVisibleChanged += (_, e) =>
         {
             if (!(bool)e.NewValue)
             {
-                _tick.Stop();
-                CloseTemplateList();
+                EndSession();
             }
         };
 
@@ -208,6 +213,7 @@ internal partial class ReverseInputWindow : Window
         var anchor = ScreenGeometry.CaretPosition() ?? ScreenGeometry.CursorPosition();
 
         // 上一次的原文、输出与方向都不带进新的一次；运行时模板沿用。
+        _ending = false;
         Apply(_session.Open(_template, _settings.PromptTemplatesApply));
         InputBox.Clear();
         RenderState();
@@ -316,13 +322,20 @@ internal partial class ReverseInputWindow : Window
     /// </summary>
     private void OnLostFocus(object? sender, EventArgs e)
     {
-        if (!IsVisible || Pinned || _templateList is { IsOpen: true } || !_session.ShouldHideOnFocusLoss())
+        if (!IsVisible || _ending || Pinned || _openingEditor
+            || _templateList is { IsOpen: true } || !_session.ShouldHideOnFocusLoss())
         {
             return;
         }
 
+        if (_editor is { } editor)
+        {
+            // Show 并不保证编辑器一定获准激活；不能因为它还开着就永久忽略普通失焦。
+            CheckHandoff(editor);
+            return;
+        }
+
         LogSettled();
-        Apply(_session.Escape());
         HideNow();
     }
 
@@ -332,17 +345,28 @@ internal partial class ReverseInputWindow : Window
     /// </summary>
     private void LogSettled()
     {
-        if (_session.SettledOutput is { } output)
+        // 钉住贴回后再关、Hide 引起的重入失焦，都不是另一份翻译。
+        if (!_logged && _session.SettledOutput is { } output)
         {
+            _logged = true;
             _logTranslation?.Invoke(_session.Text, output, _session.Template.Name);
         }
     }
 
-    private void HideNow()
+    private void EndSession()
     {
+        if (_ending) return;
+        _ending = true;
+        DetachEditor();
         _tick.Stop();
+        _session.Escape();
         CancelInFlight();
         CloseTemplateList();
+    }
+
+    private void HideNow()
+    {
+        EndSession();
         Pinned = false;
         UpdatePinVisual();
         Hide();
@@ -401,10 +425,11 @@ internal partial class ReverseInputWindow : Window
     /// <summary>Esc：取消在途请求并关闭，不贴回；回到原来的窗口（与窄条的 Esc 同）。</summary>
     private void CancelAndClose()
     {
+        if (_ending) return;
+        var restore = IsActive && !_openingEditor && _editor is null;
         LogSettled();
-        Apply(_session.Escape());
         HideNow();
-        _returnTo.Restore();
+        if (restore) _returnTo.Restore();
     }
 
     // --- 键盘 ---------------------------------------------------------------------------
@@ -414,20 +439,24 @@ internal partial class ReverseInputWindow : Window
         // IME：WPF 里组字中的按键以 Key.ImeProcessed 到达，组字中的 Enter、Esc、Tab 一律交给输入法。
         // 不要照搬窄条的"ImeProcessed 归一到真实键"——那是为了让字母动作在中文输入法下也能触发
         // （票 24/26），这里要的恰恰相反：Enter 在组字时是"选字上屏"，不是"贴回"。
-        if (e.Key == Key.ImeProcessed)
+        if (e.Handled || e.Key == Key.ImeProcessed || _session.Composing)
         {
             return;
         }
 
-        // 模板列表是一层：Esc 先收它，不关窗口。
-        if (e.Key == Key.Escape && _templateList is { IsOpen: true })
+        // 模板列表是一层：Esc 先收它；选模板的 Enter 也不能变成贴回。
+        if (_templateList is { IsOpen: true })
         {
-            e.Handled = true;
-            CloseTemplateList();
-            InputBox.Focus();
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                CloseTemplateList();
+                InputBox.Focus();
+            }
             return;
         }
 
+        if (InputManager.Current.IsInMenuMode) return;
         var modifiers = Keyboard.Modifiers;
 
         switch (e.Key)
@@ -438,12 +467,12 @@ internal partial class ReverseInputWindow : Window
 
             case Key.Enter:
                 e.Handled = true;
-                Apply(_session.Enter());
+                if (!e.IsRepeat) Apply(_session.Enter());
                 break;
 
             case Key.Escape:
                 e.Handled = true;
-                OnEscapeKey();
+                if (!e.IsRepeat) OnEscapeKey();
                 break;
 
             case Key.Tab when (modifiers & (ModifierKeys.Control | ModifierKeys.Alt)) == 0:
@@ -469,12 +498,21 @@ internal partial class ReverseInputWindow : Window
     private void OnInputChanged(object sender, TextChangedEventArgs e)
         => Apply(_session.TextChanged(InputBox.Text));
 
+    // 候选上屏前 TextBox 可能已经含有最终文字。提交或取消时未必再发 TextChanged，
+    // 因此组字状态改变后也要同步防抖计时器；关窗失焦不能再启动请求。
+    private void SetComposing(bool composing)
+    {
+        if (_ending || _session.Composing == composing) return;
+        _session.SetComposing(composing);
+        ArmTick();
+    }
+
     /// <summary>组字被取消（Esc、退格删空）时没有最后一次提交事件：组字文本空了就算结束。</summary>
     private void OnCompositionUpdate(object sender, TextCompositionEventArgs e)
     {
         if (e.TextComposition.CompositionText.Length == 0 && e.TextComposition.Text.Length == 0)
         {
-            _session.SetComposing(false);
+            SetComposing(false);
         }
     }
 
@@ -482,6 +520,7 @@ internal partial class ReverseInputWindow : Window
 
     private void Apply(ReverseInputStep step)
     {
+        if (_ending) return;
         // 在途的请求：有新的运行或明确的取消，旧的就作废。序号已经保证它的结果不会上屏，
         // 这里再把它真的停下来——省 token，也别让一次没人要的流继续占着连接。
         if (step.CancelRun || step.Run is not null)
@@ -491,14 +530,15 @@ internal partial class ReverseInputWindow : Window
 
         if (step.Run is { } run)
         {
+            _logged = false;
             StartRun(run);
         }
 
         RenderState();
         ArmTick();
 
-        // 贴回放在最后：它会隐藏窗口，此前的渲染与定时器处理已经收尾。
-        if (step.Paste is { } text)
+        // Enter 等待的译文若在交出焦点后才到，只展示。不能抢回前台贴进其他窗口。
+        if (step.Paste is { } text && IsVisible && IsActive && !_openingEditor && _editor is null)
         {
             Commit(text);
         }
@@ -506,9 +546,9 @@ internal partial class ReverseInputWindow : Window
 
     private void CancelInFlight()
     {
-        _inFlight?.Cancel();
-        _inFlight?.Dispose();
+        var previous = _inFlight;
         _inFlight = null;
+        previous?.Cancel(); // 释放留给 StartRun 的 finally，后台任务可能还没开始读令牌。
     }
 
     private void ArmTick()
@@ -532,7 +572,8 @@ internal partial class ReverseInputWindow : Window
     private async void StartRun(ReverseRun run)
     {
         var cancellation = _inFlight = new CancellationTokenSource();
-        var backend = _backend();
+        var token = cancellation.Token;
+        bool Current() => ReferenceEquals(_inFlight, cancellation) && !_ending;
 
         // 出字的节拍（用户实录 2026-10-15，同翻译框）：流在后台线程上读；中间结果每一份都是到此为止
         // 的全文，只记下最新的一份，按节拍在 UI 线程上以低于输入的优先级交给会话——原来每一片都同步
@@ -543,6 +584,7 @@ internal partial class ReverseInputWindow : Window
 
         try
         {
+            var backend = _backend();
             var outcome = await Task.Run(() => ReverseInputRunner.RunAsync(
                 run,
                 backend,
@@ -551,18 +593,19 @@ internal partial class ReverseInputWindow : Window
                     latest.Set(seq, text);
                     StreamRefresh.Request(Dispatcher, cadence, clock, () =>
                     {
-                        if (latest.Take() is { } partial)
+                        if (Current() && latest.Take() is { } partial)
                         {
                             Apply(_session.Partial(partial.Seq, partial.Text));
                         }
                     });
                 },
-                cancellation.Token));
+                token));
 
-            Apply(ReverseInputRunner.Deliver(_session, outcome));
+            if (Current()) Apply(ReverseInputRunner.Deliver(_session, outcome));
         }
         catch (Exception failure)
         {
+            if (!Current()) return;
             Log.Event(LogEvent.TranslationFailed, failure, ("reverse", 1));
             Apply(_session.Failed(run.Seq, failure, failure.Message));
         }
@@ -615,7 +658,7 @@ internal partial class ReverseInputWindow : Window
         var target = _returnTo;
 
         // 翻译记录：贴回的就是这一次的结果，贴不贴得成都记（用户要的是这段文字）。记模型给的原文。
-        _logTranslation?.Invoke(_session.Text, text, _session.Template.Name);
+        LogSettled();
 
         // 贴回的是框里看到的样子（评审 2026-10-16 F-02：原文的 `**`、`#` 贴进微信就原样留在聊天框里，
         // 已知问题挂了四个版本）。留在剪贴板上、存进历史的也是这一份——用户粘贴出来的就是它。
@@ -651,7 +694,7 @@ internal partial class ReverseInputWindow : Window
             return;
         }
 
-        if (target.IsSomething && !target.Restore())
+        if (!target.IsSomething || target.BelongsToThisProcess || !target.Restore())
         {
             _tell(_paste.Leave(text)
                 ? "没能回到原来的输入框，译文已放进剪贴板，请手动粘贴。"
@@ -746,6 +789,8 @@ internal partial class ReverseInputWindow : Window
         // 正在拖的选区。贴回、自动复制拿的仍是 _session.Output 原文。
         OutputDoc.Show(output, streaming: _session.Running);
         OutputDoc.Visibility = output.Length > 0 || _session.Running ? Visibility.Visible : Visibility.Collapsed;
+        ResultActions.Visibility = _session.SettledOutput is not null && !_session.WantCommit
+            ? Visibility.Visible : Visibility.Collapsed;
 
         if (failed)
         {
@@ -773,6 +818,65 @@ internal partial class ReverseInputWindow : Window
         {
             OutputScroll.ScrollToEnd();
         }
+    }
+
+    private void OnEditOutput(object sender, RoutedEventArgs e)
+    {
+        if (!IsVisible || _ending || _openingEditor || _session.SettledOutput is null || _session.WantCommit) return;
+        DetachEditor();
+        _openingEditor = true;
+        try
+        {
+            // Show 既可能同步引起 Deactivated，也可能先返回。只保护这次交接，不钉住、
+            // 不重开会话、不改贴回目标；独立编辑器关闭也不向这里写回。
+            if (App.EditResult(OutputDoc.EditableText) is { IsVisible: true } editor && !_ending)
+            {
+                _editor = editor;
+                editor.Deactivated += OnEditorDeactivated;
+                editor.Closed += OnEditorClosed;
+            }
+        }
+        finally
+        {
+            _openingEditor = false;
+        }
+    }
+
+    private void OnEditorDeactivated(object? sender, EventArgs e)
+    {
+        if (sender is ResultEditorWindow editor) CheckHandoff(editor);
+    }
+
+    private void CheckHandoff(ResultEditorWindow editor)
+    {
+        // Deactivated 可能紧接着 Closed，或焦点回到输入框；等这一轮激活结束再判断。
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (!ReferenceEquals(_editor, editor) || editor.IsActive) return;
+            DetachEditor();
+            if (!IsActive) OnLostFocus(this, EventArgs.Empty);
+        }, DispatcherPriority.Background);
+    }
+
+    private void OnEditorClosed(object? sender, EventArgs e)
+    {
+        if (ReferenceEquals(sender, _editor)) DetachEditor();
+    }
+
+    private void DetachEditor()
+    {
+        if (_editor is not { } editor) return;
+        _editor = null;
+        editor.Deactivated -= OnEditorDeactivated;
+        editor.Closed -= OnEditorClosed;
+    }
+
+    private void OnCopyOutput(object sender, RoutedEventArgs e)
+    {
+        if (_session.SettledOutput is null || _session.WantCommit) return;
+        var text = OutputDoc.EditableText;
+        if (text.Length == 0) return;
+        HintText.Text = _paste.Leave(text) ? "已复制" : "复制失败，请重试";
     }
 
     // --- 回车按钮 -------------------------------------------------------------------------
@@ -845,7 +949,6 @@ internal partial class ReverseInputWindow : Window
     private void OnOpenSettings(object sender, RoutedEventArgs e)
     {
         // 设置窗要落到焦点上，输入框留在原地只会挡视线：关掉，不贴。
-        Apply(_session.Escape());
         HideNow();
         _openSettings();
     }
@@ -855,8 +958,7 @@ internal partial class ReverseInputWindow : Window
     /// <summary>应用退出时：在途请求取消、没还的剪贴板还回去（退出不该把译文留在用户的剪贴板上）。</summary>
     public void CloseForGood()
     {
-        _tick.Stop();
-        CancelInFlight();
+        EndSession();
         FlushPendingRestore();
         Close();
     }

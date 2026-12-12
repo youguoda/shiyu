@@ -82,7 +82,29 @@ public class BarKeyboardTests
     [InlineData(BarKeyboard.Focus.OtherField, false, false, false)]
     public void A_digit_pastes_unless_a_query_is_being_typed(
         BarKeyboard.Focus focus, bool hasQuery, bool controlOnly, bool pastes)
-        => Assert.Equal(pastes, BarKeyboard.DigitPastes(focus, hasQuery, controlOnly));
+        => Assert.Equal(pastes, BarKeyboard.DigitPastes(focus, hasQuery,
+            explicitSearch: false, plain: !controlOnly, controlOnly));
+
+    [Theory]
+    [InlineData(BarKeyboard.Focus.Search, true, false, false)]
+    [InlineData(BarKeyboard.Focus.Search, false, true, true)]
+    [InlineData(BarKeyboard.Focus.List, true, false, true)]
+    [InlineData(BarKeyboard.Focus.OtherField, false, true, false)]
+    [InlineData(BarKeyboard.Focus.List, false, false, false)]
+    [InlineData(BarKeyboard.Focus.Search, false, false, false)]
+    public void Explicit_search_reserves_the_first_digit_and_unrelated_modifiers_never_paste(
+        BarKeyboard.Focus focus, bool plain, bool control, bool expected)
+        => Assert.Equal(expected, BarKeyboard.DigitPastes(focus, hasQuery: false,
+            explicitSearch: true, plain, control));
+
+    [Fact]
+    public void The_footer_describes_the_next_layer_not_all_filters()
+    {
+        var actions = Enum.GetValues<BarKeyboard.EscapeAction>();
+        Assert.Equal(actions.Length, actions.Select(BarKeyboard.EscapeHint).Distinct().Count());
+        Assert.Equal("Esc 清空搜索", BarKeyboard.EscapeHint(
+            BarKeyboard.NextEscape(false, true, true, true, true, true, true)));
+    }
 
     [Fact]
     public void Arrows_start_picking_only_from_an_empty_search()

@@ -20,12 +20,12 @@ public static class PreviewImageZoom
     /// <summary>滚轮一步。</summary>
     public static double Step(double zoom, int delta) => zoom * (delta > 0 ? 1.25 : 0.8);
 
-    /// <summary>缩放的上下限：长边不小于 <see cref="MinSide"/>（原图本来就更小时不放大它），不大于适应档的 8 倍。</summary>
+    /// <summary>长边不小于 MinSide（小原图不强放大）；超长图即使要放大 8 倍以上，也应允许恢复到 1:1。</summary>
     public static double Clamp(double zoom, double naturalWidth, double naturalHeight, double fitZoom)
     {
         var longest = Math.Max(naturalWidth, naturalHeight);
         var min = longest > 0 ? Math.Min(fitZoom, MinSide / longest) : fitZoom;
-        return Math.Clamp(zoom, min, Math.Max(min, fitZoom * MaxOverFit));
+        return Math.Clamp(zoom, min, Math.Max(1.0, fitZoom * MaxOverFit));
     }
 
     /// <summary>
@@ -41,7 +41,9 @@ public static class PreviewImageZoom
         var fit = Math.Min(1.0, Math.Min(maxWidth / width, maxHeight / height));
         var boxWidth = Math.Max(1, Math.Round(width * fit * device)) / device;
         var boxHeight = Math.Max(1, Math.Round(height * fit * device)) / device;
-        return (boxWidth, boxHeight, width / boxWidth);
+        // 少量像素取整不是框内平移；长图以较长的那条边算实际缩放，避免一像素的窄边放大误差。
+        var overflow = width >= height ? width / boxWidth : height / boxHeight;
+        return (boxWidth, boxHeight, fit == 1 ? 1 : Math.Max(1, overflow));
     }
 
     /// <summary>

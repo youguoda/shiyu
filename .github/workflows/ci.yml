@@ -71,6 +71,14 @@ jobs:
       - name: 硬编码令牌检查
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/checks/no-hardcoded-tokens.ps1
 
+      # 验收命令包含 DEBUG 专属代码；先验证能编译、汇总器能如实返回失败。
+      # 这里不驱动桌面，不能代替真机的窗口、焦点和输入法检查。
+      - name: 调试探针编译
+        run: dotnet build src/Shiyu.App/Shiyu.App.csproj -c Debug --no-restore
+
+      - name: 探针汇总和退出码（无桌面）
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-run-all.ps1
+
       - name: 单测失败时上传结果
         if: failure() && (steps.test.outcome == 'failure' || steps.windows-test.outcome == 'failure')
         uses: actions/upload-artifact@v4

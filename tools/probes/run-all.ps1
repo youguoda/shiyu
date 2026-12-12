@@ -4,40 +4,61 @@
 # and writes it, with every screenshot, to %TEMP%\shiyu-probe-results
 # (never into the repository).
 #
-# "FAIL" on a defect:* check means the known visual defect was reproduced -
-# these are expected to be red until the corresponding fix lands, then turn
-# green as regression guards.
+# Exit 1 for any FAIL (including defect:* or a broken probe), 2 for SKIP
+# under -Strict with no FAIL, otherwise 0. Always report before exiting.
 #
 # ASCII only (see lib.ps1 header).
 
+[CmdletBinding(PositionalBinding = $false)]
 param(
-    [string]$Exe = '',
-    [switch]$SkipCoexistence
+    [Parameter(Position = 0)][string]$Exe = '',
+    [switch]$SkipCoexistence,
+    [switch]$Strict,
+    [Alias('Names')][string[]]$Name
 )
 
-. (Join-Path $PSScriptRoot 'lib.ps1')
-
-if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
-if (-not (Test-Path $Exe)) { throw "probe exe not found: $Exe (build src\Shiyu.App -c Debug first)" }
-
+$ErrorActionPreference = 'Stop'
+$script:ProbeResultRoot = Join-Path $env:TEMP 'shiyu-probe-results'
 $all = New-Object System.Collections.ArrayList
 $started = Get-Date
 
+# The only source of script names, including for subsets. Never discover
+# probe-*.ps1: some manual probes use real input, the clipboard or the network.
+$probeNames = @(
+    'bar', 'bar-newest', 'bar-sharp', 'panel', 'settings', 'library', 'quickbar', 'preview',
+    'tray', 'caret', 'tooltip', 'reverse-select', 'reverse-enter', 'settings-front', 'source-icons',
+    'content-size', 'panel-templates', 'translation-log', 'result-editor', 'interactions', 'preview-image',
+    'credentials', 'badge', 'bar-pin', 'scroll-lane', 'markdown', 'stream-jank', 'auto-backup',
+    'panel-dictionary', 'settings-more', 'panel-speech', 'ocr', 'vocabulary', 'degraded-shell',
+    'overlay-pin', 'preview-pin', 'folder-open-locate', 'bar-dock', 'retention', 'backup-nonempty',
+    'settings-cycle', 'bar-dock-start', 'bar-slide', 'bar-keys', 'bar-keys2', 'preview-workbench',
+    'preview-multipin', 'window-resize', 'preview-anchor', 'preview-zoom-perf',
+    'preview-decode-cost', 'preview-churn'
+)
+
+function Add-RunnerFailure([string]$Source, [string]$Detail) {
+    $null = $all.Add([pscustomobject]@{
+        Check = "runner:$Source"; Status = 'FAIL'; Detail = $Detail })
+    Write-Host "  [FAIL] runner:$Source - $Detail"
+}
+
 # --- coexistence with the user's real instance -------------------------------
 
-if (-not $SkipCoexistence) {
+function Invoke-CoexistenceChecks {
     Write-Host '== coexistence checks =='
 
     # 1. A probe must run while the REAL single-instance mutex is held by
     #    someone else - that is what "running beside the user's instance"
-    #    means. We hold Local\Shiyu ourselves for the duration.
-    $realMutex = New-Object System.Threading.Mutex($false, 'Local\Shiyu')
+    #    means. The caller holds Local\Shiyu for the duration.
     $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\coexist'
     & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir | Out-Null
     $probe = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd ''
-    Start-Sleep -Seconds 5
-    $alive = -not $probe.HasExited
-    Stop-ProbeApp $probe
+    try {
+        Start-Sleep -Seconds 5
+        $alive = -not $probe.HasExited
+    } finally {
+        Stop-ProbeApp $probe
+    }
     $null = $all.Add([pscustomobject]@{
         Check = 'coexistence:probe-beside-user-mutex'
         Status = $(if ($alive) { 'PASS' } else { 'FAIL' })
@@ -58,27 +79,86 @@ if (-not $SkipCoexistence) {
             Detail = 'a real Shiyu instance is running; the same-dir rejection test broadcasts an activation message' })
     } else {
         $a = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd ''
-        Start-Sleep -Seconds 3
-        $b = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd ''
-        $b.WaitForExit(15000) | Out-Null
-        $secondRejected = $b.HasExited
-        Stop-ProbeApp $a
+        $b = $null
+        try {
+            Start-Sleep -Seconds 3
+            $b = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd ''
+            $secondRejected = $b.WaitForExit(15000)
+        } finally {
+            if ($b) { Stop-ProbeApp $b }
+            Stop-ProbeApp $a
+        }
         $null = $all.Add([pscustomobject]@{
             Check = 'coexistence:probe-mutex-per-dir'
             Status = $(if ($secondRejected) { 'PASS' } else { 'FAIL' })
             Detail = 'second probe on the same data directory exited (mutex is per-directory)' })
     }
     Write-Host ("  [{0}] coexistence:probe-mutex-per-dir" -f $all[-1].Status)
-    $realMutex.Dispose()
 }
 
 # --- window probes ------------------------------------------------------------
 
-foreach ($name in @('bar', 'bar-newest', 'bar-sharp', 'panel', 'settings', 'library', 'quickbar', 'preview', 'tray', 'caret', 'tooltip', 'reverse-select', 'reverse-enter', 'settings-front', 'source-icons', 'content-size', 'panel-templates', 'translation-log', 'preview-image', 'credentials', 'badge', 'bar-pin', 'scroll-lane', 'markdown', 'stream-jank', 'auto-backup', 'panel-dictionary', 'settings-more', 'panel-speech', 'ocr', 'vocabulary', 'degraded-shell', 'overlay-pin', 'preview-pin', 'folder-open-locate', 'bar-dock', 'retention', 'backup-nonempty', 'settings-cycle', 'bar-dock-start', 'bar-slide', 'bar-keys', 'bar-keys2', 'preview-workbench', 'preview-multipin', 'window-resize', 'preview-anchor', 'preview-zoom-perf', 'preview-decode-cost', 'preview-churn')) {
-    Write-Host "== probe-$name =="
-    $script = Join-Path $PSScriptRoot "probe-$name.ps1"
-    $checks = & $script -Exe $Exe
-    foreach ($c in $checks) { $null = $all.Add($c) }
+function Invoke-WindowProbe([string]$ProbeName) {
+    $source = "probe-$ProbeName"
+    Write-Host "== $source =="
+    $path = Join-Path $PSScriptRoot "$source.ps1"
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "missing script: $source.ps1" }
+
+    # Consume the success stream as it arrives. Assignment would lose every
+    # preceding row if a probe threw after emitting some checks.
+    $row = 0
+    & $path -Exe $Exe | ForEach-Object {
+        $row++
+        if ($_.Check -isnot [string] -or [string]::IsNullOrWhiteSpace($_.Check) -or
+            $_.Status -isnot [string] -or $_.Status -cnotin @('PASS', 'FAIL', 'SKIP') -or
+            $_.Detail -isnot [string] -or [string]::IsNullOrWhiteSpace($_.Detail)) {
+            Add-RunnerFailure $source "invalid check #$row (expected Check, PASS/FAIL/SKIP and Detail): $_"
+        } else {
+            $null = $all.Add([pscustomobject]@{
+                Check = $_.Check; Status = $_.Status; Detail = $_.Detail })
+        }
+    }
+    if (-not $?) { throw 'probe command failed' }
+    if ($row -eq 0) { throw 'probe returned no checks' }
+}
+
+$selected = @()
+try {
+    if ($PSBoundParameters.ContainsKey('Name')) {
+        # powershell.exe -File on PS 5.1 passes comma-separated names as one string.
+        $requested = @(($Name -join ',') -split ',' | ForEach-Object { $_.Trim() })
+        foreach ($item in $requested) {
+            if ($item -notin $probeNames) { throw "invalid probe name: '$item'" }
+        }
+        $selected = @($probeNames | Where-Object { $_ -in $requested })
+    } else {
+        $selected = $probeNames
+    }
+    if ($selected.Count -eq 0) { throw 'invalid probe name: empty selection' }
+
+    . (Join-Path $PSScriptRoot 'lib.ps1')
+    if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+        throw "probe exe not found: $Exe (build src\Shiyu.App -c Debug first)"
+    }
+
+    if (-not $SkipCoexistence) {
+        $realMutex = $null
+        try {
+            $realMutex = New-Object System.Threading.Mutex($false, 'Local\Shiyu')
+            Invoke-CoexistenceChecks
+        } catch {
+            Add-RunnerFailure 'coexistence' $_.Exception.Message
+        } finally {
+            if ($realMutex) { $realMutex.Dispose() }
+        }
+    }
+    foreach ($probeName in $selected) {
+        try { Invoke-WindowProbe $probeName }
+        catch { Add-RunnerFailure "probe-$probeName" $_.Exception.Message }
+    }
+} catch {
+    Add-RunnerFailure 'setup' $_.Exception.Message
 }
 
 # --- report -------------------------------------------------------------------
@@ -88,18 +168,25 @@ $pass = @($all | Where-Object Status -eq 'PASS').Count
 $fail = @($all | Where-Object Status -eq 'FAIL').Count
 $skip = @($all | Where-Object Status -eq 'SKIP').Count
 
-""
-$all | Format-Table Check, Status, Detail -AutoSize | Out-String -Width 200 | ForEach-Object { $_ }
-""
-"TOTAL: {0} checks in {1}s -> PASS {2} / FAIL {3} / SKIP {4}" -f $all.Count, $elapsed, $pass, $fail, $skip
-"defect:* FAIL lines are the known visual P0s reproducing (expected red until fixed)."
-
-$report = @()
-$report += "shiyu probe run $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
-$report += "exe: $Exe"
-$report += ""
-$report += ($all | Format-Table Check, Status, Detail -AutoSize | Out-String -Width 200)
-$report += "TOTAL: PASS $pass / FAIL $fail / SKIP $skip ($($all.Count) checks, ${elapsed}s)"
-$report | Set-Content -Path (Join-Path $script:ProbeResultRoot 'results.txt') -Encoding ASCII
-
+# Use the same untruncated text for stdout and the file. Print first so a
+# write error cannot hide the checks, and never return success in that case.
+$report = @(
+    "shiyu probe run $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+    "exe: $Exe"
+    "probes: $($selected -join ',')"
+    "strict: $Strict"
+    if ($SkipCoexistence) { 'coexistence: EXCLUDED (-SkipCoexistence)' } else { 'coexistence: enabled' }
+    ''
+    '{0,-44} {1,-6} {2}' -f 'Check', 'Status', 'Detail'
+    foreach ($c in $all) { '{0,-44} {1,-6} {2}' -f $c.Check, $c.Status, $c.Detail }
+    ''
+    "TOTAL: PASS $pass / FAIL $fail / SKIP $skip ($($all.Count) checks, ${elapsed}s)"
+)
+$report
+New-Item -ItemType Directory -Force -Path $script:ProbeResultRoot | Out-Null
+$report | Set-Content -LiteralPath (Join-Path $script:ProbeResultRoot 'results.txt') -Encoding UTF8
 "results and screenshots: $($script:ProbeResultRoot)"
+
+if ($fail -gt 0) { exit 1 }
+if ($Strict -and $skip -gt 0) { exit 2 }
+exit 0

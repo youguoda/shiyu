@@ -70,6 +70,7 @@ internal partial class BarWindow
             Id = entry.Id,
             Kind = entry.Kind,
             Text = entry.Text,
+            SourceApp = entry.SourceApp,
             Preview = collapsed.Length > 500 ? collapsed[..500] + "…" : collapsed,
             Teaching = PreviewTeaching.For(entry.Kind),
             ShowToolTip = _settings.BarCardTooltips,
@@ -511,14 +512,21 @@ internal partial class BarWindow
 
         var total = _store.Count();
         var filtered = _store.CountMatching(_browser.Filter);
-        var escHint = _browser.Filter.IsEmpty ? "Esc 隐藏" : "Esc 清除筛选";
-        var tokens = FilterTokens();
+        _footerCount = _browser.Filter.IsEmpty && filtered == total ? $"共 {total} 条" : $"{filtered} / {total} 条";
+        RefreshEscapeHint();
+    }
 
+    private string _footerCount = string.Empty;
+
+    // 悬停、钉住等只更新提示，不重复查库。
+    private void RefreshEscapeHint()
+    {
+        if (_feedbackHostOpen || _hintShowing || _footerCount.Length == 0) return;
+        var tokens = FilterTokens();
+        var hint = BarKeyboard.EscapeHint(NextBarEscape());
         CountLabel.Text = tokens.Count == 0
-            ? (filtered == total
-                ? $"共 {total} 条 · {escHint}"
-                : $"{filtered} / {total} 条 · {escHint}")
-            : $"{filtered} / {total} 条 · {string.Join(" · ", tokens)} · {escHint}";
+            ? $"{_footerCount} · {hint}"
+            : $"{_footerCount} · {hint} · {string.Join(" · ", tokens)}";
     }
 
     /// <summary>Every filter layer in force, as footer tokens. The query stays in its box; only its presence is named.</summary>
@@ -588,6 +596,13 @@ internal partial class BarWindow
     /// </summary>
     private void ShowFeedback(string text, IReadOnlyList<(Entry Entry, string? Group)>? undo = null)
     {
+        // 普通提示不能覆盖删除的撤销入口，也不能延长它的截止时间。
+        if (undo is null && _undoPending is not null)
+        {
+            _pendingKeyHint = null;
+            return;
+        }
+
         _feedbackTimer?.Stop();
         _feedbackHostOpen = true;
         _undoPending = undo;
@@ -639,7 +654,7 @@ internal partial class BarWindow
         }
 
         ClearFeedback();
-        ApplyFilter();
+        ReloadData();
         ShowFeedback($"已恢复 {items.Count} 条");
     }
 
@@ -653,6 +668,7 @@ internal partial class BarWindow
 
     private void ShowFirstUseHint()
     {
+        if (_feedbackHostOpen) return;
         _hintShowing = true;
         FeedbackLabel.Text = FirstUseHints.Text();
         UndoButton.Visibility = Visibility.Collapsed;
@@ -749,8 +765,19 @@ internal partial class BarWindow
 
     private void ReloadData()
     {
-        _browser.Reset();
         RefreshTagChoices();
+        RefreshGroups();
+        var filter = CurrentBarFilter();
+        if (filter == _browser.Filter)
+        {
+            _browser.Reset();
+        }
+        else
+        {
+            _browser.Filter = filter;
+        }
+
+        UpdateFilterChrome();
         Rebuild();
     }
 

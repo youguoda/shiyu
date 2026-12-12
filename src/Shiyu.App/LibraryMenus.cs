@@ -10,7 +10,7 @@ namespace Shiyu.App;
 
 /// <summary>
 /// 管理窗的弹层家族（票 24 / UI 报告 §6.4）：筛选弹层（类型分段 / 日期快捷
-/// / 子类型 / 标签）、标签弹层、归组弹层、「⋯」菜单（备注 / 归组 / AI 处理 ›
+/// / 子类型 / 收藏 / 自建分组 / 标签）、标签弹层、归组弹层、「⋯」菜单（备注 / 归组 / AI 处理 ›
 /// / 全选 / 键位速查；底部危险组 Danger 色）与备注编辑器。弹层内容全部
 /// code-behind 构建——它们是数据驱动的（标签列表、分组列表、选择数），XAML
 /// 放不下这种动态。
@@ -25,10 +25,12 @@ public partial class LibraryWindow
 
     private ToggleButton[] _kindChips = [];
     private ToggleButton[] _dateChips = [];
-    private DatePicker? _customFromPick;
-    private DatePicker? _customToPick;
+    private readonly DatePicker _customFromPick = new() { Width = 118 };
+    private readonly DatePicker _customToPick = new() { Width = 118, Margin = new Thickness(6, 0, 0, 0) };
     private ToggleButton[] _subtypeChips = [];
-    private readonly System.Windows.Controls.WrapPanel _tagFilterPanel = new();
+    private readonly ToggleButton _favoriteChip = FilterChip("只看收藏");
+    private readonly WrapPanel _groupFilterPanel = new();
+    private readonly WrapPanel _tagFilterPanel = new();
 
     // --- 弹层公共件 ---------------------------------------------------------------
 
@@ -69,6 +71,14 @@ public partial class LibraryWindow
         return popup;
     }
 
+    private static ScrollViewer ScrollableChoices(UIElement content) => new()
+    {
+        Content = content,
+        MaxHeight = 400,
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+        VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+    };
+
     private void CloseAllMenus()
     {
         foreach (var popup in new[] { _filterPopup, _tagPopup, _groupPopup, _morePopup, _aiPopup })
@@ -101,6 +111,23 @@ public partial class LibraryWindow
         chip.SetResourceReference(StyleProperty, "SegmentChip");
         chip.SetResourceReference(System.Windows.Controls.Control.HeightProperty, "Control.HeightCompact");
         return chip;
+    }
+
+    private static ToggleButton NamedFilterChip(string label)
+    {
+        var chip = FilterChip(label);
+        chip.Content = new TextBlock { Text = label, MaxWidth = 282, TextTrimming = TextTrimming.CharacterEllipsis };
+        chip.ToolTip = label;
+        System.Windows.Automation.AutomationProperties.SetName(chip, label);
+        return chip;
+    }
+
+    private static TextBlock FilterHint(string text)
+    {
+        var hint = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextTertiary");
+        hint.SetResourceReference(TextBlock.FontSizeProperty, "Type.Caption");
+        return hint;
     }
 
     /// <summary>菜单行：字形 + 文案 + 右端键帽（§5.2 L0：菜单里也教键位）；Danger 行红字。</summary>
@@ -140,6 +167,7 @@ public partial class LibraryWindow
         var text = new TextBlock
         {
             Text = label,
+            TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(glyph is null ? 0 : 10, 0, 0, 0),
         };
@@ -167,6 +195,11 @@ public partial class LibraryWindow
         if (_filterPopup is null)
         {
             return;
+        }
+
+        if (!_filterPopup.IsOpen)
+        {
+            RebuildFilterChoices();
         }
 
         _filterPopup.IsOpen = !_filterPopup.IsOpen;
@@ -214,8 +247,11 @@ public partial class LibraryWindow
             _dateChips[i].Click += (_, _) => SetDateFilter(choice);
         }
 
-        _customFromPick = new DatePicker { Width = 118 };
-        _customToPick = new DatePicker { Width = 118, Margin = new Thickness(6, 0, 0, 0) };
+        _favoriteChip.Click += (_, _) =>
+        {
+            _favoriteOnly = _favoriteChip.IsChecked == true;
+            UpdateToken("favorite", _favoriteOnly);
+        };
         _customFromPick.SelectedDateChanged += OnCustomDateChanged;
         _customToPick.SelectedDateChanged += OnCustomDateChanged;
 
@@ -226,13 +262,14 @@ public partial class LibraryWindow
         custom.Children.Add(_customToPick);
 
         var body = new StackPanel();
-        body.Children.Add(SectionLabel("类型"));
+        body.Children.Add(SectionLabel("类型与收藏"));
         var kinds = new System.Windows.Controls.WrapPanel();
         foreach (var chip in _kindChips)
         {
             kinds.Children.Add(chip);
         }
 
+        kinds.Children.Add(_favoriteChip);
         body.Children.Add(kinds);
         body.Children.Add(SectionLabel("日期"));
         var dates = new StackPanel();
@@ -253,32 +290,81 @@ public partial class LibraryWindow
         }
 
         body.Children.Add(subtypes);
+        body.Children.Add(SectionLabel("自建分组（列表仍按日期分段）"));
+        body.Children.Add(_groupFilterPanel);
         body.Children.Add(SectionLabel("标签"));
         body.Children.Add(_tagFilterPanel);
 
-        _filterPopup = MakePopup(FilterButton, 300, body);
+        var layout = new DockPanel();
+        var clear = BuildClearFiltersButton();
+        clear.HorizontalAlignment = HorizontalAlignment.Right;
+        clear.Margin = new Thickness(0, 8, 0, 0);
+        DockPanel.SetDock(clear, Dock.Bottom);
+        layout.Children.Add(clear);
+        layout.Children.Add(ScrollableChoices(body));
+        KeyboardNavigation.SetTabNavigation(layout, KeyboardNavigationMode.Cycle);
+        _filterPopup = MakePopup(FilterButton, 370, layout);
+        _filterPopup.Opened += (_, _) => _kindChips[_kindIndex].Focus();
     }
 
-    /// <summary>标签筛选芯片（数据驱动，标签列表会变）。</summary>
-    private void SyncFilterFlyout()
+    /// <summary>与窄条一样，筛选只列可见组；下方「归组」操作仍可选隐藏组。</summary>
+    private void RebuildFilterChoices()
     {
+        _groupFilterPanel.Children.Clear();
+        foreach (var group in _store.Groups().Where(group => !group.Hidden))
+        {
+            var chip = NamedFilterChip($"{group.Icon ?? "组"} {group.Name}");
+            chip.Tag = group.Id;
+            chip.Click += (_, _) =>
+            {
+                _groupFilter = _groupFilter?.Id == group.Id ? null : group;
+                UpdateToken("group", _groupFilter is not null);
+            };
+            _groupFilterPanel.Children.Add(chip);
+        }
+
+        if (_groupFilterPanel.Children.Count == 0)
+        {
+            _groupFilterPanel.Children.Add(FilterHint("暂无可见分组，可到「⋯ → 归组 → 管理分组」新建或取消隐藏。"));
+        }
+        else
+        {
+            var all = FilterChip("全部");
+            System.Windows.Automation.AutomationProperties.SetName(all, "全部分组");
+            all.Click += (_, _) => ResetToken("group");
+            _groupFilterPanel.Children.Insert(0, all);
+        }
+
         _tagFilterPanel.Children.Clear();
         foreach (var tag in _store.AllTags())
         {
             var chosen = tag;
-            var chip = FilterChip("#" + tag);
-            chip.IsChecked = _tag == chosen;
+            var chip = NamedFilterChip("#" + tag);
+            chip.Tag = chosen;
             chip.Click += (_, _) => SetTagFilter(_tag == chosen ? null : chosen);
             _tagFilterPanel.Children.Add(chip);
         }
 
         if (_tagFilterPanel.Children.Count == 0)
         {
-            var none = new TextBlock { Text = "还没有标签——在列表里选中条目后按 T 添加。" };
-            none.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextTertiary");
-            none.SetResourceReference(TextBlock.FontSizeProperty, "Type.Caption");
-            none.TextWrapping = TextWrapping.Wrap;
-            _tagFilterPanel.Children.Add(none);
+            _tagFilterPanel.Children.Add(FilterHint("还没有标签——在列表里选中条目后按 T 添加。"));
+        }
+
+        SyncFilterFlyout();
+    }
+
+    /// <summary>原位更新选中态，保住长列表的焦点与滚动位置。</summary>
+    private void SyncFilterFlyout()
+    {
+        _favoriteChip.IsChecked = _favoriteOnly;
+        foreach (var chip in _groupFilterPanel.Children.OfType<ToggleButton>())
+        {
+            chip.IsChecked = Equals(chip.Tag, _groupFilter?.Id);
+        }
+
+        foreach (var chip in _tagFilterPanel.Children.OfType<ToggleButton>())
+        {
+            chip.IsChecked = Equals(chip.Tag, _tag);
         }
 
         for (var i = 0; i < _kindChips.Length; i++)
@@ -300,76 +386,48 @@ public partial class LibraryWindow
     private void SetKindFilter(int index)
     {
         _kindIndex = index == _kindIndex ? 0 : index;
-        if (_kindIndex == 0)
-        {
-            _tokenOrder.Remove("kind");
-        }
-        else
-        {
-            TouchToken("kind");
-        }
-
-        RefreshTokens();
-        SyncFilterFlyout();
-        ApplyFilter();
+        UpdateToken("kind", _kindIndex != 0);
     }
 
     private void SetSubtypeFilter(int index)
     {
         _subtypeIndex = index == _subtypeIndex ? 0 : index;
-        if (_subtypeIndex == 0)
-        {
-            _tokenOrder.Remove("subtype");
-        }
-        else
-        {
-            TouchToken("subtype");
-        }
+        UpdateToken("subtype", _subtypeIndex != 0);
+    }
 
-        RefreshTokens();
-        SyncFilterFlyout();
-        ApplyFilter();
+    private void ResetDateChoice()
+    {
+        _dateChoice = DateChoice.None;
+        _customFromPick.SelectedDate = null;
+        _customToPick.SelectedDate = null;
     }
 
     private void SetDateFilter(DateChoice choice)
     {
+        ResetDateChoice();
         _dateChoice = choice;
-        TouchToken("date");
-        RefreshTokens();
-        SyncFilterFlyout();
-        ApplyFilter();
+        UpdateToken("date", active: true);
     }
 
     private void SetTagFilter(string? tag)
     {
         _tag = tag;
-        if (tag is null)
-        {
-            _tokenOrder.Remove("tag");
-        }
-        else
-        {
-            TouchToken("tag");
-        }
-
-        RefreshTokens();
-        SyncFilterFlyout();
-        ApplyFilter();
+        UpdateToken("tag", _tag is not null);
     }
 
     /// <summary>自定义日期：两端都选好才生效为一枚 token。</summary>
     private void OnCustomDateChanged(object? sender, SelectionChangedEventArgs e)
     {
-        if (_customFromPick?.SelectedDate is not { } || _customToPick?.SelectedDate is not { })
+        if (_customFromPick.SelectedDate.HasValue && _customToPick.SelectedDate.HasValue)
         {
-            return;
+            _dateChoice = DateChoice.Custom;
+            UpdateToken("date", active: true);
         }
-
-        _dateChoice = DateChoice.Custom;
-        TouchToken("date");
-        RefreshTokens();
-        SyncFilterFlyout();
-        ApplyFilter();
+        else if (_dateChoice == DateChoice.Custom)
+        {
+            _dateChoice = DateChoice.None;
+            UpdateToken("date", active: false);
+        }
     }
 
     // --- 标签弹层（命令栏「标签 ▾」/ T / 详情属性区）-----------------------------------
@@ -487,7 +545,7 @@ public partial class LibraryWindow
         {
             var target = group.Id;
             var row = MenuRow($"{group.Icon ?? "🗂"} {group.Name}", null,
-                () => AssignGroup(target), keyHint: null);
+                () => AssignGroup(target), toolTip: group.Name);
             if (group.Id == currentGroup)
             {
                 row.SetResourceReference(Control.FontWeightProperty, "Weight.Emphasis");
@@ -507,8 +565,7 @@ public partial class LibraryWindow
             manager.Show();
         }));
 
-        _groupPopup = MakePopup(TagButton, 240, body);
-        _groupPopup.PlacementTarget = MoreButton;
+        _groupPopup = MakePopup(MoreButton, 240, ScrollableChoices(body));
         _groupPopup.IsOpen = true;
     }
 

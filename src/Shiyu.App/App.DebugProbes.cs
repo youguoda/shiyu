@@ -531,7 +531,7 @@ public partial class App
                 BarEdgeDock = true,
                 LightweightWhenHidden = false,
             });
-            _modules.Bar.ShowQuickPaste();
+            _modules!.Bar.ShowQuickPaste();
             for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
             {
                 await Task.Delay(100);
@@ -789,7 +789,7 @@ public partial class App
         try
         {
             _shell!.TryUpdateSettings(s => s with { BarPinned = true, BarEdgeDock = false, LightweightWhenHidden = false });
-            _modules.Bar.ShowQuickPaste();
+            _modules!.Bar.ShowQuickPaste();
             for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
             {
                 await Task.Delay(100);
@@ -824,7 +824,7 @@ public partial class App
         try
         {
             _shell!.TryUpdateSettings(s => s with { BarPinned = true, BarEdgeDock = true, LightweightWhenHidden = false });
-            _modules.Bar.ShowQuickPaste();
+            _modules!.Bar.ShowQuickPaste();
             for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
             {
                 await Task.Delay(100);
@@ -1272,7 +1272,7 @@ public partial class App
         try
         {
             _shell!.TryUpdateSettings(s => s with { BarPinned = true, BarEdgeDock = false, LightweightWhenHidden = false });
-            _modules.Bar.ShowQuickPaste();
+            _modules!.Bar.ShowQuickPaste();
             for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
             {
                 await Task.Delay(100);
@@ -1326,7 +1326,16 @@ public partial class App
             var dockedQueryEmpty = bar.ProbeSearchText().Length == 0;
             log.AppendLine(FormattableString.Invariant(
                 $"docked|collapsedBefore={collapsedBefore}|stillCollapsed={stillCollapsed}|queryEmpty={dockedQueryEmpty}"));
-            _shell.TryUpdateSettings(s => s with { BarEdgeDock = false });
+
+            _modules.Bar.ShowQuickPaste();
+            bar.ProbeClickPin();
+            var off = !_shell.Settings.BarPinned && !_shell.Settings.BarEdgeDock;
+            bar.ProbeClickPin();
+            log.AppendLine(FormattableString.Invariant(
+                $"row|state=repin|bothOff={off}|pin={_shell.Settings.BarPinned}|dock={_shell.Settings.BarEdgeDock}"));
+            _modules.Bar.ShowQuickPaste();
+            await Task.Delay(300);
+            log.AppendLine(await bar.ProbeEscapeMenuAsync());
         }
         catch (Exception failure)
         {
@@ -1411,6 +1420,7 @@ public partial class App
     {
         var directory = DebugOverrides.ProbeDirectory!;
         var log = new StringBuilder();
+        var cursorAtStart = BarWindow.ProbeCursorNow();
         try
         {
             _modules!.Bar.ProbeShowPinned();
@@ -1429,6 +1439,7 @@ public partial class App
         }
         finally
         {
+            BarWindow.ProbeCursorBack(cursorAtStart);
             log.AppendLine("done");
             File.WriteAllText(Path.Combine(directory, "preview-workbench.log"), log.ToString());
         }
@@ -1439,6 +1450,7 @@ public partial class App
     {
         var directory = DebugOverrides.ProbeDirectory!;
         var log = new StringBuilder();
+        var cursorAtStart = BarWindow.ProbeCursorNow();
         try
         {
             _modules!.Bar.ProbeShowPinned();
@@ -1457,6 +1469,7 @@ public partial class App
         }
         finally
         {
+            BarWindow.ProbeCursorBack(cursorAtStart);
             log.AppendLine("done");
             File.WriteAllText(Path.Combine(directory, "preview-anchor.log"), log.ToString());
         }
@@ -1604,6 +1617,7 @@ public partial class App
     {
         var directory = DebugOverrides.ProbeDirectory!;
         var log = new StringBuilder();
+        var cursorAtStart = BarWindow.ProbeCursorNow();
         try
         {
             var shell = _shell!;
@@ -1641,6 +1655,7 @@ public partial class App
         }
         finally
         {
+            BarWindow.ProbeCursorBack(cursorAtStart);
             log.AppendLine("done");
             File.WriteAllText(Path.Combine(directory, "preview-zoom-perf.log"), log.ToString());
         }
@@ -2777,6 +2792,14 @@ public partial class App
 
             case "panel":
                 _modules!.Translation.ShowPanel(text);
+                break;
+
+            case "result-editor":
+                ResultEditorWindow.ProbeResultEditor();
+                break;
+
+            case "interactions":
+                ProbeInteractions(shell);
                 break;
 
             // LLM 出字时界面不卡（用户实录 2026-10-15）。配 SHIYU_FAKE_BACKEND=stream。

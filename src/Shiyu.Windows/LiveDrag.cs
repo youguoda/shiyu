@@ -30,6 +30,17 @@ public static class LiveDrag
     /// </summary>
     private static readonly ConditionalWeakTable<Window, Drag> Active = new();
 
+    // 窗口或图片刚挪过时，WPF 的局部鼠标坐标可能还停留在上一帧。
+    // 统一从当前屏幕物理像素换算；触控笔保留自己的事件位置。
+    private static Point ScreenPosition(UIElement target, MouseEventArgs args)
+        => args.StylusDevice is null && NativeMethods.GetCursorPos(out var pointer)
+            ? new Point(pointer.X, pointer.Y)
+            : target.PointToScreen(args.GetPosition(target));
+
+    /// <summary>读取当前指针在目标元素中的位置，包含最新的窗口位置、DPI 与渲染变换。</summary>
+    public static Point PositionIn(UIElement target, MouseEventArgs args)
+        => target.PointFromScreen(ScreenPosition(target, args));
+
     /// <summary>
     /// 从这一次按下开始拖。<paramref name="band"/> 给每个移动帧的 Z 序（空 = 置顶）；
     /// <paramref name="done"/> 在拖动结束时收到「窗口是否真的动过」。按下处无法定位时返回假（不拖）。
@@ -52,8 +63,7 @@ public static class LiveDrag
         // 抬起落在窗内照样收尾。
         window.CaptureMouse();
 
-        var screen = window.PointToScreen(e.GetPosition(window));
-        drag.Start = new Point(screen.X, screen.Y);
+        drag.Start = ScreenPosition(window, e);
         drag.End = Finish;
         window.MouseMove += OnMove;
         window.MouseLeftButtonUp += OnUp;
@@ -63,7 +73,7 @@ public static class LiveDrag
 
         void OnMove(object? sender, MouseEventArgs args)
         {
-            var at = window.PointToScreen(args.GetPosition(window));
+            var at = ScreenPosition(window, args);
             var dx = (int)Math.Round(at.X - drag.Start.X);
             var dy = (int)Math.Round(at.Y - drag.Start.Y);
             if (dx != 0 || dy != 0)

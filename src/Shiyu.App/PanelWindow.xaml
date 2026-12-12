@@ -342,17 +342,16 @@
                 </StackPanel>
             </Border>
 
-            <!-- footer（§6.2）：左提示（加载中"正在翻译 · Esc 取消"）；
-                 右侧 ghost 按钮按频率排：复制 > 朗读 > 存入历史。没有译文
-                 时禁用（U-24）；单词态不放朗读——发音钮在词头旁
-                 （ADR-0012 拍板）。 -->
-            <DockPanel LastChildFill="False" Margin="0,12,0,0">
-                <TextBlock x:Name="HintText" DockPanel.Dock="Left"
-                           FontSize="{DynamicResource Type.Caption}"
-                           Foreground="{DynamicResource Brush.TextTertiary}"
-                           Text="Esc 关闭" VerticalAlignment="Center"/>
+            <!-- 右侧操作优先占位。生成期间用「停止生成」代替不可用的保存，窄窗只截短左侧提示。 -->
+            <DockPanel Margin="0,12,0,0">
+                <Button x:Name="StopGeneration" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
+                        Visibility="Collapsed" Click="OnStopGeneration" Content="停止生成"
+                        ToolTip="停止本次请求，保留已经显示的内容" AutomationProperties.Name="停止生成"/>
+                <Button x:Name="RestartGeneration" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
+                        Visibility="Collapsed" Click="OnRetry" Content="重新生成"
+                        ToolTip="重新发送这段原文" AutomationProperties.Name="重新生成"/>
                 <Button x:Name="SaveButton" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
-                        IsEnabled="False" Cursor="Hand" Click="OnSaveToHistory"
+                        IsEnabled="False" Cursor="Hand" Click="OnSaveToHistory" Padding="6,0"
                         ToolTip="译文存为一条记录，并关联原文条目"
                         AutomationProperties.Name="存入历史">
                     <StackPanel Orientation="Horizontal">
@@ -363,7 +362,7 @@
                     </StackPanel>
                 </Button>
                 <Button x:Name="SpeakButton" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
-                        Margin="0,0,6,0" IsEnabled="False" Cursor="Hand" Click="OnSpeak"
+                        Margin="0,0,4,0" IsEnabled="False" Cursor="Hand" Click="OnSpeak" Padding="6,0"
                         ToolTip="朗读译文；朗读中再点一次即停"
                         AutomationProperties.Name="朗读">
                     <StackPanel Orientation="Horizontal">
@@ -373,9 +372,13 @@
                         <TextBlock x:Name="SpeakLabel" Text="朗读" Margin="6,0,0,0"/>
                     </StackPanel>
                 </Button>
+                <Button x:Name="EditOutput" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
+                        Padding="6,0" Margin="0,0,4,0" IsEnabled="False" Focusable="False"
+                        Click="OnEditOutput" Content="编辑 / 解释" AutomationProperties.Name="编辑与解释"
+                        ToolTip="编辑选中文字或完整结果，再选词让模型解释"/>
                 <Button x:Name="CopyButton" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
-                        IsEnabled="False" Cursor="Hand" Click="OnCopy"
-                        ToolTip="复制译文（按住 Shift 复制纯文本，不带 Markdown 符号）"
+                        IsEnabled="False" Cursor="Hand" Click="OnCopy" Padding="6,0" Focusable="False"
+                        ToolTip="复制选中文字；没有选区时复制全文（Shift 复制纯文本）"
                         AutomationProperties.Name="复制">
                     <StackPanel Orientation="Horizontal">
                         <TextBlock Text="&#xE8C8;" FontFamily="{DynamicResource Font.Icon}"
@@ -384,6 +387,11 @@
                         <TextBlock x:Name="CopyLabel" Text="复制" Margin="6,0,0,0"/>
                     </StackPanel>
                 </Button>
+                <TextBlock x:Name="HintText" TextTrimming="CharacterEllipsis"
+                           FontSize="{DynamicResource Type.Caption}" Margin="0,0,6,0"
+                           Foreground="{DynamicResource Brush.TextSecondary}"
+                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
+                           VerticalAlignment="Center"/>
             </DockPanel>
         </StackPanel>
             <!-- 右下角拖拽改宽高（用户需求 2026-10-28）：宽度记住，高度是上限，内容少时照旧更矮。 -->

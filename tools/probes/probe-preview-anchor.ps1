@@ -85,15 +85,24 @@ if ($null -eq $anchor) {
     return $script:Checks
 }
 
+if ((Field $anchor 'cursor' '') -eq 'False') {
+    Add-Check 'flow:anchor-zoom-reaches-target' 'FAIL' 'could not position the pointer on the test window'
+    Add-Check 'flow:anchor-pan-moves-origin' 'SKIP' 'pointer unavailable'
+    Add-Check 'defect:preview-anchor-drift' 'SKIP' 'pointer unavailable'
+    return $script:Checks
+}
+
 $scale1 = ConvertTo-InvariantDouble (Field $anchor 'scale1' '-1')
 $ok = [math]::Abs($scale1 - 2.44140625) -le 0.0001
 Add-Check 'flow:anchor-zoom-reaches-target' $(if ($ok) { 'PASS' } else { 'FAIL' }) "4 wheel ticks reached 1.25^4: $scale1"
 
+$originStart = Field $anchor 'originBeforePan' '?'
 $originPan = Field $anchor 'originAfterPan' '?'
+$overflow = ConvertTo-InvariantDouble (Field $anchor 'overflow' '-1')
 $scale2 = ConvertTo-InvariantDouble (Field $anchor 'scale2' '-1')
 $expectedScale2 = $scale1 * 2.44140625
-$ok = ($originPan -ne '0.000;0.000') -and ([math]::Abs($scale2 - $expectedScale2) -le 0.001)
-Add-Check 'flow:anchor-pan-moves-origin' $(if ($ok) { 'PASS' } else { 'FAIL' }) "pan moved the origin to $originPan, zoom continued: $scale1 -> $scale2 (expected $expectedScale2)"
+$ok = ($overflow -gt 1.001) -and ($originStart -ne '?') -and ($originPan -ne '?') -and ($originPan -ne $originStart) -and ([math]::Abs($scale2 - $expectedScale2) -le 0.001)
+Add-Check 'flow:anchor-pan-moves-origin' $(if ($ok) { 'PASS' } else { 'FAIL' }) "pan origin $originStart -> $originPan (overflow $overflow), zoom continued: $scale1 -> $scale2 (expected $expectedScale2)"
 
 $drift = ConvertTo-InvariantDouble (Field $anchor 'drift' '-1')
 $ok = ($drift -ge 0) -and ($drift -le 2.0)

@@ -55,6 +55,7 @@ internal sealed class UpdateWindow : Window
     };
 
     private ReleaseManifest? _release;
+    private bool _staged;
 
     /// <summary>
     /// 关窗即作罢：下载停下、半成品放手。不停的话，再开一扇更新窗就是两个下载抢同一个
@@ -181,6 +182,12 @@ internal sealed class UpdateWindow : Window
 
     private async Task InstallAsync()
     {
+        if (_staged)
+        {
+            FinishInstall();
+            return;
+        }
+
         if (_release is null)
         {
             return;
@@ -203,6 +210,7 @@ internal sealed class UpdateWindow : Window
             return;
         }
 
+        _staged = true;
         _status.Text = "已就绪，重启完成更新。";
 
         // A beat so the sentence can be read, then the staged copy takes over —
@@ -211,11 +219,23 @@ internal sealed class UpdateWindow : Window
         beat.Tick += (_, _) =>
         {
             beat.Stop();
-            if (!_closing.IsCancellationRequested)
-            {
-                _updates.ApplyAndRestart();
-            }
+            FinishInstall();
         };
         beat.Start();
+    }
+
+    private void FinishInstall()
+    {
+        if (_closing.IsCancellationRequested) return;
+        _install.IsEnabled = false;
+        if (!App.ConfirmDiscardForExit(updating: true))
+        {
+            _status.Text = "已下载。处理好未保存的修改后，再重启更新。";
+            _install.Content = "重启更新";
+            _install.IsEnabled = true;
+            return;
+        }
+
+        if (!_closing.IsCancellationRequested) _updates.ApplyAndRestart();
     }
 }

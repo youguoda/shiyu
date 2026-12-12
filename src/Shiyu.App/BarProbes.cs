@@ -509,6 +509,7 @@ internal partial class BarWindow
     /// <summary>探针：点一张卡（走真实的 OnCardPressed——键态矩阵的「进挑」用）。</summary>
     internal void ProbeClickCard(long id)
     {
+        Cards.UpdateLayout();
         if (_cards.FirstOrDefault(card => card.Id == id) is { } card
             && Cards.ItemContainerGenerator.ContainerFromItem(card) is FrameworkElement container)
         {
@@ -517,6 +518,8 @@ internal partial class BarWindow
                 RoutedEvent = UIElement.MouseLeftButtonDownEvent,
                 Source = container,
             });
+            // 显式清空搜索现在立即刷新。主动再重建一次，保留原来防抖重建场景的回归覆盖。
+            Rebuild();
         }
     }
 
@@ -988,9 +991,27 @@ internal partial class BarWindow
         finally
         {
             InputMethod.SetIsInputMethodEnabled(this, true);
+            InputMethod.SetIsInputMethodEnabled(SearchBox, true);
         }
 
         return log.ToString();
+    }
+
+    /// <summary>菜单单独跑，不改变键态矩阵里按键与搜索防抖的相对时序。</summary>
+    internal async Task<string> ProbeEscapeMenuAsync()
+    {
+        SearchBox.Text = "probe";
+        TagFilter.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        await SettleInputAsync();
+        var opened = _tagPopup is { IsOpen: true };
+        if (_tagPopup?.Child is FrameworkElement menu)
+        {
+            App.RenderToPng(menu, Path.Combine(DebugOverrides.ProbeDirectory!, "tag-menu.png"));
+        }
+
+        await ProbeSynthKeyAsync(Key.Escape, null);
+        return FormattableString.Invariant(
+            $"row|state=tag-menu|open={opened}|closed={OpenMenu is null}|kept={IsVisible && SearchBox.Text == "probe"}");
     }
 
     /// <summary>鼠标进细条却没弹出时，挡住它的几道闸此刻的状态。</summary>

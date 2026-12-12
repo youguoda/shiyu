@@ -41,6 +41,15 @@ internal partial class BarWindow
     {
         var panel = new StackPanel { MinWidth = 172 };
 
+        if (card.Kind == EntryKind.Text)
+        {
+            panel.Children.Add(MenuRow("编辑与解释…", string.Empty, false, () =>
+            {
+                CloseCardMenu();
+                App.EditResult(card.Text, card.SourceApp);
+            }));
+        }
+
         foreach (var action in ActionsFor(card))
         {
             // 归组 opens its own submenu here — the tray button opens the
@@ -65,7 +74,7 @@ internal partial class BarWindow
 
         _cardMenu = new Popup
         {
-            Child = WithPopupFont(MenuSurface(panel)),
+            Child = ScrollableChoices(panel),
             PlacementTarget = anchor,
             Placement = PlacementMode.RelativePoint,
             PlacementRectangle = new Rect(at.X, at.Y, 0, 0),
@@ -118,14 +127,29 @@ internal partial class BarWindow
         content.Children.Add(key);
         content.Children.Add(name);
 
-        var row = new Button
-        {
-            Content = content,
-            Padding = new Thickness(10, 5, 10, 5),
-            Margin = new Thickness(0, 0, 0, 1),
-            Cursor = Cursors.Hand,
-        };
+        var row = BarMenuButton(content, label);
         row.Click += (_, _) => run();
+        return row;
+    }
+
+    // 与历史和模板菜单共用整行悬停、焦点环和点击区域，避免每一行再套一圈按钮边框。
+    private static Button BarMenuButton(object content, string name)
+    {
+        var button = new Button { Content = content };
+        button.SetResourceReference(StyleProperty, "MenuRowButton");
+        System.Windows.Automation.AutomationProperties.SetName(button, name);
+        return button;
+    }
+
+    private static Button MenuChoice(string label, bool selected)
+    {
+        var mark = new TextBlock { Width = 22, Text = selected ? "✓" : string.Empty };
+        mark.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Accent");
+        var content = new DockPanel();
+        content.Children.Add(mark);
+        content.Children.Add(new TextBlock { Text = label, TextTrimming = TextTrimming.CharacterEllipsis });
+        var row = BarMenuButton(content, selected ? $"{label}，已选中" : label);
+        row.ToolTip = label;
         return row;
     }
 
@@ -141,13 +165,7 @@ internal partial class BarWindow
         content.Children.Add(arrow);
         content.Children.Add(label);
 
-        var row = new Button
-        {
-            Content = content,
-            Padding = new Thickness(10, 5, 10, 5),
-            Margin = new Thickness(0, 0, 0, 1),
-            Cursor = Cursors.Hand,
-        };
+        var row = BarMenuButton(content, "归组");
 
         row.MouseEnter += (_, _) =>
         {
@@ -160,13 +178,7 @@ internal partial class BarWindow
             foreach (var group in _store.Groups())
             {
                 var captured = group;
-                var item = new Button
-                {
-                    Content = $"{group.Icon ?? "组"} {group.Name}",
-                    Padding = new Thickness(10, 5, 10, 5),
-                    Margin = new Thickness(0, 0, 0, 1),
-                    Cursor = Cursors.Hand,
-                };
+                var item = BarMenuButton($"{group.Icon ?? "组"} {group.Name}", group.Name);
                 item.Click += (_, _) =>
                 {
                     CloseCardMenu();
@@ -175,13 +187,7 @@ internal partial class BarWindow
                 list.Children.Add(item);
             }
 
-            var ungrouped = new Button
-            {
-                Content = "未分组",
-                Padding = new Thickness(10, 5, 10, 5),
-                Margin = new Thickness(0, 0, 0, 2),
-                Cursor = Cursors.Hand,
-            };
+            var ungrouped = BarMenuButton("未分组", "未分组");
             ungrouped.Click += (_, _) =>
             {
                 CloseCardMenu();
@@ -189,7 +195,7 @@ internal partial class BarWindow
             };
             list.Children.Add(ungrouped);
 
-            var manage = new Button { Content = "管理分组…", Padding = new Thickness(10, 5, 10, 5), Cursor = Cursors.Hand };
+            var manage = BarMenuButton("管理分组…", "管理分组");
             manage.Click += (_, _) =>
             {
                 CloseCardMenu();
@@ -199,7 +205,7 @@ internal partial class BarWindow
 
             _cardSubMenu = new Popup
             {
-                Child = WithPopupFont(MenuSurface(list)),
+                Child = ScrollableChoices(list),
                 PlacementTarget = row,
                 Placement = PlacementMode.Right,
                 StaysOpen = false,
@@ -211,7 +217,18 @@ internal partial class BarWindow
         return row;
     }
 
-    internal static Border MenuSurface(StackPanel panel)
+    private static Border ScrollableChoices(StackPanel items)
+        => MenuSurface(new ScrollViewer
+        {
+            Content = items,
+            MaxHeight = 360,
+            MaxWidth = 320,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Focusable = false,
+        });
+
+    internal static Border MenuSurface(FrameworkElement panel)
     {
         // The WithPopupFont wrapper carries the font: a popup lives in its own
         // HWND with no property inheritance from the bar, and its text would
@@ -223,8 +240,8 @@ internal partial class BarWindow
         };
         // 弹层外壳的圆角走 Radius.Overlay（UI 报告 §4.3：菜单/下拉/弹层 8）。
         border.SetResourceReference(Border.CornerRadiusProperty, "Radius.Overlay");
-        border.SetResourceReference(BackgroundProperty, "Brush.Surface");
-        border.SetResourceReference(BorderBrushProperty, "Brush.Border");
+        border.SetResourceReference(Border.BackgroundProperty, "Brush.Surface");
+        border.SetResourceReference(Border.BorderBrushProperty, "Brush.Border");
         border.BorderThickness = new Thickness(1);
         return border;
     }
@@ -713,6 +730,10 @@ internal partial class BarWindow
                 // In place: a favourite joins a collection and never moves,
                 // so the list around it must not so much as blink.
                 card.Favorite = !card.Favorite;
+                if (!card.Favorite && FavoriteOnly.IsChecked == true)
+                {
+                    ReloadData();
+                }
                 break;
 
             case "note":
@@ -729,6 +750,15 @@ internal partial class BarWindow
                 if (DeleteIsProtected(card))
                 {
                     _pendingKeyHint = null;
+                    return;
+                }
+
+                // 删除会强制关闭该条目的所有预览；撤销只能恢复库里的原文，不能恢复编辑框。
+                if ((_preview is { HasEditedText: true } current && current.CardId == card.Id)
+                    || _pinnedPreviews.Any(window => window.CardId == card.Id && window.HasEditedText))
+                {
+                    _pendingKeyHint = null;
+                    ShowFeedback("这条记录的预览有未保存的修改，请先保存或关闭预览。");
                     return;
                 }
 

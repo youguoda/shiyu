@@ -150,6 +150,13 @@ public partial class LibraryWindow
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        // 只把列表中的字母动作从 IME 还原出来。候选确认、取消和移动都不是历史操作。
+        if (e.Handled || (e.Key == Key.ImeProcessed && (IsTyping
+            || e.ImeProcessedKey is not (>= Key.A and <= Key.Z))))
+        {
+            return;
+        }
+
         if (e.Key is Key.LeftCtrl or Key.RightCtrl)
         {
             SetKeyHints(true);
@@ -169,11 +176,19 @@ public partial class LibraryWindow
         };
         var none = Keyboard.Modifiers == ModifierKeys.None;
 
+        // 长按一次不得跨行删除，回车从搜索框进入列表后也不能因自动重复就复制。
+        if (e.IsRepeat && (key == Key.Enter || (none && !IsTyping && key is Key.D or Key.Delete or Key.S or Key.P)))
+        {
+            e.Handled = true;
+            return;
+        }
+
         // Ctrl+Tab 换页（KeyMap "switch-page"）：页签上的 Enter / Space 在历史页先被下面接走
         // （复制、预览），键盘用户靠它在两本账之间来回。
         if (key == Key.Tab && Keyboard.Modifiers == ModifierKeys.Control)
         {
             e.Handled = true;
+            CloseAllMenus();
             SwitchPage(log: !_logPageActive);
             return;
         }
@@ -184,6 +199,19 @@ public partial class LibraryWindow
         {
             OnLogPageKeyDown(e, key);
             return;
+        }
+
+        // 弹层里的方向键、空格等属于筛选控件。头部按钮也要能用 Enter / Space 操作，
+        // 不能在按下「筛选」或移除 token 时复制、预览列表里的条目。
+        if ((_filterPopup is { IsOpen: true } && key != Key.Escape)
+            || ((key is Key.Enter or Key.Space) && (FilterButton.IsKeyboardFocusWithin || TokenHost.IsKeyboardFocusWithin)))
+        {
+            return;
+        }
+
+        if (_searchDebounce.IsEnabled && key is Key.Enter or Key.Up or Key.Down)
+        {
+            ApplyFilter();
         }
 
         switch (key)
@@ -321,8 +349,15 @@ public partial class LibraryWindow
     /// <summary>Esc 逐层（决策在 Core 的 LibraryKeyboard）：预览 → 搜索词 → 筛选 token 逐个弹；最后一层不关窗。</summary>
     private void StepEscape()
     {
-        // 弹层各自收自己的 Esc（MakePopup 壳）；窗口只见"没有弹层开着"的键。
-        if (_filterPopup is { IsOpen: true } || _tagPopup is { IsOpen: true }
+        // 焦点仍在主窗时按 Esc 也先收筛选弹层，下一次才轮到搜索词和 token。
+        if (_filterPopup is { IsOpen: true })
+        {
+            _filterPopup.IsOpen = false;
+            FilterButton.Focus();
+            return;
+        }
+
+        if (_tagPopup is { IsOpen: true }
             || _groupPopup is { IsOpen: true } || _morePopup is { IsOpen: true }
             || _aiPopup is { IsOpen: true })
         {
@@ -340,6 +375,7 @@ public partial class LibraryWindow
 
             case LibraryEscapeAction.ClearQuery:
                 SearchBox.Clear();
+                ApplyFilter();
                 break;
 
             case LibraryEscapeAction.PopNewestFilter:

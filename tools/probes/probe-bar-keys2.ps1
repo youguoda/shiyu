@@ -25,6 +25,7 @@ if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
 $names = 'flow:barkeys2-pinned-search-typing', 'flow:barkeys2-pinned-pick-acts', 'flow:barkeys2-unpinned-search-typing', 'flow:barkeys2-unpinned-pick', 'flow:barkeys2-docked-stays'
+$names += 'flow:barkeys2-escape-menu', 'flow:barkeys2-repin'
 
 # Every key goes through WPF's own input pipeline inside the probe's window (the same synthetic
 # path as probe-bar-keys): nothing reaches the real keyboard or the foreground window, so the
@@ -87,10 +88,14 @@ $ok = (FieldIs 'pinned-search' 'afterP_query' 'p') -and (FieldIs 'pinned-search'
 $detail = "pinned search after P: query '$(RowValue 'pinned-search' 'afterP_query')', focus $(RowValue 'pinned-search' 'afterP_focus')"
 Add-Check 'flow:barkeys2-pinned-search-typing' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
-# The card was clicked right after the previous row's Esc started the search debounce: when the
-# debounce rebuilt the list it used to reset the selection to the first row, and P pinned that
-# one instead (QA F-06). Picking keeps the clicked card selected through a rebuild.
-$ok = (FieldIs 'pinned-pick' 'afterP_query' '') -and (FieldIs 'pinned-pick' 'afterP_focus' 'List') -and (FieldIs 'pinned-pick' 'afterP_pinned' 'True') -and (FieldIs 'pinned-pick' 'afterP_selected' 'True')
+$ok = (FieldIs 'tag-menu' 'open' 'True') -and (FieldIs 'tag-menu' 'closed' 'True') -and (FieldIs 'tag-menu' 'kept' 'True')
+Add-Check 'flow:barkeys2-escape-menu' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'Esc closes the tag menu without clearing the query or hiding the bar'
+
+$ok = (FieldIs 'repin' 'bothOff' 'True') -and (FieldIs 'repin' 'pin' 'True') -and (FieldIs 'repin' 'dock' 'False')
+Add-Check 'flow:barkeys2-repin' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'unpinning clears edge dock and repinning does not restore it'
+
+# Esc clears immediately. Rebuild once after the click to test the old debounce race explicitly.
+$ok = (FieldIs 'pinned-pick' 'targetSelected' 'True') -and (FieldIs 'pinned-pick' 'afterP_query' '') -and (FieldIs 'pinned-pick' 'afterP_focus' 'List') -and (FieldIs 'pinned-pick' 'afterP_pinned' 'True') -and (FieldIs 'pinned-pick' 'afterP_selected' 'True')
 $detail = "pinned pick after P: query '$(RowValue 'pinned-pick' 'afterP_query')', focus $(RowValue 'pinned-pick' 'afterP_focus'), clicked card pinned $(RowValue 'pinned-pick' 'afterP_pinned'), still selected $(RowValue 'pinned-pick' 'afterP_selected')"
 Add-Check 'flow:barkeys2-pinned-pick-acts' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 

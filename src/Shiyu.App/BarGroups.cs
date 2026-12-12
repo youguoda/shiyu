@@ -44,11 +44,11 @@ internal partial class BarWindow
         }
 
         var host = new StackPanel { MinWidth = 196 };
-        var surface = MenuSurface(host);
+        var surface = ScrollableChoices(host);
 
         var popup = new Popup
         {
-            Child = WithPopupFont(surface),
+            Child = surface,
             PlacementTarget = GroupMenuButton,
             Placement = PlacementMode.Bottom,
             StaysOpen = false,
@@ -105,13 +105,7 @@ internal partial class BarWindow
     /// </summary>
     private UIElement GroupMenuRow(EntryGroup group, StackPanel host, Popup popup)
     {
-        var pick = new Button
-        {
-            Content = new TextBlock { Text = $"{group.Icon ?? "组"} {group.Name}" },
-            Padding = new Thickness(10, 5, 10, 5),
-            Cursor = Cursors.Hand,
-        };
-        pick.SetResourceReference(BackgroundProperty, "Brush.Surface");
+        var pick = MenuChoice($"{group.Icon ?? "组"} {group.Name}", group.Id == _selectedGroup);
         pick.Click += (_, _) =>
         {
             popup.IsOpen = false;
@@ -126,11 +120,11 @@ internal partial class BarWindow
             Margin = new Thickness(2, 0, 0, 0),
             Padding = new Thickness(0),
             Cursor = Cursors.Hand,
-            Visibility = Visibility.Collapsed,
+            Visibility = Visibility.Hidden,
             ToolTip = "删除分组（条目不删，回到未分组）",
         };
-        remove.SetResourceReference(ForegroundProperty, "Brush.TextSecondary");
-        remove.SetResourceReference(BackgroundProperty, "Brush.Surface");
+        remove.SetResourceReference(StyleProperty, "DangerButton");
+        System.Windows.Automation.AutomationProperties.SetName(remove, $"删除分组 {group.Name}");
         remove.Click += (_, _) => FillDeleteGroupConfirm(host, popup, group);
 
         var row = new DockPanel { Margin = new Thickness(0, 0, 0, 2) };
@@ -140,7 +134,7 @@ internal partial class BarWindow
 
         // The ✕ appears with the pointer, exactly for as long as it stays.
         row.MouseEnter += (_, _) => remove.Visibility = Visibility.Visible;
-        row.MouseLeave += (_, _) => remove.Visibility = Visibility.Collapsed;
+        row.MouseLeave += (_, _) => remove.Visibility = Visibility.Hidden;
 
         return row;
     }
@@ -229,14 +223,7 @@ internal partial class BarWindow
 
     private static Button GroupMenuAction(string label, Action run)
     {
-        var button = new Button
-        {
-            Content = label,
-            Padding = new Thickness(10, 5, 10, 5),
-            Margin = new Thickness(0, 0, 0, 1),
-            Cursor = Cursors.Hand,
-        };
-        button.SetResourceReference(BackgroundProperty, "Brush.Surface");
+        var button = BarMenuButton(label, label);
         button.Click += (_, _) => run();
         return button;
     }
@@ -262,27 +249,13 @@ internal partial class BarWindow
 
         foreach (var group in _store.Groups())
         {
-            var item = new Button
-            {
-                Content = $"{group.Icon ?? "组"} {group.Name}",
-                Padding = new Thickness(10, 5, 10, 5),
-                Margin = new Thickness(0, 0, 0, 2),
-                Cursor = Cursors.Hand,
-                Tag = group.Id,
-            };
-            item.SetResourceReference(BackgroundProperty, "Brush.Surface");
+            var item = BarMenuButton($"{group.Icon ?? "组"} {group.Name}", group.Name);
+            item.Tag = group.Id;
             item.Click += (_, _) => FileCardInto(card, group.Id);
             host.Children.Add(item);
         }
 
-        var ungrouped = new Button
-        {
-            Content = "未分组",
-            Padding = new Thickness(10, 5, 10, 5),
-            Margin = new Thickness(0, 0, 0, 4),
-            Cursor = Cursors.Hand,
-        };
-        ungrouped.SetResourceReference(BackgroundProperty, "Brush.Surface");
+        var ungrouped = BarMenuButton("未分组", "未分组");
         ungrouped.Click += (_, _) => FileCardInto(card, null);
         host.Children.Add(ungrouped);
 
@@ -290,14 +263,7 @@ internal partial class BarWindow
         name.SetResourceReference(BackgroundProperty, "Brush.SurfaceInput");
         host.Children.Add(name);
 
-        var create = new Button
-        {
-            Content = "新建分组并归入",
-            Padding = new Thickness(10, 5, 10, 5),
-            Margin = new Thickness(0, 0, 0, 2),
-            Cursor = Cursors.Hand,
-        };
-        create.SetResourceReference(BackgroundProperty, "Brush.Surface");
+        var create = BarMenuButton("新建分组并归入", "新建分组并归入");
         create.Click += (_, _) =>
         {
             var label = name.Text.Trim();
@@ -314,14 +280,13 @@ internal partial class BarWindow
         };
         host.Children.Add(create);
 
-        var manage = new Button { Content = "管理分组…", Padding = new Thickness(10, 5, 10, 5), Cursor = Cursors.Hand };
-        manage.SetResourceReference(BackgroundProperty, "Brush.Surface");
+        var manage = BarMenuButton("管理分组…", "管理分组");
         manage.Click += OnManageGroups;
         host.Children.Add(manage);
 
         _groupChooser = new Popup
         {
-            Child = WithPopupFont(host),
+            Child = ScrollableChoices(host),
             PlacementTarget = anchor,
             Placement = anchor is null ? PlacementMode.MousePoint : PlacementMode.Bottom,
             StaysOpen = false,
@@ -346,7 +311,7 @@ internal partial class BarWindow
         // joined does not gain it until asked, which the switcher already is.
         if (_selectedGroup is { } selected && selected != groupId)
         {
-            ApplyFilter();
+            ReloadData();
         }
     }
 

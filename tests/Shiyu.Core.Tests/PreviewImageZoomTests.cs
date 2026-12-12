@@ -53,6 +53,18 @@ public class PreviewImageZoomTests
         => Assert.Equal(1.0, PreviewImageZoom.Clamp(0.5, 40, 40, fitZoom: 1.0), precision: 9);
 
     [Theory]
+    [InlineData(150, 7500)]
+    [InlineData(7500, 150)]
+    public void Long_screenshots_can_reach_one_to_one_even_when_fit_is_below_one_eighth(int width, int height)
+    {
+        const double dpi = 1.5;
+        var zoom = PreviewImageZoom.Clamp(1, width / dpi, height / dpi, fitZoom: 0.08);
+        var box = PreviewImageZoom.Layout(width / dpi, height / dpi, zoom, 915, 590, dpi);
+        Assert.Equal(1, zoom);
+        Assert.Equal(7500, Math.Max(box.BoxWidth, box.BoxHeight) * box.Overflow * dpi, precision: 5);
+    }
+
+    [Theory]
     [InlineData(-5000.0, 600, 2.25, -750.0)]   // 拖过头：停在图片右缘贴着框右缘
     [InlineData(80.0, 600, 2.25, 0.0)]          // 往回拖过头：停在左缘
     [InlineData(-300.0, 600, 2.25, -300.0)]

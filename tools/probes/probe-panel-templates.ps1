@@ -18,6 +18,11 @@
 #   - flow:panel-template-list       the chip opens a list of every template, the current one ticked
 #   - flow:panel-template-pick       picking one closes the list, switches the chip, keeps the panel
 #   - flow:panel-template-escape     Esc with the list open closes the list, not the panel
+#   - flow:panel-edit-result         editor owns Esc and only edits a snapshot
+#   - flow:panel-autohide            controlled foreground changes on a live, settled panel
+#   - flow:panel-stop-handoff        late callbacks cannot clear the newer run or its stopped text
+#   - flow:reverse-editor            editor handoff keeps the source and target without pasting
+#   - flow:reverse-escape            IME and the template menu get first refusal
 #   - flow:panel-word-chip           a single word keeps the chip and the dictionary layout
 #                                    (head word and card, no original block, no footer speak)
 #   - flow:panel-word-rewrite-layout a rewrite template lays the word out like a sentence (no
@@ -83,6 +88,22 @@ $escape = $lines['escape']
 $ok = $escape -and $escape['listWasOpen'] -eq 'True' -and $escape['listVisible'] -eq 'False' -and $escape['panelVisible'] -eq 'True'
 $detail = if ($escape) { "list was open {0}, list visible {1}, panel visible {2}" -f $escape['listWasOpen'], $escape['listVisible'], $escape['panelVisible'] } else { 'no escape line' }
 Add-Check 'flow:panel-template-escape' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+
+$editor = $lines['editor']
+$ok = $editor -and $editor['selection'] -eq 'True' -and $editor['unchanged'] -eq 'True' -and $editor['yielded'] -eq 'True'
+Add-Check 'flow:panel-edit-result' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'editing the selection leaves the source intact; Esc released even after registry rebuild'
+
+$fg = $lines['foreground']
+$ok = $fg -and $fg['origin'] -eq 'True' -and $fg['pinned'] -eq 'True' -and $fg['hovered'] -eq 'True' -and $fg['hidden'] -eq 'True' -and $fg['failed'] -eq 'True'
+Add-Check 'flow:panel-autohide' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'success and failure stay on source; hide only on a different external foreground without pin or hover'
+$ok = $fg -and $fg['busy'] -eq 'True' -and $fg['stopped'] -eq 'True'
+Add-Check 'flow:panel-stop-handoff' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'late previous run ignored; stop preserves partial output without logging'
+
+$reverse = $lines['reverseEditor']
+$ok = $reverse -and $reverse['opened'] -eq 'True' -and $reverse['closed'] -eq 'True' -and $reverse['lost'] -eq 'True' -and $reverse['quiet'] -eq 'True'
+Add-Check 'flow:reverse-editor' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'keep input, result and target; no copy/paste; log once on normal focus loss'
+$ok = $reverse -and $reverse['ime'] -eq 'True' -and $reverse['menu'] -eq 'True'
+Add-Check 'flow:reverse-escape' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'IME and menu take precedence over panel Esc'
 
 function Layout($step) {
     $s = $lines[$step]

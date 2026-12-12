@@ -38,6 +38,23 @@ internal partial class PreviewWindow
 
     internal bool ProbeActionRowVisible => ActionRow.IsVisible;
 
+    internal bool ProbeDiscardVisible => DiscardChoice.IsVisible;
+
+    internal void ProbeConfirmDiscard() =>
+        DiscardDraft.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+
+    internal bool ProbeCanResumeDraft(string text)
+    {
+        ProbeSetDraft(text);
+        ProbeEscapeInEdit();
+        var visible = ResumeEdit.IsVisible && TextBody.Text == text && WorkbenchText() == text;
+        ResumeEdit.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        ProbeClickPin();
+        var blocked = IsVisible && IsPinned && ProbeDiscardVisible;
+        KeepDraft.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+        return visible && blocked && !ProbeDiscardVisible && EditHost.IsVisible && EditHost.Text == text;
+    }
+
     internal int ProbeChipCount => ActionRow.Items.Count;
 
     /// <summary>动作行的动作名串（如 copy,save-as-new——每形态芯片表与残留的读数）。</summary>
@@ -56,7 +73,7 @@ internal partial class PreviewWindow
         foreach (var chip in ActionRow.Items.OfType<WorkbenchChip>().Where(item => item.Action == action))
         {
             if (ActionRow.ItemContainerGenerator.ContainerFromItem(chip) is FrameworkElement { } container
-                && Tree.FindDescendant<System.Windows.Controls.Button>(container) is { } button)
+                && Tree.FindDescendant<System.Windows.Controls.Button>(container) is { IsVisible: true, IsEnabled: true, ActualHeight: > 0 } button)
             {
                 button.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                 return true;
@@ -109,6 +126,14 @@ internal partial class PreviewWindow
     /// <summary>此刻适应框下放大到一比一要的倍数（双击该落到的位置）。</summary>
     internal double ProbeActualSizeScale => _fitZoom > 0 ? 1 / _fitZoom : 1;
 
+    // 两个角分别读屏幕物理坐标，不用 _zoom 或布局公式替自己证明 1:1。
+    internal (double Width, double Height) ProbeDisplayedPixels()
+    {
+        var from = ImageHost.PointToScreen(new Point(0, 0));
+        var to = ImageHost.PointToScreen(new Point(ImageHost.ActualWidth, ImageHost.ActualHeight));
+        return (Math.Abs(to.X - from.X), Math.Abs(to.Y - from.Y));
+    }
+
     /// <summary>图片内容坐标系的中心（驱动滚轮/拖拽用的落点）。</summary>
     internal Point ProbeImageCenter => new(ImageHost.ActualWidth / 2, ImageHost.ActualHeight / 2);
 
@@ -116,17 +141,16 @@ internal partial class PreviewWindow
     internal Point ProbeImageCenterOnScreen => ImageHost.PointToScreen(ProbeImageCenter);
 
     /// <summary>
-    /// 光标下是图上的哪一点，按原图一比一的 DIP 坐标（与处理器同一套映射——锚点漂移的读数）。不用框内的内容坐标：
-    /// 框贴着图时缩放是让框变大（用户需求 2026-10-28），同一个图像点的内容坐标跟着变，在原图上的位置不变。
+    /// 通过屏幕上实际渲染的两个角反算光标处的原图位置（DIP），独立于事件的局部坐标和缩放算术。
     /// </summary>
     internal string ProbeLocalUnderCursor
     {
         get
         {
-            var at = Mouse.GetPosition(ImageHost);
-            var width = Math.Max(1, ImageHost.ActualWidth);
-            var height = Math.Max(1, ImageHost.ActualHeight);
-            return FormattableString.Invariant($"{at.X / width * _natural.Width:F3};{at.Y / height * _natural.Height:F3}");
+            var at = ScreenGeometry.CursorPosition();
+            var start = ImageHost.PointToScreen(new Point(0, 0));
+            var (width, height) = ProbeDisplayedPixels();
+            return FormattableString.Invariant($"{(at.X - start.X) / width * _natural.Width:F3};{(at.Y - start.Y) / height * _natural.Height:F3}");
         }
     }
 
@@ -192,23 +216,17 @@ internal partial class PreviewWindow
     }
 
     /// <summary>
-    /// 连点两下：第二下带上 ClickCount=2，与真实双击同一个读数。不能靠「500ms 内同一点两按」的后备：那要读真实
-    /// 光标，人在动鼠标时两按就落不到同一点上（2026-10-28 的偶发失败）。
+    /// 双击动作只看系统提供的 ClickCount，不依赖真实光标位置。每次按下都要配对抬起，
+    /// 否则遗留的捕获会影响下一行的拖动。
     /// </summary>
-    internal async Task<bool> ProbeDoubleClickAtAsync(double x, double y)
+    internal async Task ProbeDoubleClickAsync()
     {
-        if (!ProbeCursorTo(x, y))
-        {
-            return false;
-        }
-
-        await ProbePumpAsync();
         this.RaiseEvent(new MouseButtonEventArgs(
             InputManager.Current.PrimaryMouseDevice, Environment.TickCount, MouseButton.Left)
         {
             RoutedEvent = UIElement.MouseLeftButtonDownEvent,
         });
-        await Task.Delay(60);
+        await ProbeReleaseAsync();
         var second = new MouseButtonEventArgs(
             InputManager.Current.PrimaryMouseDevice, Environment.TickCount, MouseButton.Left)
         {
@@ -217,7 +235,14 @@ internal partial class PreviewWindow
         typeof(MouseButtonEventArgs).GetProperty(nameof(MouseButtonEventArgs.ClickCount))!
             .GetSetMethod(nonPublic: true)!.Invoke(second, [2]);
         this.RaiseEvent(second);
-        return true;
+        await ProbeReleaseAsync();
+    }
+
+    internal string ProbeDragState()
+    {
+        var at = Mouse.GetPosition(this);
+        var physical = ScreenGeometry.CursorPosition();
+        return FormattableString.Invariant($"{at.X:F0};{at.Y:F0};{IsMouseCaptured};{_imageDragging};{physical.X};{physical.Y}");
     }
 
     /// <summary>图片框可见区域的中心，换到屏幕物理像素（不经 RenderTransform：放大后内容中心早已跑出框外）。</summary>
@@ -226,6 +251,10 @@ internal partial class PreviewWindow
             ? parent.PointToScreen(new Point(0, 0) + System.Windows.Media.VisualTreeHelper.GetOffset(ImageHost)
                 + new Vector(ImageHost.ActualWidth / 2, ImageHost.ActualHeight / 2))
             : ImageHost.PointToScreen(ProbeImageCenter);
+
+    // 平移时内容跟着手动，不能用上一次的图像坐标再叠加累计距离。
+    internal Point ProbeViewportPoint(int offsetX, int offsetY)
+        => ImageHost.PointFromScreen(ProbeBoxCenterOnScreen + new Vector(offsetX, offsetY));
 
     /// <summary>编辑框里按 Esc（今日无 KeyDown 处理——「Esc 退出编辑」缺失的忠实复现）。</summary>
     internal void ProbeEscapeInEdit()
@@ -240,11 +269,17 @@ internal partial class PreviewWindow
     private bool ProbeCursorTo(double x, double y)
     {
         var screen = ImageHost.PointToScreen(new Point(x, y));
-        return SetCursorPos((int)Math.Round(screen.X), (int)Math.Round(screen.Y));
+        return ProbeCursorToScreen(screen.X, screen.Y);
     }
 
+    internal int ProbeCursorError { get; private set; }
+
     internal bool ProbeCursorToScreen(double x, double y)
-        => SetCursorPos((int)Math.Round(x), (int)Math.Round(y));
+    {
+        var success = SetCursorPos((int)Math.Round(x), (int)Math.Round(y));
+        ProbeCursorError = success ? 0 : System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+        return success;
+    }
 
     /// <summary>窗口当前物理位置（整窗拖动的读数）。</summary>
     internal string ProbeWindowXY
@@ -262,7 +297,7 @@ internal partial class PreviewWindow
         await Task.Delay(30);
     }
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetCursorPos(int x, int y);
 }
 #endif

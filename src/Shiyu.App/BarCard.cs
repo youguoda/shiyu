@@ -18,6 +18,8 @@ internal sealed class BarCard : INotifyPropertyChanged
     /// <summary>The full text, kept for copying; the card shows the clamped preview.</summary>
     public required string Text { get; init; }
 
+    public string? SourceApp { get; init; }
+
     public string Preview { get; init; } = string.Empty;
 
     /// <summary>

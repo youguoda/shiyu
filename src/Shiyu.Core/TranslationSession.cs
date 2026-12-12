@@ -90,7 +90,7 @@ public sealed class TranslationSession(ITranslationBackend backend)
         // 源语言，即使这里判断写错也构不成循环。再回声就如实展示。
         // 只对翻译类模板：改写结果与原文相近是正常的（优化一段本来就写得不错
         // 的提示词），回声换向对它没有意义。
-        if (State == TranslationState.Finished
+        if (!cancellation.IsCancellationRequested && State == TranslationState.Finished
             && request.Template.Kind == PromptTemplateKind.Translate
             && request.SourceLanguage is null
             && TranslationEcho.IsEchoish(request.Text, Text))
@@ -114,8 +114,11 @@ public sealed class TranslationSession(ITranslationBackend backend)
 
         try
         {
+            cancellation.ThrowIfCancellationRequested();
             await foreach (var piece in backend.TranslateAsync(request, cancellation))
             {
+                // 有些后端在取消后仍会交付缓冲的尾片，或直接正常结束枚举。
+                cancellation.ThrowIfCancellationRequested();
                 if (piece.Length == 0)
                 {
                     continue;
@@ -129,6 +132,7 @@ public sealed class TranslationSession(ITranslationBackend backend)
                 Updated?.Invoke();
             }
 
+            cancellation.ThrowIfCancellationRequested();
             State = TranslationState.Finished;
         }
         catch (OperationCanceledException)

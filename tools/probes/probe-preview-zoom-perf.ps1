@@ -3,7 +3,10 @@
 #
 # The DEBUG command "preview-zoom-perf" synthesizes wheel bursts on two images
 # (a runtime-generated 3840x2160 screenshot and the seeded 900x300), one pan
-# drag on the large one, and a wind-down back to 1x. Per segment it reports:
+# drag on the large one, and a wind-down below fit. Repeat the exact burst
+# with continuous frame observation enabled: subscribing to Rendering forces
+# the WPF render loop even when nothing changes, distorting input queue times.
+# Both raw series stay in the log. Per segment it reports:
 #   - input-priority pings every 25 ms (UI-thread latency, MeasureStream style)
 #   - Dispatcher.Hooks longest operation and busy share
 #   - CompositionTarget.Rendering frame gaps (render-thread stalls - the
@@ -23,6 +26,11 @@ param([string]$Exe = '')
 
 if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
+
+if (Test-UserPresent) {
+    Add-Check 'flow:preview-zoom-perf' 'SKIP' 'user present - pan probe stood down'
+    return $script:Checks
+}
 
 $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\preview-zoom-perf'
 & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
@@ -51,7 +59,12 @@ if (-not (Test-Path $log)) {
 
 $lines = @{}
 foreach ($line in Get-Content $log -Encoding UTF8) {
-    if ($line -match '^(zoom|pan|wind)\|img=(\w+)\|(.*)$') {
+    if ($line -match '^wheel\|img=(\w+)\|delta=(-?120)\|count=(\d+)\|maxMs=([\d.]+)\|p95Ms=([\d.]+)$') {
+        $lines["wheel:$($Matches[1]):$($Matches[2])"] = @{
+            CountSent = [int]$Matches[3]; Max = $Matches[4]; P95 = $Matches[5]
+        }
+    }
+    if ($line -match '^(zoom|pan|panMoved|wind)\|img=(\w+)\|(.*)$') {
         $fields = @{}
         foreach ($pair in $Matches[3].Split('|')) {
             $kv = $pair.Split('=', 2)
@@ -86,10 +99,21 @@ function ConvertTo-InvariantDouble([string]$Text) {
     return -1.0
 }
 
-# A segment holds when every budget is met; -1 (missing) counts as broken data.
+function Get-Segment([string]$Key) {
+    $inputRun = Get-Line $Key
+    $frameRun = Get-Line "${Key}Frames"
+    if (-not $inputRun.Count -or -not $frameRun.Count) { return @{} }
+    $segment = $inputRun.Clone()
+    foreach ($field in 'gapMaxMs', 'gapP95Ms') { $segment[$field] = $frameRun[$field] }
+    $segment['frameLongestMs'] = $frameRun['longestOpMs']
+    $segment['observedInputP95Ms'] = $frameRun['inputP95Ms']
+    return $segment
+}
+
+# Both runs must meet their budgets; -1 (missing) counts as broken data.
 function Test-Bounds($Step) {
     if ($null -eq $Step -or $Step.Count -eq 0) { return $false }
-    foreach ($name in @('inputMaxMs', 'longestOpMs', 'gapMaxMs')) {
+    foreach ($name in @('inputMaxMs', 'longestOpMs', 'frameLongestMs', 'gapMaxMs')) {
         $value = ConvertTo-InvariantDouble (Field $Step $name '-1')
         if (($value -lt 0) -or ($value -gt 150)) { return $false }
     }
@@ -102,21 +126,40 @@ function Test-Bounds($Step) {
 
 function Describe($Step) {
     if ($null -eq $Step -or $Step.Count -eq 0) { return 'no segment line' }
-    return "inputMax=$(Field $Step 'inputMaxMs' '?') inputP95=$(Field $Step 'inputP95Ms' '?') longestOp=$(Field $Step 'longestOpMs' '?') gapMax=$(Field $Step 'gapMaxMs' '?') gapP95=$(Field $Step 'gapP95Ms' '?') ms=$(Field $Step 'ms' '?')"
+    if ((Field $Step 'cursor' '') -eq 'False') { return 'could not position the pointer on the test window' }
+    return "input run: max=$(Field $Step 'inputMaxMs' '?') P95=$(Field $Step 'inputP95Ms' '?') longestOp=$(Field $Step 'longestOpMs' '?'); frame run: gapMax=$(Field $Step 'gapMaxMs' '?') gapP95=$(Field $Step 'gapP95Ms' '?') longestOp=$(Field $Step 'frameLongestMs' '?') inputP95WithObserver=$(Field $Step 'observedInputP95Ms' '?') (diagnostic)"
 }
 
-$zoomLarge = Get-Line 'zoom:large'
-$panLarge = Get-Line 'pan:large'
-$zoomSmall = Get-Line 'zoom:small'
+$zoomLarge = Get-Segment 'zoom:large'
+$panLarge = Get-Segment 'pan:large'
+$zoomSmall = Get-Segment 'zoom:small'
 
 $ok = Test-Bounds $zoomLarge
 Add-Check 'defect:preview-zoom-jank-large' $(if ($ok) { 'PASS' } else { 'FAIL' }) "3840x2160 zoom budgets: $(Describe $zoomLarge)"
 
-$ok = Test-Bounds $panLarge
-Add-Check 'defect:preview-pan-jank-large' $(if ($ok) { 'PASS' } else { 'FAIL' }) "3840x2160 pan budgets: $(Describe $panLarge)"
+$move = Get-Line 'panMoved:large'
+$ok = (Test-Bounds $panLarge) -and ((Field $move 'ok' '?') -eq 'True') -and ((Field (Get-Line 'panMoved:largeFrames') 'ok' '?') -eq 'True')
+Add-Check 'defect:preview-pan-jank-large' $(if ($ok) { 'PASS' } else { 'FAIL' }) "3840x2160 pan $(Field $move 'start' '?') -> $(Field $move 'end' '?'): $(Describe $panLarge)"
 
 $ok = Test-Bounds $zoomSmall
 Add-Check 'defect:preview-zoom-jank-small' $(if ($ok) { 'PASS' } else { 'FAIL' }) "900x300 zoom budgets: $(Describe $zoomSmall)"
+
+# In addition to independent pings, require the complete input stream and measure
+# queueing of the actual wheel events. No dropped ticks or waiting on a previous tick.
+foreach ($size in 'large', 'small') {
+    $wind = Get-Segment "wind:$size"
+    $ok = Test-Bounds $wind
+    Add-Check "perf:preview-zoom-out-$size" $(if ($ok) { 'PASS' } else { 'FAIL' }) (Describe $wind)
+    foreach ($delta in 120, -120) {
+        $ticks = if ($delta -gt 0) { 120 } else { 40 }
+        $wheel = Get-Line "wheel:${size}:$delta"
+        $frameWheel = Get-Line "wheel:${size}Frames:$delta"
+        $max = ConvertTo-InvariantDouble (Field $wheel 'Max' '-1')
+        $p95 = ConvertTo-InvariantDouble (Field $wheel 'P95' '-1')
+        $ok = ($wheel.CountSent -eq $ticks) -and ($frameWheel.CountSent -eq $ticks) -and ($max -ge 0) -and ($max -le 150) -and ($p95 -ge 0) -and ($p95 -le 50)
+        Add-Check "perf:preview-wheel-$size-$ticks" $(if ($ok) { 'PASS' } else { 'FAIL' }) "delta=$delta, input ticks=$($wheel.CountSent)/$ticks, frames ticks=$($frameWheel.CountSent)/$ticks, queue max=$max ms, P95=$p95 ms; P95 with observer=$($frameWheel.P95) ms (diagnostic)"
+    }
+}
 
 $clamps = Get-Line 'clamps:large'
 $up = ConvertTo-InvariantDouble (Field $clamps 'scaleAfterUp' '-1')
@@ -150,6 +193,12 @@ $expected = ConvertTo-InvariantDouble (Field $actual 'expected' '-1')
 $scale = ConvertTo-InvariantDouble (Field $actual 'scale' '-1')
 $ok = ((Field $actual 'square' '?') -eq 'True') -and ((Field $actual 'stillSquare' '?') -eq 'False') -and ($expected -gt 1.01) -and ([math]::Abs($scale - $expected) -le 0.01)
 Add-Check 'flow:preview-dblclick-actual-size' $(if ($ok) { 'PASS' } else { 'FAIL' }) "double-click -> square $(Field $actual 'square' '?') ($(Field $actual 'squareWindow' '?') DIP), again -> $scale (1:1 is $expected), window $(Field $actual 'window' '?')"
+
+# At most a pixel of layout rounding per edge, amplified by the in-box transform.
+$px = ConvertTo-InvariantDouble (Field $actual 'pixelsX' '-1')
+$py = ConvertTo-InvariantDouble (Field $actual 'pixelsY' '-1')
+$ok = ([math]::Abs($px - 3840) -le 2) -and ([math]::Abs($py - 2160) -le 2)
+Add-Check 'flow:preview-screen-pixels' $(if ($ok) { 'PASS' } else { 'FAIL' }) "displayed physical size $px x $py vs source 3840 x 2160"
 
 # The window follows the picture: it grows while zooming in (up to the work area, where the rest
 # zooms inside the box) and shrinks again when zooming out past fit.

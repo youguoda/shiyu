@@ -107,11 +107,7 @@ internal static class SettingsBindings
         "look.content-size" => current with { ContentFontSize = (ContentFontSize)choice },
         "service.backend-kind" => current with { TranslationBackend = TranslationBackendChoices.At(choice) },
         "action.sound" => current with { ActionSound = AsBool(text) },
-        "bar.pinned" => current with
-        {
-            BarPinned = AsBool(text),
-            BarEdgeDock = AsBool(text) && current.BarEdgeDock,
-        },
+        "bar.pinned" => current.WithBarPinned(AsBool(text)),
         "bar.edge-dock" => current with
         {
             BarEdgeDock = AsBool(text),

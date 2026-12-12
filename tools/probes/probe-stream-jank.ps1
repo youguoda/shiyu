@@ -37,7 +37,7 @@ param([string]$Exe = '')
 if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
-$CheckNames = @('perf:stream-input-latency', 'perf:stream-longest-ui-work', 'flow:stream-renders-everything')
+$CheckNames = @('perf:stream-input-latency', 'perf:stream-longest-ui-work', 'flow:stream-renders-everything', 'flow:stream-stop')
 
 # A long clipboard, the way "translate the clipboard" gets one.
 $source = (1..12 | ForEach-Object {
@@ -122,5 +122,9 @@ if ($whole['state'] -eq 'Finished' -and [int]$whole['chars'] -gt 0 -and $whole['
 } else {
     Add-Check 'flow:stream-renders-everything' 'FAIL' $renderDetail
 }
+
+$stop = Get-Content $log -Encoding UTF8 | Where-Object { $_ -like 'stop|*' } | Select-Object -First 1
+$ok = $stop -eq 'stop|waiting=True|generating=True|kept=True|retry=True'
+Add-Check 'flow:stream-stop' $(if ($ok) { 'PASS' } else { 'FAIL' }) "wait, generate, stop, keep partial text and offer retry: $stop"
 
 return $script:Checks

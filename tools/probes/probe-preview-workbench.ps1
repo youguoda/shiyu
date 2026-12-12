@@ -21,6 +21,11 @@ param([string]$Exe = '')
 if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
+if (Test-UserPresent) {
+    Add-Check 'flow:preview-workbench' 'SKIP' 'user present - window drag probe stood down'
+    return $script:Checks
+}
+
 $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\preview-workbench'
 & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
 $log = Join-Path $dataDir 'preview-workbench.log'
@@ -85,6 +90,10 @@ $g = Get-Step 'G-esc-dblclick'
 
 # --- flow: the parts that already work ----------------------------------------
 
+$draft = Get-Step 'draft'
+$ok = (Field $draft 'safe' '?') -eq 'True' -and (Field $draft 'actionsVisible' '?') -eq 'True'
+Add-Check 'flow:workbench-draft-resume' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'Esc keeps draft, continue editing restores it, unpin asks before discarding, actions visible'
+
 $pinChips = Field $a 'pinChips' 'missing'
 $ok = $pinChips -eq 'copy,save-as-new'
 Add-Check 'flow:workbench-chip-table-text' $(if ($ok) { 'PASS' } else { 'FAIL' }) "pinned text card chips: $pinChips"
@@ -106,7 +115,7 @@ $filesChips = Field (Get-Step 'files-chips') 'chips' 'missing'
 $ok = $filesChips -eq 'open-path,locate-path,copy'
 Add-Check 'flow:workbench-chip-table-files' $(if ($ok) { 'PASS' } else { 'FAIL' }) "pinned files card chips: $filesChips"
 
-$ok = $done -and (-not $errored) -and ($steps.Count -ge 7)
+$ok = $done -and (-not $errored) -and $a.Count -and $b.Count -and $c.Count -and $d.Count -and $e.Count -and $f.Count -and $g.Count
 Add-Check 'flow:workbench-log-complete' $(if ($ok) { 'PASS' } else { 'FAIL' }) "done=$done errorLine=$errored steps=$($steps.Count)"
 
 # --- defect repros (FAIL = the defect reproduces) ------------------------------
@@ -129,16 +138,15 @@ $fired = ConvertTo-InvariantDouble (Field $b 'fired' '0')
 $ok = $fired -eq 0
 Add-Check 'defect:preview-chip-fires-unpinned' $(if ($ok) { 'PASS' } else { 'FAIL' }) "leftover chip fired while unpinned: fired=$fired"
 
-$line0 = Field $b 'line0' ''
-$ok = -not ($line0 -match 'save-as-new:\d+:DRAFT-A')
-Add-Check 'defect:preview-saveasnew-wrong-text' $(if ($ok) { 'PASS' } else { 'FAIL' }) "save-as-new carried A's draft into B's entry: $line0"
+$ok = (Field $b 'store' '?') -eq '0' -and (Field $c 'saved' '?') -eq 'True'
+Add-Check 'defect:preview-saveasnew-wrong-text' $(if ($ok) { 'PASS' } else { 'FAIL' }) "save as new: unpinned writes=$(Field $b 'store' '?'), current draft and saved state=$(Field $c 'saved' '?')"
 
 $clicks = ConvertTo-InvariantDouble (Field $c 'clicksFired' '0')
-$ok = $clicks -le 1
+$ok = $clicks -eq 1
 Add-Check 'defect:preview-handler-accumulation' $(if ($ok) { 'PASS' } else { 'FAIL' }) "one chip click after 5 pins fired: $clicks handlers (store delta $(Field $c 'store' '?'))"
 
 $clickedC = (Field $c 'clicked' '?') -eq 'True'
-$ok = -not ($clickedC -and ($clicks -eq 0))
+$ok = $clickedC -and ($clicks -gt 0)
 Add-Check 'defect:preview-chip-clicks-dead' $(if ($ok) { 'PASS' } else { 'FAIL' }) "pinned chip click raised but WorkbenchAction never fired (sender is the row, not the button): clicked=$clickedC fired=$clicks"
 
 $crossFired = ConvertTo-InvariantDouble (Field $d 'fired' '0')
@@ -146,9 +154,14 @@ $linkChips = Field $d 'linkChips' ''
 $ok = -not (($crossFired -ge 1) -and ($linkChips -eq 'copy-image'))
 Add-Check 'defect:preview-chip-cross-kind' $(if ($ok) { 'PASS' } else { 'FAIL' }) "link preview keeps the image chip and it fires: chips=$linkChips fired=$crossFired"
 
+$burst = Get-Step 'burst'
+$scale = ConvertTo-InvariantDouble (Field $burst 'scale' '-1')
+$ok = (Field $burst 'n' '-1') -eq '1' -and [math]::Abs($scale - 2.44140625) -lt 0.0001
+Add-Check 'flow:preview-wheel-burst' $(if ($ok) { 'PASS' } else { 'FAIL' }) "4 ticks in one frame: scale=$scale, layouts=$(Field $burst 'n' '?')"
+
 $eScale = ConvertTo-InvariantDouble (Field $e 'scale' '-1')
 $eOrigin = Field $e 'origin' '?'
-$ok = ($eScale -ge 0) -and ($eScale -le 1.001) -and ($eOrigin -eq '0.000;0.000')
+$ok = ([math]::Abs($eScale - 1) -le 0.001) -and ($eOrigin -eq '0.000;0.000')
 Add-Check 'defect:preview-stale-zoom' $(if ($ok) { 'PASS' } else { 'FAIL' }) "next image preview opens with the last zoom/pan: scale=$eScale origin=$eOrigin (pan left $(Field $e 'originAfterPan' '?'))"
 
 $fPinned = (Field $f 'pinnedAfterRemove' '?') -eq 'True'
@@ -172,8 +185,8 @@ $ok = -not $editStill
 Add-Check 'defect:preview-esc-no-exit' $(if ($ok) { 'PASS' } else { 'FAIL' }) "Esc in the edit box left it editing: editStillVisible=$editStill"
 
 $gScale = ConvertTo-InvariantDouble (Field $g 'scaleAfterDblClick' '-1')
-$ok = ($gScale -ge 0) -and ($gScale -le 1.001)
-Add-Check 'defect:preview-dblclick-no-reset' $(if ($ok) { 'PASS' } else { 'FAIL' }) "double-click left the zoom at: $gScale"
+$ok = (Field $g 'square' '?') -eq 'True' -and (Field $g 'size' '?') -eq '112.0x112.0'
+Add-Check 'defect:preview-dblclick-no-reset' $(if ($ok) { 'PASS' } else { 'FAIL' }) "double-click square: $(Field $g 'size' '?'), scale $gScale"
 
 # --- feature: the pinned preview drags by its body, and keeps its place -------
 $h = Get-Step 'H-window-drag'
@@ -189,9 +202,10 @@ $detail = 'no H-window-drag step line'
 if (($xy0.Count -eq 2) -and ($xy1.Count -eq 2)) {
     $dx = [int]$xy1[0] - [int]$xy0[0]
     $dy = [int]$xy1[1] - [int]$xy0[1]
-    $ok = ([math]::Abs($dx) -ge 20) -and ([math]::Abs($dy) -ge 15)
-    $detail = "dragging the pinned preview moved it by ${dx};${dy} px"
+    $ok = ([math]::Abs($dx) -ge 20) -and ([math]::Abs($dy) -ge 15) -and (Field $h 'pressed' '?') -eq 'True' -and (Field $h 'moved' '?') -eq 'True'
+    $detail = "pinned preview moved ${dx};${dy} px, local pointer/capture/pan $(Field $h 'start' '?') -> $(Field $h 'move' '?')"
 }
+$dragged = $ok
 Add-Check 'flow:preview-pin-drag' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
 $ok = $false
@@ -199,7 +213,7 @@ $detail = 'no H-window-drag step line'
 if (($xy1.Count -eq 2) -and ($xy2.Count -eq 2)) {
     $rx = [int]$xy2[0] - [int]$xy1[0]
     $ry = [int]$xy2[1] - [int]$xy1[1]
-    $ok = ([math]::Abs($rx) -le 3) -and ([math]::Abs($ry) -le 3)
+    $ok = $dragged -and ([math]::Abs($rx) -le 3) -and ([math]::Abs($ry) -le 3)
     $detail = "re-show kept the dragged position (drift ${rx};${ry} px)"
 }
 Add-Check 'flow:preview-pin-drag-persists' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail

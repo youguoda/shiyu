@@ -198,6 +198,10 @@ public sealed record AppSettings
     /// </summary>
     public bool BarEdgeDock { get; init; }
 
+    /// <summary>图钉与设置页共用：取消常驻时同时关闭贴边，再钉住不自动启用。</summary>
+    public AppSettings WithBarPinned(bool pinned)
+        => this with { BarPinned = pinned, BarEdgeDock = pinned && BarEdgeDock };
+
     /// <summary>Whether copied file lists are recorded.</summary>
     public bool RecordFiles { get; init; } = true;
 

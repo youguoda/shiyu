@@ -50,14 +50,14 @@ public partial class LibraryWindow : Window
     private readonly ClipboardPipeline? _pipeline;
 
     // --- 筛选状态（token 的数据面）---------------------------------------------
-    // 四组各占一枚 token：类型 / 日期 / 子类型 / 标签。_tokenOrder 记录加入
-    // 顺序，Esc 逐层从最新的弹起（§5.2）。
+    // 每项筛选各占一枚 token，Esc 按加入顺序从最新的弹起（§5.2）。
+    // 自建分组按 id 筛选；EntryItem.GroupKey 只管列表的置顶 / 日期分段。
     private int _kindIndex;
     private int _subtypeIndex;
     private DateChoice _dateChoice = DateChoice.None;
-    private DateTime? _customFrom;
-    private DateTime? _customTo;
     private string? _tag;
+    private bool _favoriteOnly;
+    private EntryGroup? _groupFilter;
     private readonly List<string> _tokenOrder = [];
 
     /// <summary>自己发起的写入不触发重载（写入路径自己刷新了视觉，票 12 的 SelfWrite 纪律）。</summary>
@@ -141,9 +141,10 @@ public partial class LibraryWindow : Window
 
         SetupList();
         BuildFilterFlyout();
-        RefreshTagChoices();
         BuildMoreMenu();
 
+        // 留出两侧内边距、搜索图标和输入区；窄窗里多枚 token 横向滚动。
+        SearchPill.SizeChanged += (_, e) => TokenScroller.MaxWidth = Math.Max(0, e.NewSize.Width - 144);
         SearchBox.GotKeyboardFocus += (_, _) => SearchPill.SetResourceReference(
             Border.BorderBrushProperty, "Brush.Accent");
         SearchBox.LostKeyboardFocus += (_, _) => SearchPill.SetResourceReference(
@@ -234,6 +235,23 @@ public partial class LibraryWindow : Window
     /// <summary>Reads the first page again, e.g. after the history changed underneath.</summary>
     public void Reload()
     {
+        if (_groupFilter is { } selected)
+        {
+            // 分组可在别的窗口改名、隐藏或删除。只撤失效的组，不能把仍存在的空组也撤掉。
+            var current = _store.Groups().FirstOrDefault(group => group.Id == selected.Id && !group.Hidden);
+            if (current is null)
+            {
+                ResetToken("group"); // 改变 HistoryBrowser.Filter 已经会重读第一页。
+                return;
+            }
+
+            if (current != selected)
+            {
+                _groupFilter = current;
+                RefreshTokens();
+            }
+        }
+
         _browser.Reset();
         Rebuild();
     }
@@ -320,10 +338,11 @@ public partial class LibraryWindow : Window
     {
         // "筛选数 / 总数"（§6.4 头部）：与窄条同口径——筛完不变的那个
         // "共 N 条"是评审点名的谎话。
-        CountLabel.Text = $"{_store.CountMatching(_browser.Filter)} / {_store.Count()}";
+        var total = _store.Count();
+        CountLabel.Text = $"{_store.CountMatching(_browser.Filter)} / {total}";
 
         ShowListEmptyState(_items.Count == 0
-            ? EmptyStates.For(_browser.Filter, null, _store.Count())
+            ? EmptyStates.For(_browser.Filter, _groupFilter?.Name, total)
             : null);
     }
 
@@ -372,25 +391,24 @@ public partial class LibraryWindow : Window
     private HistoryFilter ComposeFilter()
     {
         var now = DateTimeOffset.Now;
+        var (customStart, customEnd) = _dateChoice == DateChoice.Custom
+            ? RangeFromPickers(_customFromPick, _customToPick)
+            : default;
         DateTimeOffset? from = _dateChoice switch
         {
             DateChoice.Today => new DateTimeOffset(now.Date, now.Offset),
             DateChoice.Days7 => now.AddDays(-7),
             DateChoice.Days30 => now.AddDays(-30),
-            DateChoice.Custom when _customFrom is { } pick => new DateTimeOffset(pick.Date, now.Offset),
+            DateChoice.Custom => customStart,
             _ => null,
         };
-
-        // Whole days, inclusive: a user picking today means all of today, not
-        // the instant midnight began. Shortcut ranges run to now.
-        DateTimeOffset? to = _dateChoice == DateChoice.Custom && _customTo is { } end
-            ? new DateTimeOffset(end.Date.AddDays(1).AddTicks(-1), now.Offset)
-            : null;
 
         return new HistoryFilter
         {
             Query = SearchBox.Text,
             Tag = _tag,
+            Favorite = _favoriteOnly ? true : null,
+            Group = _groupFilter?.Id,
             Kind = _kindIndex switch
             {
                 1 => EntryKind.Text,
@@ -407,12 +425,13 @@ public partial class LibraryWindow : Window
                 _ => null,
             },
             From = from,
-            To = to,
+            To = customEnd,
         };
     }
 
     private void ApplyFilter()
     {
+        _searchDebounce.Stop();
         _browser.Filter = ComposeFilter();
         Rebuild();
     }
@@ -422,38 +441,47 @@ public partial class LibraryWindow : Window
         SearchBox.Text = string.Empty;
         _kindIndex = 0;
         _subtypeIndex = 0;
-        _dateChoice = DateChoice.None;
-        _customFrom = null;
-        _customTo = null;
+        ResetDateChoice();
         _tag = null;
+        _favoriteOnly = false;
+        _groupFilter = null;
         _tokenOrder.Clear();
+        ApplyTokenChanges();
+    }
+
+    private void ApplyTokenChanges()
+    {
         RefreshTokens();
         SyncFilterFlyout();
         ApplyFilter();
     }
 
     /// <summary>token 的加入顺序归一入口：Esc 从这里弹最新的（§5.2 逐层）。</summary>
-    private void TouchToken(string key)
+    private void UpdateToken(string key, bool active)
     {
         _tokenOrder.Remove(key);
-        _tokenOrder.Add(key);
+        if (active)
+        {
+            _tokenOrder.Add(key);
+        }
+
+        ApplyTokenChanges();
     }
 
     /// <summary>把某一组筛选归零（token 弹出、芯片点击共用）。</summary>
     private void ResetToken(string key)
     {
-        _tokenOrder.Remove(key);
         switch (key)
         {
             case "kind": _kindIndex = 0; break;
             case "subtype": _subtypeIndex = 0; break;
-            case "date":
-                _dateChoice = DateChoice.None;
-                _customFrom = null;
-                _customTo = null;
-                break;
+            case "date": ResetDateChoice(); break;
             case "tag": _tag = null; break;
+            case "favorite": _favoriteOnly = false; break;
+            case "group": _groupFilter = null; break;
         }
+
+        UpdateToken(key, active: false);
     }
 
     /// <summary>Esc 的"弹掉最新一枚 token"。</summary>
@@ -465,9 +493,6 @@ public partial class LibraryWindow : Window
         }
 
         ResetToken(_tokenOrder[^1]);
-        RefreshTokens();
-        SyncFilterFlyout();
-        ApplyFilter();
     }
 
     /// <summary>token 芯片视觉（§6.4 头部）：一枚 token = 一个生效的筛选。</summary>
@@ -481,6 +506,7 @@ public partial class LibraryWindow : Window
             var chip = new Button
             {
                 Height = 22,
+                MinHeight = 0,
                 Padding = new Thickness(8, 0, 6, 0),
                 Margin = new Thickness(0, 0, 6, 0),
                 Cursor = Cursors.Hand,
@@ -488,15 +514,14 @@ public partial class LibraryWindow : Window
             };
             chip.SetResourceReference(StyleProperty, "FlyoutButton");
             chip.SetResourceReference(Control.BackgroundProperty, "Brush.AccentSubtle");
-            chip.Click += (_, _) =>
-            {
-                ResetToken(tokenKey);
-                RefreshTokens();
-                SyncFilterFlyout();
-                ApplyFilter();
-            };
+            AutomationProperties.SetName(chip, $"移除筛选「{label}」");
+            chip.Click += (_, _) => ResetToken(tokenKey);
 
-            var text = new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center };
+            var text = new TextBlock
+            {
+                Text = label, VerticalAlignment = VerticalAlignment.Center,
+                MaxWidth = 160, TextTrimming = TextTrimming.CharacterEllipsis,
+            };
             text.SetResourceReference(TextBlock.FontSizeProperty, "Type.Caption");
             var close = new TextBlock { Text = "\uE711", Margin = new Thickness(6, 0, 0, 0) };
             close.SetResourceReference(TextBlock.FontFamilyProperty, "Font.Icon");
@@ -510,6 +535,8 @@ public partial class LibraryWindow : Window
             chip.Content = panel;
             TokenHost.Children.Add(chip);
         }
+
+        TokenScroller.ScrollToRightEnd();
     }
 
     private IEnumerable<(string Key, string Label)> ActiveTokens()
@@ -538,11 +565,13 @@ public partial class LibraryWindow : Window
                     DateChoice.Today => "今天",
                     DateChoice.Days7 => "近 7 天",
                     DateChoice.Days30 => "近 30 天",
-                    DateChoice.Custom when _customFrom is { } f && _customTo is { } t =>
+                    DateChoice.Custom when RangeFromPickers(_customFromPick, _customToPick) is ({ } f, { } t) =>
                         $"{f:M\\/d} ~ {t:M\\/d}",
                     _ => null,
                 },
                 "tag" => _tag is null ? null : $"#{_tag}",
+                "favorite" => _favoriteOnly ? "只看收藏" : null,
+                "group" => _groupFilter is null ? null : $"分组：{_groupFilter.Name}",
                 _ => null,
             };
 
@@ -873,10 +902,13 @@ public partial class LibraryWindow : Window
 
     // --- 标签 -------------------------------------------------------------------------
 
-    /// <summary>Refills the tag choices everywhere they appear (筛选弹层的标签芯片).</summary>
+    /// <summary>弹层关着时不重建长列表，下次打开直接读最新的分组和标签。</summary>
     private void RefreshTagChoices()
     {
-        SyncFilterFlyout();
+        if (_filterPopup is { IsOpen: true })
+        {
+            RebuildFilterChoices();
+        }
     }
 
     private void AddTagToSelection(string tag)

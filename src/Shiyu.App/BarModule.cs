@@ -118,13 +118,12 @@ internal sealed partial class BarModule
         // 前台此刻是窄条自己，「粘贴全部」该贴回的是窄条记着的那扇（评审 2026-10-16 F-12）。
         _bar.LibraryRequested += () => shell.ShowLibraryFor?.Invoke(_bar.ReturnTarget);
         // The header's pin reports only what it wants (票 39/O-20，用户需求
-        // 2026-10-10 起是「常驻钉住」): this side turns it into a one-field
+        // 2026-10-10 起是「常驻钉住」): this side turns it into a settings
         // update through the store, and the pin's visual state comes back via
         // ApplySettings when the store broadcasts — the bar never writes
         // settings itself, so its snapshot can no longer erase anyone else's
         // changes (S1/S2).
-        _bar.PinWanted += wanted =>
-            shell.TryUpdateSettings(s => s with { BarPinned = wanted });
+        _bar.PinWanted += wanted => shell.TryUpdateSettings(s => s.WithBarPinned(wanted));
 
         // 头部的齿轮：落到「窄条」页，钉住开关就在页首。
         _bar.SettingsRequested += () => shell.OpenSettingsAt?.Invoke("bar.pinned");

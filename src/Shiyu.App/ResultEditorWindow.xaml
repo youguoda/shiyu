@@ -1,0 +1,55 @@
+<Window x:Class="Shiyu.App.ResultEditorWindow"
+        x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="拾语 · 编辑与解释" Width="560" Height="420" MinWidth="380" MinHeight="275"
+        WindowStartupLocation="CenterScreen" Background="{DynamicResource Brush.Background}"
+        TextElement.FontFamily="{DynamicResource Font.Ui}" TextElement.FontSize="{DynamicResource Type.Body}"
+        TextElement.Foreground="{DynamicResource Brush.Text}" PreviewKeyDown="OnEditorKey">
+    <Grid Margin="14,10,14,12">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <DockPanel Margin="0,0,0,8" MinHeight="32">
+            <Button x:Name="Previous" DockPanel.Dock="Left" Style="{DynamicResource FlyoutButton}"
+                    Content="‹ 返回" Click="OnPrevious" ToolTip="回到上层并恢复选区（Alt+←）"
+                    AutomationProperties.Name="返回上一层" Margin="0,0,6,0"/>
+            <Button x:Name="Pages" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
+                    Content="本次记录" Click="OnShowPages" ToolTip="打开本窗口内的结果，切换不会再次请求模型"/>
+            <TextBlock x:Name="Heading" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        </DockPanel>
+        <TextBox x:Name="Editor" Grid.Row="1" TextWrapping="Wrap" AcceptsReturn="True"
+                 VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto"
+                 FontSize="{DynamicResource Type.Content}" Padding="10,8"
+                 IsInactiveSelectionHighlightEnabled="True" AutomationProperties.Name="编辑结果"/>
+        <DockPanel Grid.Row="2" Margin="0,8,0,6">
+            <Button x:Name="Configure" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
+                    Content="配置模型" Click="OnConfigure" AutomationProperties.Name="设置解释模型"/>
+            <TextBlock x:Name="Destination" FontSize="{DynamicResource Type.Caption}"
+                       Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center"
+                       TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+        </DockPanel>
+        <DockPanel Grid.Row="3">
+            <Button x:Name="Explain" DockPanel.Dock="Right" Click="OnExplain"
+                    ToolTip="解释选中文字；没有选区时解释全文（Ctrl+Enter）"/>
+            <Button x:Name="Copy" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
+                    Click="OnCopy" Margin="0,0,6,0"/>
+            <TextBlock x:Name="Status" FontSize="{DynamicResource Type.Caption}"
+                       Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center"
+                       TextWrapping="Wrap" Margin="0,0,6,0" AutomationProperties.LiveSetting="Polite"/>
+        </DockPanel>
+        <Border x:Name="CloseChoice" Grid.Row="3" Visibility="Collapsed"
+                Background="{DynamicResource Brush.Background}" Padding="0,4">
+            <DockPanel>
+                <Button x:Name="Discard" DockPanel.Dock="Right" Style="{DynamicResource DangerButton}"
+                        Content="放弃并关闭" Click="OnDiscard"/>
+                <Button x:Name="KeepEditing" DockPanel.Dock="Right" Content="继续编辑"
+                        Click="OnKeepEditing" Margin="0,0,6,0"/>
+                <TextBlock x:Name="CloseQuestion" TextWrapping="Wrap" VerticalAlignment="Center"/>
+            </DockPanel>
+        </Border>
+    </Grid>
+</Window>

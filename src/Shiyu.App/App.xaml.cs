@@ -216,6 +216,40 @@ public partial class App : Application
     /// <summary>设置深链的对外入口（转发设置模块）。</summary>
     internal void OpenSettingsAt(string itemId) => _modules?.Settings.ShowAt(itemId);
 
+    /// <summary>结果独立打开，原窗口收起、切换条目或重新生成都不改动已打开的副本。</summary>
+    internal static ResultEditorWindow? EditResult(string text, string? sourceApp = null)
+    {
+        if (Current is not App { _shell: { } shell })
+        {
+            return null;
+        }
+
+        var window = new ResultEditorWindow(text, sourceApp, new ResultEditorWindow.Actions(
+            Copy: value => !shell.IsProbe && shell.Writer?.SetText(value) == true,
+            Exclusions: () => shell.Exclusions,
+            ModelName: () => !shell.IsProbe && shell.Settings.Backend.IsConfigured
+                ? shell.Settings.BackendModel : null,
+            Model: shell.BuildStreamingModel!,
+            Configure: () => shell.OpenSettingsAt?.Invoke("service.backend-kind")));
+        window.Show();
+        return window;
+    }
+
+    // Application.Shutdown 不理会单窗的 Closing 取消；退出或交给更新进程之前统一询问。
+    internal static int ModifiedWindowCount() => Current.Windows.OfType<Window>().Count(window =>
+        window is ResultEditorWindow { HasUnsavedDraft: true } or PreviewWindow { HasEditedText: true });
+
+    internal static bool ConfirmDiscardForExit(bool updating)
+    {
+        var count = ModifiedWindowCount();
+        if (count == 0) return true;
+        var action = updating ? "重启安装更新" : "退出拾语";
+        return MessageBox.Show(
+            $"有 {count} 个窗口含未保存的修改。放弃这些修改并{action}吗？\n选择“否”可返回窗口，先复制或保存需要的内容。",
+            $"拾语 · {action}", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No)
+            == MessageBoxResult.Yes;
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         // 第一件事就是还债（O-05 修正）：划词借走的剪贴板必须在任何可能

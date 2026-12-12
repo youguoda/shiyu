@@ -165,6 +165,40 @@ public class TranslationSessionTests
     }
 
     [Fact]
+    public async Task Stopping_after_the_last_chunk_does_not_commit_a_partial_answer()
+    {
+        using var cancel = new CancellationTokenSource();
+        var session = new TranslationSession(new ScriptedBackend("已到达的部分"));
+        session.Updated += () =>
+        {
+            if (session.State == TranslationState.Streaming && session.Text.Length > 0)
+            {
+                cancel.Cancel();
+            }
+        };
+
+        await session.RunAsync(Request, cancel.Token);
+
+        Assert.Equal(TranslationState.Cancelled, session.State);
+        Assert.Equal("已到达的部分", session.Text);
+    }
+
+    [Fact]
+    public async Task A_late_result_from_a_backend_ignoring_stop_is_not_displayed()
+    {
+        using var cancel = new CancellationTokenSource();
+        var session = new TranslationSession(new WholeTextBackend((_, _) =>
+        {
+            cancel.Cancel();
+            return Task.FromResult("迟到的结果");
+        }));
+
+        await session.RunAsync(Request, cancel.Token);
+        Assert.Equal(TranslationState.Cancelled, session.State);
+        Assert.Empty(session.Text);
+    }
+
+    [Fact]
     public async Task The_models_packaging_is_stripped_from_the_streamed_result()
     {
         var session = new TranslationSession(

@@ -132,6 +132,19 @@ public partial class LibraryWindow
         }
 
         DetailBody.Children.Add(body);
+        if (entry is { Kind: EntryKind.Text })
+        {
+            var edit = new Button
+            {
+                Content = "编辑与解释…",
+                HorizontalAlignment = HorizontalAlignment.Left,
+                ToolTip = "打开选中文字或全文的副本，不修改历史条目",
+            };
+            edit.SetResourceReference(StyleProperty, "FlyoutButton");
+            edit.Click += (_, _) => App.EditResult(
+                body.SelectionLength > 0 ? body.SelectedText : body.Text, entry.SourceApp);
+            DetailBody.Children.Add(edit);
+        }
 
         BuildDetailAttributes(item, entry);
     }
@@ -565,7 +578,7 @@ public partial class LibraryWindow
     // --- Agent 结果区（多选批量面板与「⋯ › AI 处理」的输出都住这里）------------------
 
     private AgentRun? _agentRun;
-    private TextBlock? _agentOutputView;
+    private TextBox? _agentOutputView;
     private TextBlock? _agentTitleView;
     private ItemsControl? _suggestedTagsView;
 
@@ -686,13 +699,12 @@ public partial class LibraryWindow
     {
         DetailBody.Children.Clear();
 
-        var head = new DockPanel { LastChildFill = false, Margin = new Thickness(0, 0, 0, 8) };
+        var head = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
 
         var heading = new TextBlock { Text = title };
         heading.SetResourceReference(TextBlock.FontSizeProperty, "Type.Subtitle");
         heading.SetResourceReference(TextElement.FontWeightProperty, "Weight.Emphasis");
-        DockPanel.SetDock(heading, Dock.Left);
-        head.Children.Add(heading);
+        DetailBody.Children.Add(heading);
 
         var copy = new Button
         {
@@ -703,12 +715,26 @@ public partial class LibraryWindow
         };
         copy.SetResourceReference(StyleProperty, "FlyoutButton");
         copy.Click += (_, _) => CopyAgentOutput(copy);
-        DockPanel.SetDock(copy, Dock.Right);
         head.Children.Add(copy);
 
         _agentSaveButton = null;
         if (canSave)
         {
+            var edit = new Button
+            {
+                Content = "编辑与解释…",
+                ToolTip = "编辑结果或选择其中一段让模型解释",
+            };
+            edit.SetResourceReference(StyleProperty, "FlyoutButton");
+            edit.Click += (_, _) =>
+            {
+                if (AgentOutputTarget() is { Length: > 0 } text)
+                {
+                    App.EditResult(text);
+                }
+            };
+            head.Children.Add(edit);
+
             var save = new Button
             {
                 Content = "存为条目",
@@ -721,7 +747,6 @@ public partial class LibraryWindow
             ToolTipService.SetShowOnDisabled(save, true);
             save.SetResourceReference(StyleProperty, "FlyoutButton");
             save.Click += (_, _) => SaveAgentOutput(save);
-            DockPanel.SetDock(save, Dock.Right);
             head.Children.Add(save);
             _agentSaveButton = save;
         }
@@ -734,19 +759,22 @@ public partial class LibraryWindow
         };
         close.SetResourceReference(StyleProperty, "FlyoutButton");
         close.Click += (_, _) => CloseAgentView();
-        DockPanel.SetDock(close, Dock.Right);
         head.Children.Add(close);
         DetailBody.Children.Add(head);
 
         _agentTitleView = heading;
 
         // AI 结果是被阅读的正文：Type.Content 18/31（ADR-0012 排版 2）。
-        var output = new TextBlock
+        var output = new TextBox
         {
             Text = "正在处理…",
             TextWrapping = TextWrapping.Wrap,
+            IsReadOnly = true,
+            IsInactiveSelectionHighlightEnabled = true,
+            IsUndoEnabled = false,
         };
-        output.SetResourceReference(TextBlock.FontSizeProperty, "Type.Content");
+        output.SetResourceReference(StyleProperty, "SelectableText");
+        output.SetResourceReference(TextBox.FontSizeProperty, "Type.Content");
         output.SetResourceReference(TextBlock.LineHeightProperty, "Line.Content");
         output.SetValue(TextBlock.LineStackingStrategyProperty, LineStackingStrategy.BlockLineHeight);
         _agentOutputView = output;
@@ -795,9 +823,13 @@ public partial class LibraryWindow
         ShowLightFeedback($"已把「{tag}」加到 {selected.Count} 条");
     }
 
+    private string? AgentOutputTarget()
+        => _agentKind != AgentActionKind.SuggestTags && _agentOutputView is { SelectionLength: > 0 } output
+            ? output.SelectedText : _agentRun?.Output;
+
     private void CopyAgentOutput(Button source)
     {
-        if (_agentRun?.Output is { Length: > 0 } output)
+        if (AgentOutputTarget() is { Length: > 0 } output)
         {
             source.Content = _clipboard?.SetText(output) == true ? "已复制" : "复制失败";
         }

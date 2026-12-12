@@ -160,6 +160,12 @@ internal partial class BarWindow : Window
             _searchDebounce.Stop();
             ApplyFilter();
         };
+        TextCompositionManager.AddPreviewTextInputStartHandler(SearchBox, (_, _) => _composingSearch = true);
+        // Esc 取消组字时可能只有一次空的 Update，没有后续 TextInput。
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(SearchBox, (_, e) =>
+            _composingSearch = e.TextComposition.CompositionText.Length != 0 || e.TextComposition.Text.Length != 0);
+        TextCompositionManager.AddPreviewTextInputHandler(SearchBox, (_, _) => _composingSearch = false);
+        SearchBox.LostKeyboardFocus += (_, _) => _composingSearch = false;
 
         // A resident window goes stale: copies keep arriving while it sits
         // open. The store says so now, the moment a write lands — the old
@@ -167,10 +173,7 @@ internal partial class BarWindow : Window
         // entry Touching its way back to the top never showed (O-37).
         _store.Changed += OnStoreChanged;
 
-        // 预览窗是独立顶层窗，不是本窗的视觉孩子：本窗无论经哪条路
-        // 不可见或关闭（Alt+F4、系统收窗、未来新增的隐藏路径），它都
-        // 不能比宿主活得久（用户实录：窄条关了预览弹窗留在桌面上）。
-        // Dismiss/失焦路径已各自清理；这里是结构兜底，不替代它们。
+        // 临时预览随窄条隐藏；钉住的预览独立保留到明确关闭或宿主退出。
         IsVisibleChanged += (_, e) =>
         {
             if (!(bool)e.NewValue)
@@ -220,7 +223,7 @@ internal partial class BarWindow : Window
         FavoriteOnly.ToolTip = $"只看收藏（{KeyMap.BadgeText("favorite-filter")}）";
         TagFilter.ToolTip = $"标签筛选（{KeyMap.BadgeText("tag")} 循环）";
         KindChipAll.ToolTip = $"全部（{KeyMap.BadgeText("kind")} 切换类型）";
-        SearchBox.ToolTip = $"搜索（{KeyMap.BadgeText("search")} 聚焦）";
+        SearchBox.ToolTip = "点击或按 Ctrl+F 可从数字开始搜索；Ctrl+数字按编号粘贴";
 
         PinnedList.ItemsSource = _pinned;
         Cards.ItemsSource = _cards;
@@ -259,12 +262,17 @@ internal partial class BarWindow : Window
             || !settings.BarActions.SequenceEqual(_settings.BarActions);
         var pinChanged = settings.BarPinned != _settings.BarPinned;
         var edgeChanged = settings.BarEdgeDock != _settings.BarEdgeDock;
+        var previewChanged = settings.PreviewOnHover != _settings.PreviewOnHover
+            || settings.PreviewHoverDelayMs != _settings.PreviewHoverDelayMs;
 
         _settings = settings;
 
-        // A changed dwell or a disabled hover takes effect on the next event;
-        // a preview already up keeps its own rules until it closes.
-        _previewPolicy = PreviewPolicy.For(settings, () => Environment.TickCount64);
+        // 几何保存也会走这里。不能把仍然按住的 Space 和它打开的预览拆散。
+        if (previewChanged)
+        {
+            RunPreviewCommand(_previewPolicy.BarHidden());
+            _previewPolicy = PreviewPolicy.For(settings, () => Environment.TickCount64);
+        }
         _refreshPolicy.ApplySettings(settings.LightweightWhenHidden);
         ArmPreviewTick();
         if (pinChanged)
@@ -470,8 +478,9 @@ internal partial class BarWindow : Window
         // and the filter's query follows the box without a second rebuild —
         // Shown's reload is the one and only.
         SearchBox.Clear();
+        _composingSearch = false;
+        SetSearchIntent(false);
         _searchDebounce.Stop();
-        _browser.Query = string.Empty;
         UpdateFilterChrome();
 
         // Whatever changed while hidden was ignored for a reason: showing
@@ -596,7 +605,7 @@ internal partial class BarWindow : Window
 
         // 贴边模式（用户需求 2026-10-20）：不隐藏——回到顶缘细条。Esc/粘贴
         // 都算「收回」；预览还开着时也不收（读完自然收）。停在别处的窄条照常隐藏。
-        if (IsVisible && Docked && _preview is not { IsVisible: true })
+        if (IsVisible && Docked && !TemporaryPreviewOpen)
         {
             RunPreviewCommand(_previewPolicy.BarHidden());
             DockCollapse();
@@ -667,7 +676,7 @@ internal partial class BarWindow : Window
             return;
         }
 
-        if (_preview is { IsVisible: true })
+        if (TemporaryPreviewOpen)
         {
             return;
         }
@@ -684,7 +693,7 @@ internal partial class BarWindow : Window
             return;
         }
 
-        if (_preview is { IsVisible: true })
+        if (TemporaryPreviewOpen)
         {
             return;
         }
@@ -845,7 +854,7 @@ internal partial class BarWindow : Window
     /// <summary>鼠标离窗：收回细条。预览开着时等它收。</summary>
     private void OnDockMouseLeave(object sender, MouseEventArgs e)
     {
-        if (!_edgeCollapsed && !_summoned && _preview is not { IsVisible: true } && Docked)
+        if (!_edgeCollapsed && !_summoned && !TemporaryPreviewOpen && Docked)
         {
             // 菜单（StaysOpen=false 的 Popup）一开就把鼠标捕获拿走，窗口跟着报「离开」，人其实还在
             // 窄条上（用户实录 2026-10-22：一点标签下拉窄条就缩回顶缘，只剩菜单悬着）。等菜单收了再看。

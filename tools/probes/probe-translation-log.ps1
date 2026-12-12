@@ -123,6 +123,10 @@ $ok = $expand -and $expand['single'] -eq 'True' -and $expand['full'] -eq 'True' 
 $detail = if ($expand) { "one selected: expanded {0}, full view shown {1}, laid out {2}; all selected: {3} expanded" -f $expand['single'], $expand['full'], $expand['markdown'], $expand['multi'] } else { 'no expand line' }
 Add-Check 'flow:log-expand' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
+$dragItems = $lines['logDrag']
+$ok = $dragItems -and $dragItems['single'] -eq 'True' -and $dragItems['multiple'] -eq 'True'
+Add-Check 'flow:log-drag-selection' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'press captures the intended rows; changing selection preserves the translated payload in list order'
+
 $settings = $lines['settings']
 $ok = $settings -and $settings['count'] -eq 'True'
 $detail = if ($settings) { "count shown {0}" -f $settings['count'] } else { 'no settings line' }

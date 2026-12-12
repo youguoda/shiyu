@@ -128,6 +128,56 @@ public class EntryGroupTests
     }
 
     [Fact]
+    public void A_named_group_spans_date_buckets_and_pages_with_the_other_filters()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var group = store.CreateGroup("今天"); // A user name, not the list's date heading.
+        var other = store.CreateGroup("项目乙");
+
+        long Add(string path, long groupId, int days, bool favorite = true, bool tagged = true)
+        {
+            var entry = store.Append($"https://example.com/{path}", "test", Noon.AddDays(days));
+            store.SetEntryGroup(entry.Id, groupId);
+            store.SetFavorite(entry.Id, favorite);
+            if (tagged)
+            {
+                store.AddTag(entry.Id, "待办");
+            }
+
+            return entry.Id;
+        }
+
+        var today = Add("report-a", group, 0);
+        var yesterday = Add("report-b", group, -1);
+        var outside = Add("report-c", other, 0);
+        Add("report-old", group, -2);
+        Add("report-new", group, 1);
+        Add("report-unstarred", group, 0, favorite: false);
+        Add("report-untagged", group, 0, tagged: false);
+        Add("memo", group, 0);
+
+        var filter = new HistoryFilter
+        {
+            Group = group, Kind = EntryKind.Text, Subtype = EntrySubtype.Link,
+            Query = "report", Tag = "待办", Favorite = true, From = Noon.AddDays(-1), To = Noon,
+        };
+        var browser = new HistoryBrowser(store, pageSize: 1) { Filter = filter };
+
+        Assert.Equal(2, store.CountMatching(filter));
+        Assert.Equal(today, Assert.Single(browser.Loaded).Id);
+        Assert.Equal(1, browser.LoadMore());
+        Assert.Equal(yesterday, browser.Loaded[1].Id);
+        Assert.Equal(0, browser.LoadMore());
+        Assert.Equal(0, store.CountMatching(filter with { Kind = EntryKind.Image }));
+        Assert.Equal(0, store.CountMatching(filter with { Subtype = EntrySubtype.Color }));
+
+        browser.Filter = filter with { Group = null };
+        Assert.Equal(3, store.CountMatching(browser.Filter));
+        Assert.Equal(outside, Assert.Single(browser.Loaded).Id);
+    }
+
+    [Fact]
     public void Moving_a_group_swaps_its_place_in_the_listing()
     {
         using var database = new TempDatabase();

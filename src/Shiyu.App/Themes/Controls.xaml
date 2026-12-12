@@ -365,7 +365,8 @@
       2026-10-09 从管理窗的资源里搬到这里：翻译面板与反向输入框的提示词模板列表也用它。
     -->
     <Style x:Key="MenuRowButton" TargetType="Button">
-        <Setter Property="Height" Value="36"/>
+        <Setter Property="MinHeight" Value="36"/>
+        <Setter Property="FocusVisualStyle" Value="{DynamicResource FocusRing}"/>
         <Setter Property="Padding" Value="12,0"/>
         <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Foreground" Value="{DynamicResource Brush.Text}"/>
