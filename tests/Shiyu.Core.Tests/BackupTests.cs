@@ -98,6 +98,25 @@ public class BackupTests : IDisposable
     }
 
     [Fact]
+    public void Restores_encrypted_archive_written_by_release_0_18_4()
+    {
+        // 由已发布的 0.18.4 Shiyu.Core 导出，只有合成条目。不能用当前写入器生成，
+        // 否则读写一起改变了口令编码或派生参数时，往返测试仍会通过。
+        var fixture = Path.Combine(AppContext.BaseDirectory, "Fixtures", "backup-0.18.4.shiyubk.b64");
+        var backup = Path.Combine(_images, "legacy.shiyubk");
+        File.WriteAllBytes(backup, Convert.FromBase64String(File.ReadAllText(fixture)));
+        using var store = EntryStore.Open(_database.FilePath);
+        var result = BackupArchive.Import(backup, store, _images, overwrite: true, PasswordOf("兼容测试-0184"));
+
+        Assert.Equal(1, result.Added);
+        Assert.Equal("{}", result.SettingsJson);
+        var entry = Assert.Single(store.Recent(limit: 10));
+        Assert.Equal("0.18.4 示例", entry.Text);
+        Assert.Equal("旧版备注", entry.Note);
+        Assert.True(entry.Favorite);
+    }
+
+    [Fact]
     public void An_encrypted_round_trip_works_and_a_wrong_password_refuses()
     {
         using var store = SeededStore();

@@ -22,7 +22,7 @@ env:
 
 jobs:
   windows:
-    # Shiyu.App / Shiyu.Windows 是 net9.0-windows（WPF），只能在 Windows 上构建。
+    # Shiyu.App / Shiyu.Windows 是 WPF 项目，在 Windows 上构建。
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -30,7 +30,7 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 9.0.x
+          dotnet-version: 10.0.x
 
       - name: 还原依赖
         run: dotnet restore Shiyu.sln
@@ -52,7 +52,8 @@ jobs:
       - name: Release 产物不带调试开关
         shell: pwsh
         run: |
-          $bin = 'src/Shiyu.App/bin/Release/net9.0-windows10.0.17763.0'
+          . ./tools/build-paths.ps1
+          $bin = Get-ShiyuAppBin Release
           foreach ($dll in 'Shiyu.App.dll', 'Shiyu.Core.dll', 'Shiyu.Windows.dll') {
             & tools/checks/scan-release-overrides.ps1 -Exe (Join-Path $bin $dll)
             if ($LASTEXITCODE -ne 0) { exit 1 }
@@ -76,6 +77,9 @@ jobs:
       - name: 调试探针编译
         run: dotnet build src/Shiyu.App/Shiyu.App.csproj -c Debug --no-restore
 
+      - name: 通过当前框架的 Debug 程序集生成合成测试库
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/seed.ps1 -DataDir "${{ runner.temp }}\shiyu-ci-seed"
+
       - name: 探针汇总和退出码（无桌面）
         run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-run-all.ps1
 
@@ -98,7 +102,7 @@ jobs:
 
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 9.0.x
+          dotnet-version: 10.0.x
 
       - name: 发布 self-contained win-x64
         run: dotnet publish src/Shiyu.App/Shiyu.App.csproj -c Release -r win-x64 --self-contained true -p:Version=0.0.0-ci -o publish

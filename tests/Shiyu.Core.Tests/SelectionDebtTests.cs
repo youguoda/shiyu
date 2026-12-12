@@ -129,7 +129,7 @@ public class SelectionDebtTests
         ledger.Offer(Debt(text: "二", borrowed: "一选中")); // newer, held by the badge
 
         var settled = ledger.Exit().Restore.Select(d => d.Borrowed).ToArray();
-        Assert.Equal(["一选中", "用户原文"], settled);
+        Assert.Equal(new string?[] { "一选中", "用户原文" }, settled);
 
         // Everything is closed out: a later exit has nothing left to pay.
         Assert.Empty(ledger.Exit().Restore);

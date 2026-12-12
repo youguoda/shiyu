@@ -7,6 +7,7 @@
 
 ```powershell
 # 1) 先构建本工作树的调试版（探针模式只存在于 DEBUG 构建）
+dotnet --version  # 10.0.x
 dotnet build src\Shiyu.App\Shiyu.App.csproj -c Debug
 
 # 2) 跑白名单全集和两项并存检查；部分探针会使用真实鼠标或键盘，留出空闲桌面
@@ -15,6 +16,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\probes\run-all.ps1
 # 只验收指定子集，排除两项并存检查，要求所选范围内没有跳过
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\probes\run-all.ps1 -Name "translation-log,result-editor" -SkipCoexistence -Strict
 ```
+
+`tools/build-paths.ps1` 读取当前项目的目标框架。启动探针的终端需同时能解析正确的 `dotnet` 和桌面运行时；使用隔离 SDK 时，在该终端设置 `$env:DOTNET_ROOT`，并将它放到 `$env:PATH` 最前面。种子工具按目标框架分目录编译，不会使用旧版缓存。
 
 `-Name` 只筛窗口探针。Windows PowerShell 5.1 的 `-File` 用一个逗号分隔的字符串，单项如 `-Name result-editor`。
 只接受 `run-all.ps1` 中 `$probeNames` 的名字，按清单顺序去重。空项、路径、通配符、清单外名字

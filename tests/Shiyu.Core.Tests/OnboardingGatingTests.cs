@@ -40,6 +40,7 @@ public class OnboardingGatingTests
         pipeline.RecordFiles = false;
 
         monitor.EmitFiles([@"C:\one.txt", @"C:\two.txt"], "explorer");
+        await pipeline.Idle;
 
         Assert.Equal(0, store.Count());
     }

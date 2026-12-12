@@ -280,7 +280,7 @@ try {
 
 # --- history: the paste and the restore are transport, not copies -----------------
 # The probe app has exited; reading is safe now.
-$countTool = Join-Path $env:TEMP 'shiyu-probe-seed\out\shiyu_seedtool.dll'
+$countTool = Join-Path $env:TEMP "shiyu-probe-seed\$(Get-ShiyuFramework Core)\out\shiyu_seedtool.dll"
 if ((Test-Path $countTool) -and $seeded -ge 0) {
     $line = (& dotnet $countTool --count $dataDir | Out-String)
     $counted = -1

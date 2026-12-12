@@ -18,9 +18,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\build-paths.ps1')
 
 if ($AppBin -eq "") {
-    $AppBin = Join-Path $PSScriptRoot '..\..\src\Shiyu.App\bin\Debug\net9.0-windows10.0.17763.0'
+    $AppBin = Get-ShiyuAppBin Debug
 }
 $AppBin = [IO.Path]::GetFullPath($AppBin)
 
@@ -36,7 +37,8 @@ if (-not (Test-Path $nativeSqlite)) {
     throw "missing $nativeSqlite"
 }
 
-$ToolDir = Join-Path $env:TEMP 'shiyu-probe-seed'
+$target = Get-ShiyuFramework Core
+$ToolDir = Join-Path $env:TEMP "shiyu-probe-seed\$target"
 $OutDir  = Join-Path $ToolDir 'out'
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
@@ -44,7 +46,7 @@ $Csproj = @"
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFramework>net9.0</TargetFramework>
+    <TargetFramework>$target</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>shiyu_seedtool</AssemblyName>
@@ -356,10 +358,10 @@ Set-Content -Path (Join-Path $ToolDir 'shiyu_seedtool.csproj') -Value $Csproj -E
 Set-Content -Path (Join-Path $ToolDir 'Program.cs') -Value $Program -Encoding ASCII
 
 # Build quietly to the fixed output dir, then run the dll directly.
-dotnet build (Join-Path $ToolDir 'shiyu_seedtool.csproj') -v q --nologo `
-    /p:OutDir="$OutDir\" | Out-Null
+$buildLog = dotnet build (Join-Path $ToolDir 'shiyu_seedtool.csproj') -v q --nologo `
+    /p:OutDir="$OutDir\"
 if ($LASTEXITCODE -ne 0) {
-    throw "seed tool build failed - see output above"
+    throw "seed tool build failed ($target): $($buildLog -join ' ')"
 }
 
 dotnet (Join-Path $OutDir 'shiyu_seedtool.dll') $DataDir

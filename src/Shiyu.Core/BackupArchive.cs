@@ -307,8 +307,7 @@ public static class BackupArchive
             try
             {
                 using var output = File.Create(plainPath);
-                using var derive = new Rfc2898DeriveBytes(passwordUtf16, salt, iterations, HashAlgorithmName.SHA256);
-                using var aes = new AesGcm(derive.GetBytes(32), 16);
+                using var aes = CreateArchiveCipher(passwordUtf16, salt, iterations);
 
                 // Each chunk's ciphertext carries its own 16-byte tag after
                 // the payload, so the buffer holds both.
@@ -656,6 +655,21 @@ public static class BackupArchive
         };
     }
 
+    // SHIYUBK1 继续使用原始 UTF-16LE 字节与归档中记录的迭代次数，旧备份无需重写。
+    private static AesGcm CreateArchiveCipher(byte[] passwordUtf16, byte[] salt, int iterations)
+    {
+        Span<byte> key = stackalloc byte[32];
+        try
+        {
+            Rfc2898DeriveBytes.Pbkdf2(passwordUtf16, salt, key, iterations, HashAlgorithmName.SHA256);
+            return new AesGcm(key, 16);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+
     private static void Seal(string plainPath, string targetPath, byte[] passwordUtf16)
     {
         using var plain = File.OpenRead(plainPath);
@@ -666,8 +680,7 @@ public static class BackupArchive
         output.Write(salt);
         output.Write(BitConverter.GetBytes(KdfIterations));
 
-        using var derive = new Rfc2898DeriveBytes(passwordUtf16, salt, KdfIterations, HashAlgorithmName.SHA256);
-        using var aes = new AesGcm(derive.GetBytes(32), 16);
+        using var aes = CreateArchiveCipher(passwordUtf16, salt, KdfIterations);
 
         var buffer = new byte[ChunkSize];
         while (true)

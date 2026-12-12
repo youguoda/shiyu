@@ -17,11 +17,11 @@ public class FreeEngineErrorTests
         get
         {
             var data = new TheoryData<string>();
-            foreach (var field in typeof(FreeEngineMessages)
+            foreach (var message in typeof(FreeEngineMessages)
                          .GetFields(BindingFlags.Public | BindingFlags.Static)
-                         .Where(field => field.IsLiteral && field.FieldType == typeof(string)))
+                         .Where(info => info.IsLiteral && info.FieldType == typeof(string)))
             {
-                data.Add((string)field.GetRawConstantValue()!);
+                data.Add((string)message.GetRawConstantValue()!);
             }
 
             data.Add(FreeEngineMessages.UnsupportedLanguage("Klingon"));

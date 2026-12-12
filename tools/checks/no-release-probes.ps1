@@ -5,8 +5,14 @@
 # Scans the Release Shiyu.App.dll metadata for identifiers that start with "Probe" and
 # fails on any that is not a known production name.
 param(
-    [string]$Dll = (Join-Path $PSScriptRoot "..\..\src\Shiyu.App\bin\Release\net9.0-windows10.0.17763.0\Shiyu.App.dll")
+    [string]$Dll = ''
 )
+
+$ErrorActionPreference = 'Stop'
+if (-not $Dll) {
+    . (Join-Path $PSScriptRoot '..\build-paths.ps1')
+    $Dll = Join-Path (Get-ShiyuAppBin Release) 'Shiyu.App.dll'
+}
 
 # Production names that merely start with "Probe": DebugOverrides' Release constants and
 # the background file-existence check in PreviewWindow.

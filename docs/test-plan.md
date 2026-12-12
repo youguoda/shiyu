@@ -23,7 +23,8 @@
 
 1. **探针 exe 必须是工作树自己的 Debug 构建**：
    `dotnet build src/Shiyu.App/Shiyu.App.csproj -c Debug`
-   探针默认找 `src/Shiyu.App/bin/Debug/net9.0-windows10.0.17763.0/Shiyu.App.exe`。
+   `tools/build-paths.ps1` 从应用项目读取目标框架，默认找 `src/Shiyu.App/bin/Debug/net10.0-windows10.0.17763.0/Shiyu.App.exe`。
+   从 .NET 9 迁移后即使旧的 `bin` 目录还在，也不能用它替代本次构建。运行前确认 `dotnet --version` 为 10.0.x。
    构建失败后直接跑探针 = 用旧 exe 测新代码（真实发生过的事故）。
 2. **PowerShell 5.1 运行探针脚本**（脚本 ASCII 编码，未带 BOM；不要用 pwsh 7）。
 3. **探针数据目录全部在 `%TEMP%\shiyu-probe-run\<名字>`**，互不污染、用完可删；

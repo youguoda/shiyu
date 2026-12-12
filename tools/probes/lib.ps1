@@ -455,8 +455,10 @@ function Test-UiaToggled($Item) {
 
 # --- probe app lifecycle -----------------------------------------------------
 
+. (Join-Path $PSScriptRoot '..\build-paths.ps1')
+
 function Get-DefaultProbeExe {
-    return (Join-Path (Join-Path $PSScriptRoot '..\..\src\Shiyu.App\bin\Debug\net9.0-windows10.0.17763.0') 'Shiyu.App.exe')
+    return (Join-Path (Get-ShiyuAppBin Debug) 'Shiyu.App.exe')
 }
 
 # Starts the probe instance. Always check the exe path first: a probe must

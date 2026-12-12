@@ -1,13 +1,19 @@
 # O-41 verification: the Release binaries must not carry a single SHIYU_ string
-# literal — no literal, no variable name to ask the environment for. Scans both
+# literal - no literal, no variable name to ask the environment for. Scans both
 # ASCII (metadata/attrs) and UTF-16LE (.NET string heap) encodings.
 #
 # Scans the managed DLL, not the exe: the exe is only the native apphost stub,
 # the string literals live in Shiyu.App.dll (and Shiyu.Core.dll for the update
-# feed override — pass -Exe to point at it).
+# feed override - pass -Exe to point at it).
 param(
-    [string]$Exe = (Join-Path $PSScriptRoot "..\..\src\Shiyu.App\bin\Release\net9.0-windows10.0.17763.0\Shiyu.App.dll")
+    [string]$Exe = ''
 )
+
+$ErrorActionPreference = 'Stop'
+if (-not $Exe) {
+    . (Join-Path $PSScriptRoot '..\build-paths.ps1')
+    $Exe = Join-Path (Get-ShiyuAppBin Release) 'Shiyu.App.dll'
+}
 
 $bytes = [System.IO.File]::ReadAllBytes($Exe)
 $ascii = [System.Text.Encoding]::ASCII.GetBytes('SHIYU_')

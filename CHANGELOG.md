@@ -4,6 +4,12 @@
 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 维护
+
+- 应用、测试和构建工具迁移至 .NET 10 LTS。安装包仍自带运行时，无需另外安装。数据库与加密备份格式保持不变。
+
 ## [0.18.4] - 2026-12-12
 
 ### 新功能与改进

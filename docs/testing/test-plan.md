@@ -133,7 +133,7 @@
 
 ### L0 · 静态与架构约束
 
-- **现有**：三个检查脚本；Core 的 `net9.0` TFM 让"Core 引用 WPF"编译不过；`LogTests` 用反射钉住 `Log` 的公开签名没有 `string` 参数；`KeyMapTests` 钉住键位表完整性。
+- **现有**：三个检查脚本；Core 的 `net10.0` TFM 让"Core 引用 WPF"编译不过；`LogTests` 用反射钉住 `Log` 的公开签名没有 `string` 参数；`KeyMapTests` 钉住键位表完整性。
 - **新增**
   - G-22 README 的快捷键表、托盘菜单、键位速查三处与 `KeyMap` 的一致性测试（解析 README 的表格，比对 `HotkeyPlan` 默认值与 `KeyMap` 渲染）。
   - 架构测试（放进 Core.Tests，用反射）：`Shiyu.App` 里 `DllImport` 数量 ≤ 当前值（4），超出要改 `Shiyu.Windows`；`SettingsSchema` 的每个 id 在 `SettingsBindings` 有对应 case（若 `SettingsBindings` 下沉 Core，此测试随之）。
@@ -501,7 +501,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
-        with: { dotnet-version: 9.0.x }
+        with: { dotnet-version: 10.0.x }
       - run: dotnet build src/Shiyu.App/Shiyu.App.csproj -c Debug
       - name: 视觉探针
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/probes/run-all.ps1 -SkipCoexistence
@@ -516,7 +516,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
-        with: { dotnet-version: 9.0.x }
+        with: { dotnet-version: 10.0.x }
       - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/benchmarks/storage-bench.ps1
       - run: dotnet build src/Shiyu.App/Shiyu.App.csproj -c Debug
       - run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/probes/measure-cold-summon.ps1 -Runs 30
@@ -527,7 +527,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
-        with: { dotnet-version: 9.0.x }
+        with: { dotnet-version: 10.0.x }
       - run: dotnet test tests/Shiyu.Windows.Tests/Shiyu.Windows.Tests.csproj -c Release
 ```
 

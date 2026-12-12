@@ -254,7 +254,7 @@ Windows 11 托盘里的剪贴板历史与翻译工具。
 ### 系统要求
 
 - Windows 11。Windows 10 上没做过验收：安装包会先说明这一点，可以继续装，但可能有显示问题（比如窗口是直角、背景不透明）。
-- 安装包与 zip 都自带 .NET 运行时，无需另装；自行构建需要 .NET SDK 9（WPF 项目只能在 Windows 上构建）。
+- 安装包与 zip 都自带 .NET 运行时，无需另装；自行构建需要 .NET 10 LTS SDK（WPF 项目只能在 Windows 上构建）。
 
 ### 开发
 
@@ -285,7 +285,8 @@ npm run typecheck
 npm test
 ```
 
-产物在 `src/Shiyu.App/bin/Release/net9.0-windows10.0.17763.0/`。**调试构建**启动时不写自启，适合开发时使用。
+产物在 `src/Shiyu.App/bin/Release/net10.0-windows10.0.17763.0/`。**调试构建**启动时不写自启，适合开发时使用。
+仓库的 `global.json` 选择稳定版 10.0 SDK，允许同一主次版本内更新。若本机并存多套 SDK，在仓库根目录用 `dotnet --version` 确认当前终端使用 10.0.x。
 
 文档入口：
 

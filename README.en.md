@@ -248,7 +248,7 @@ In the translation panel: `Esc` closes it; the top lets you flip the direction a
 ### System requirements
 
 - Windows 11. Shiyu has not been verified on Windows 10: the installer says so up front and lets you carry on, but there may be display glitches (square window corners, an opaque background).
-- The installer and the zip both include the .NET runtime; building from source needs the .NET 9 SDK (WPF projects build only on Windows).
+- The installer and the zip both include the .NET runtime; building from source needs the .NET 10 LTS SDK (WPF projects build only on Windows).
 
 ### Development
 
@@ -279,7 +279,8 @@ npm run typecheck
 npm test
 ```
 
-The build output lands in `src/Shiyu.App/bin/Release/net9.0-windows10.0.17763.0/`. **Debug builds** don't register autostart, which suits development.
+The build output lands in `src/Shiyu.App/bin/Release/net10.0-windows10.0.17763.0/`. **Debug builds** don't register autostart, which suits development.
+`global.json` selects a stable 10.0 SDK and allows newer feature bands within 10.0. If you have multiple SDK installations, check `dotnet --version` in the repository root.
 
 Where to read more (these documents are in Chinese):
 

@@ -25,8 +25,8 @@ public class LogTests
         /// 量在并行测试里就该这么读，否则是掷骰子。
         /// </summary>
         private string SingleLineOf(string eventName)
-            => Assert.Single(_sink.Lines.Where(line =>
-                line.Split(' ').Length > 2 && line.Split(' ')[2] == eventName));
+            => Assert.Single(_sink.Lines, line =>
+                line.Split(' ').Length > 2 && line.Split(' ')[2] == eventName);
 
         [Fact]
         public void An_event_lands_as_one_line_with_its_fields()

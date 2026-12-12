@@ -33,8 +33,8 @@ public class ClipboardHtmlTests
         var fixedUp = ClipboardHtml.WrapFragment("hello <i>world</i>");
 
         Assert.Equal(
-            ClipboardHtml.ExtractFragment(Encoding.UTF8.GetBytes(fixedUp)),
-            "hello <i>world</i>");
+            "hello <i>world</i>",
+            ClipboardHtml.ExtractFragment(Encoding.UTF8.GetBytes(fixedUp)));
         Assert.Contains("StartFragment", sample);
     }
 

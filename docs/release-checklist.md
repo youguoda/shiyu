@@ -21,6 +21,9 @@
 - [ ] release 构建来自 CI，不来自本地 bin 拷贝
 - [ ] 安装包与 zip 各附 `.sha256` 与 `.sig`（release.yml 生成并用内置公钥复验）
 - [ ] 更新通道（票 28）的 feed 指向新版本，老版本升级路径实测一次
+- [ ] 换运行时时先用旧版已验签的 zip 和候选版自包含发布目录做文件级演练：
+      `dotnet run --file tools/installer/verify-upgrade.cs -- <旧版.zip> <候选发布目录>`。
+      要求锁定文件后旧文件哈希不变，解除锁定后新版文件哈希全部匹配。只操作临时副本，不能替代安装、启动与卸载测试。
 - [ ] 启动后 1 小时的内存读数，与上一版对比（评审 2026-10-16 F-22：WPF 常驻本来就重，要防的是
       悄悄往上涨）。装好新版、照常用着放满 1 小时，读一次记进下面的表：
       `Get-Process Shiyu.App | Select-Object StartTime, @{n='WorkingSetMB';e={[int]($_.WorkingSet64/1MB)}}, @{n='PrivateMB';e={[int]($_.PrivateMemorySize64/1MB)}}`
