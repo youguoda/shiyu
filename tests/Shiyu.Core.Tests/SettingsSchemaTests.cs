@@ -18,6 +18,23 @@ public class SettingsSchemaTests
     private static IEnumerable<SettingsItem> Items()
         => SettingsSchema.Tree.SelectMany(page => page.Sections).SelectMany(section => section.Items);
 
+    [Fact]
+    public void Each_numeric_editor_accepts_only_in_range_integers()
+    {
+        foreach (var item in Items().Where(i => i.Control == SettingsControl.Number))
+        {
+            foreach (var endpoint in new[] { (int)item.Min, (int)item.Max })
+            {
+                Assert.True(item.TryReadNumber($" {endpoint} ", out var value), item.Id);
+                Assert.Equal(endpoint, value);
+            }
+            foreach (var text in new[] { "", " ", "1.5", "1e2", "NaN", "1,000", "2147483648",
+                         ((int)item.Min - 1).ToString(), ((int)item.Max + 1).ToString() })
+                Assert.False(item.TryReadNumber(text, out _), $"{item.Id}: {text}");
+        }
+        Assert.False(SettingsSchema.Find("theme")!.TryReadNumber("0", out _));
+    }
+
     /// <summary>§5.1 的落位表：item Id → 页 Id。新增项照列（hotkey.library 等）。</summary>
     private static readonly IReadOnlyDictionary<string, string> Placement =
         new Dictionary<string, string>(StringComparer.Ordinal)

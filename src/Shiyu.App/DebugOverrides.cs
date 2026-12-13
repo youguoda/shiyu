@@ -97,6 +97,10 @@ internal static class DebugOverrides
     public static string? ProbeText =>
         Environment.GetEnvironmentVariable("SHIYU_PROBE_TEXT");
 
+    public static int SoakMinutes =>
+        int.TryParse(Environment.GetEnvironmentVariable("SHIYU_PROBE_MINUTES"), out var minutes)
+        && minutes is >= 1 and <= 1440 ? minutes : 0;
+
     /// <summary>
     /// 探针互斥量名：数据目录路径的稳定哈希。同一目录的探针仍互斥，
     /// 不同目录、以及与用户的 <c>Shiyu</c>，永不相撞。路径大写归一，

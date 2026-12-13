@@ -2,6 +2,7 @@
         x:ClassModifier="internal"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Shiyu.App"
         Title="拾语 · 预览" Width="360" Height="240"
         WindowStyle="None" ResizeMode="NoResize"
         ShowInTaskbar="False" ShowActivated="False" Topmost="True"
@@ -11,7 +12,8 @@
         FontSize="{DynamicResource Type.Body}"
         TextElement.FontFamily="{DynamicResource Font.Ui}"
         TextElement.Foreground="{DynamicResource Brush.Text}"
-        MouseEnter="OnMouseEnter" MouseLeave="OnMouseLeave">
+        MouseEnter="OnMouseEnter" MouseLeave="OnMouseLeave"
+        PreviewKeyDown="OnWorkbenchCommandKey">
     <!--
       The full-content preview (ticket 17). Round, translucent over the theme's
       own surface colour (set in code so theme switches reach it), blurred by
@@ -59,7 +61,7 @@
                     </Grid>
                 </Button>
                 <Button x:Name="EditResultButton" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
-                        Content="编辑 / 解释" Visibility="Collapsed" Focusable="False" Click="OnEditResult"
+                        Content="编辑 / 解释" Visibility="Collapsed" Click="OnEditResult"
                         ToolTip="打开选中文字或当前草稿的副本，继续解释"/>
                 <Button x:Name="ResumeEdit" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
                         Content="继续编辑" Visibility="Collapsed" Click="OnResumeEdit"/>
@@ -83,7 +85,8 @@
                          Background="{DynamicResource Brush.SurfaceInput}"
                          BorderBrush="{DynamicResource Brush.Accent}" BorderThickness="1"
                          FontSize="{DynamicResource Type.Content}"
-                         AutomationProperties.Name="钉住的文字，可直接编辑"/>
+                         AutomationProperties.Name="钉住的文字，可直接编辑"
+                         AutomationProperties.HelpText="F6 切换操作区，Esc 返回只读预览"/>
                 <Border x:Name="SwatchHost" Height="48"
                         CornerRadius="{DynamicResource Radius.Control}"
                         Visibility="Collapsed" VerticalAlignment="Top"/>
@@ -100,7 +103,7 @@
                 </ScrollViewer>
 
                 <!-- 显示框（MaxWidth/MaxHeight）由 Fill 按屏幕像素定，缩略图与原图画进同一个框。 -->
-                <Image x:Name="ImageHost" Stretch="Uniform"
+                <local:PreviewImage x:Name="ImageHost" Stretch="Uniform"
                        HorizontalAlignment="Center" VerticalAlignment="Center"
                        RenderOptions.BitmapScalingMode="HighQuality"/>
 
@@ -152,11 +155,12 @@
                         <Button Content="{Binding Label}" Tag="{Binding Action}"
                                 Style="{DynamicResource FlyoutButton}"
                                 Height="{DynamicResource Control.Height}" Padding="8,0"
-                                Margin="0,0,8,0" Focusable="False" Cursor="Hand"/>
+                                Margin="0,0,8,0" Cursor="Hand"/>
                     </DataTemplate>
                 </ItemsControl.ItemTemplate>
             </ItemsControl>
             <StackPanel x:Name="DiscardChoice" Grid.Row="2" Visibility="Collapsed" Orientation="Horizontal"
+                        KeyboardNavigation.TabNavigation="Cycle" KeyboardNavigation.ControlTabNavigation="Cycle"
                         Background="{DynamicResource Brush.Surface}" VerticalAlignment="Center">
                 <Button x:Name="KeepDraft" Style="{DynamicResource FlyoutButton}" Content="继续编辑" Click="OnResumeEdit"/>
                 <Button x:Name="DiscardDraft" Style="{DynamicResource DangerButton}" Content="放弃并关闭" Click="OnDiscardDraft"/>

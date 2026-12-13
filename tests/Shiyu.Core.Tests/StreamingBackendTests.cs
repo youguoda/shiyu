@@ -97,7 +97,7 @@ public class ChunkExtractionTests
     }
 
     [Fact]
-    public void Malformed_json_is_skipped_rather_than_ending_the_stream()
+    public void An_isolated_malformed_frame_has_no_extractable_content()
         => Assert.Null(OpenAiCompatibleBackend.ExtractContent("{not json at all"));
 
     [Fact]

@@ -1,6 +1,5 @@
 using System.IO;
 using System.Text.Json;
-using Shiyu.Core;
 
 namespace Shiyu.App;
 
@@ -11,19 +10,19 @@ namespace Shiyu.App;
 /// user has obviously found it) or the summons ran out. State persists beside
 /// the history in the data directory, so a reinstall does not nag twice.
 /// </summary>
-internal static class FirstUseHints
+internal sealed class FirstUseHints(string directory)
 {
     private sealed record State(int SummonsLeft, int ActionsSeen);
 
-    private static string FilePath => Path.Combine(AppPaths.DataDirectory, "hints.json");
+    private readonly string _file = Path.Combine(directory, "hints.json");
 
-    private static int _summonsLeft = 5;
-    private static int _actionsSeen;
-    private static bool _loaded;
-    private static int _rotation;
+    private int _summonsLeft = 5;
+    private int _actionsSeen;
+    private bool _loaded;
+    private int _rotation;
 
     /// <summary>Whether the next summon should carry a hint.</summary>
-    public static bool ShowOnSummon
+    public bool ShowOnSummon
     {
         get
         {
@@ -33,7 +32,7 @@ internal static class FirstUseHints
     }
 
     /// <summary>Counts one hinted summon down.</summary>
-    public static void RegisterSummon()
+    public void RegisterSummon()
     {
         Load();
         if (_summonsLeft > 0)
@@ -44,7 +43,7 @@ internal static class FirstUseHints
     }
 
     /// <summary>Counts one real action up; three mean the user has found it.</summary>
-    public static void RegisterAction()
+    public void RegisterAction()
     {
         Load();
         if (_summonsLeft > 0 && _actionsSeen < 3)
@@ -60,7 +59,7 @@ internal static class FirstUseHints
     }
 
     /// <summary>The hint for this summon; two lines rotate so it stays fresh.</summary>
-    public static string Text()
+    public string Text()
     {
         Load();
         return _rotation++ % 2 == 0
@@ -68,7 +67,7 @@ internal static class FirstUseHints
             : "Enter 粘贴 · 数字键直达 · Esc 分层退出";
     }
 
-    private static void Load()
+    private void Load()
     {
         if (_loaded)
         {
@@ -78,13 +77,13 @@ internal static class FirstUseHints
         _loaded = true;
         try
         {
-            if (File.Exists(FilePath))
+            if (File.Exists(_file))
             {
-                var state = JsonSerializer.Deserialize<State>(File.ReadAllText(FilePath));
+                var state = JsonSerializer.Deserialize<State>(File.ReadAllText(_file));
                 if (state is not null)
                 {
-                    _summonsLeft = Math.Clamp(state.SummonsLeft, 0, 5);
                     _actionsSeen = Math.Clamp(state.ActionsSeen, 0, 3);
+                    _summonsLeft = _actionsSeen == 3 ? 0 : Math.Clamp(state.SummonsLeft, 0, 5);
                 }
             }
         }
@@ -96,11 +95,11 @@ internal static class FirstUseHints
         }
     }
 
-    private static void Save()
+    private void Save()
     {
         try
         {
-            File.WriteAllText(FilePath, JsonSerializer.Serialize(new State(_summonsLeft, _actionsSeen)));
+            File.WriteAllText(_file, JsonSerializer.Serialize(new State(_summonsLeft, _actionsSeen)));
         }
         catch (Exception failure) when (
             failure is IOException or UnauthorizedAccessException)

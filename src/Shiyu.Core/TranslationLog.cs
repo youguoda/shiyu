@@ -82,13 +82,7 @@ public static class TranslationLogText
         => $"{RelativeTime.For(record.CreatedAt, now, zone)}  ·  {OriginName(record.Origin)}  ·  {record.Template}";
 
     /// <summary>原文压成一行（换行、制表都成空格），过长截断——行里只给它一行。</summary>
-    public static string OneLine(string text)
-    {
-        var collapsed = string.Join(' ', text.Split(
-            ['\r', '\n', '\t'],
-            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-        return collapsed.Length > 300 ? collapsed[..300] + "…" : collapsed;
-    }
+    public static string OneLine(string text) => ListPreview.History(text);
 
     /// <summary>
     /// 列表空着时说什么；有内容时为 null。搜不到给"清除搜索"（<see cref="EmptyStateCopy.OfferClear"/>）；
@@ -215,6 +209,10 @@ public sealed partial class EntryStore
     /// 最新的在前。<paramref name="query"/> 在原文与译文里按子串找（通配符按字面）。
     /// </summary>
     public IReadOnlyList<TranslationRecord> TranslationLog(string? query = null, int limit = 1000, bool vocabularyOnly = false)
+        => ReadTranslationLog(query, limit, vocabularyOnly, null);
+
+    internal IReadOnlyList<TranslationRecord> ReadTranslationLog(
+        string? query, int limit, bool vocabularyOnly, IReadOnlyList<long>? ids)
     {
         lock (_gate)
         {
@@ -223,7 +221,13 @@ public sealed partial class EntryStore
             var conditions = new List<string>();
             if (filtered)
             {
-                conditions.Add("(original LIKE $pattern ESCAPE '\\' OR translated LIKE $pattern ESCAPE '\\')");
+                conditions.Add(LogMatches);
+            }
+            if (ids is not null)
+            {
+                // One parameter even for a large selection, ordered by the same keys as the list.
+                conditions.Add("id IN (SELECT value FROM json_each($ids))");
+                command.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(ids));
             }
 
             // 「生词」筛选（评审 2026-10-16 F-09）：只看收进了生词本的。
@@ -449,10 +453,33 @@ public sealed partial class EntryStore
     /// </summary>
     public int ClearTranslationLog() => DeleteTranslationLogWhere(null);
 
+    /// <summary>Confirm the ordinary and protected counts outside the store lock.
+    /// New or newly unstarred records never join an already displayed confirmation.</summary>
+    public int ClearTranslationLog(Func<int, int, bool> confirm)
+    {
+        int ordinary, kept;
+        string ids;
+        lock (_gate)
+        {
+            using var command = _connection.CreateCommand();
+            command.CommandText = """
+                SELECT COUNT(*) - COUNT(vocabulary), COUNT(vocabulary),
+                       json_group_array(id) FILTER (WHERE vocabulary IS NULL)
+                FROM translation_log;
+                """;
+            using var reader = command.ExecuteReader();
+            reader.Read();
+            ordinary = reader.GetInt32(0);
+            kept = reader.GetInt32(1);
+            ids = reader.GetString(2);
+        }
+        return ordinary > 0 && confirm(ordinary, kept) ? DeleteTranslationLogWhere(null, ids) : 0;
+    }
+
     /// <summary>到期清理：删掉早于 <paramref name="cutoff"/> 的翻译记录；生词本里的不随周期走。</summary>
     public int PurgeTranslationLog(DateTimeOffset cutoff) => DeleteTranslationLogWhere(cutoff);
 
-    private int DeleteTranslationLogWhere(DateTimeOffset? olderThan)
+    private int DeleteTranslationLogWhere(DateTimeOffset? olderThan, string? approvedIds = null)
     {
         int removed;
         lock (_gate)
@@ -462,6 +489,14 @@ public sealed partial class EntryStore
             {
                 command.CommandText = "DELETE FROM translation_log WHERE created_at < $cutoff AND vocabulary IS NULL;";
                 command.Parameters.AddWithValue("$cutoff", cutoff.ToUnixTimeMilliseconds());
+            }
+            else if (approvedIds is not null)
+            {
+                command.CommandText = """
+                    DELETE FROM translation_log
+                    WHERE vocabulary IS NULL AND id IN (SELECT value FROM json_each($ids));
+                    """;
+                command.Parameters.AddWithValue("$ids", approvedIds);
             }
             else
             {

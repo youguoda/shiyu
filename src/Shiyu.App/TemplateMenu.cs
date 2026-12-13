@@ -21,14 +21,18 @@ internal static class TemplateMenu
             host.Children.Add(Row(template, template.Id == currentId, pick));
         }
 
-        return BarWindow.MenuSurface(host);
+        return BarWindow.ScrollableChoices(host);
     }
 
     private static Button Row(PromptTemplate template, bool current, Action<PromptTemplate> pick)
     {
         var kindText = template.Kind == PromptTemplateKind.Rewrite ? "改写" : "翻译";
 
-        var name = new TextBlock { Text = (current ? "✓  " : "     ") + template.Name };
+        var name = new TextBlock
+        {
+            Text = (current ? "✓  " : "     ") + template.Name,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
         var kind = new TextBlock
         {
             Text = kindText,
@@ -44,9 +48,10 @@ internal static class TemplateMenu
         content.Children.Add(name);
 
         // 菜单行的样子（左对齐、拉满行宽、悬停色块）走共用的 MenuRowButton，与管理窗的菜单一致。
-        var row = new Button { Content = content, Tag = template };
+        var row = new Button { Content = content, Tag = template, ToolTip = template.Name };
         row.SetResourceReference(FrameworkElement.StyleProperty, "MenuRowButton");
         AutomationProperties.SetName(row, $"{template.Name}（{kindText}）");
+        if (current) AutomationProperties.SetItemStatus(row, "已选中");
         row.Click += (_, _) => pick(template);
         return row;
     }

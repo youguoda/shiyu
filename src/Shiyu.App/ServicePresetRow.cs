@@ -22,7 +22,7 @@ namespace Shiyu.App;
 /// 存的"只沿用属于这个来源的那把。已存的密钥属于别家时，<see cref="KeyHint"/>
 /// 在凭据框下方说明，「测试连接」给出第四种结果而不发请求。
 /// </summary>
-internal sealed class ServicePresetRow
+internal sealed partial class ServicePresetRow
 {
     private const string CustomTag = "";
 
@@ -49,6 +49,8 @@ internal sealed class ServicePresetRow
     };
     private readonly TextBlock _result = new()
     {
+        MaxWidth = 320,
+        HorizontalAlignment = HorizontalAlignment.Left,
         TextWrapping = TextWrapping.Wrap,
         Margin = new Thickness(0, 4, 0, 0),
         Visibility = Visibility.Collapsed,
@@ -99,6 +101,10 @@ internal sealed class ServicePresetRow
         _test.Click += async (_, _) => await TestConnectionAsync();
         Element = Build();
         KeyHint = BuildKeyHint();
+        Element.IsVisibleChanged += (_, args) =>
+        {
+            if (args.NewValue is false) ResetTests();
+        };
     }
 
     private FrameworkElement BuildKeyHint()
@@ -125,6 +131,7 @@ internal sealed class ServicePresetRow
     /// </summary>
     public void RefreshKeyHint()
     {
+        ResetTests();
         var preset = ProviderPresets.Find(_state.Text);
         var hint = _readForm().KeyHint(preset?.DisplayName);
 
@@ -146,13 +153,14 @@ internal sealed class ServicePresetRow
         pickRow.Children.Add(_picker);
         pickRow.Children.Add(_keyLink);
 
-        var actionRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 6, 0, 0) };
+        var actionRow = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
         actionRow.Children.Add(_test);
 
         var panel = new StackPanel();
         panel.Children.Add(pickRow);
         panel.Children.Add(actionRow);
         panel.Children.Add(_result);
+        BuildSpeedTest(actionRow, panel);
         return panel;
     }
 
@@ -243,10 +251,7 @@ internal sealed class ServicePresetRow
 
         var preset = ProviderPresets.Find(_state.Text);
         var form = _readForm();
-        if (preset is null
-            || form.BaseUrl.TrimEnd('/') != preset.BaseUrl
-            || (form.Model.Trim() != preset.DefaultModel
-                && !preset.AltModels.Contains(form.Model.Trim(), StringComparer.Ordinal)))
+        if (preset?.Matches(form.BaseUrl, form.Model) != true)
         {
             DemoteToCustom();
         }
@@ -312,10 +317,7 @@ internal sealed class ServicePresetRow
     }
 
     private static ProviderPreset? Match(string baseUrl, string model)
-        => ProviderPresets.All.FirstOrDefault(preset =>
-            baseUrl.TrimEnd('/') == preset.BaseUrl
-            && (model.Trim() == preset.DefaultModel
-                || preset.AltModels.Contains(model.Trim(), StringComparer.Ordinal)));
+        => ProviderPresets.All.FirstOrDefault(preset => preset.Matches(baseUrl, model));
 
     private void OpenKeyUrl()
     {
@@ -341,6 +343,8 @@ internal sealed class ServicePresetRow
 
     private async Task TestConnectionAsync()
     {
+        if (_activeTest is not null || _confirmTarget is not null) return;
+        ClearFirstPiece();
         // 第四种结果（已存的密钥属于别家、框又空着）有自己的话，且不算失败：
         // 不在"没填好"的老话之列，交给探针去答。
         var form = _readForm();
@@ -353,27 +357,31 @@ internal sealed class ServicePresetRow
             return;
         }
 
-        _test.IsEnabled = false;
+        using var request = _activeTest = new CancellationTokenSource();
+        _speed.IsEnabled = _test.IsEnabled = false;
         ShowResult("正在测试……", "Brush.TextSecondary");
-
-        // 与真翻译同一条路：预设的附加字段与温度规则一并生效（票 08）。
-        // 密钥只进 Authorization 头，不进结果文案。默认首字节 15 秒恰好是
-        // 测试连接想要的等待上限（O-23 之后不再有总时长语义）。
-        var outcome = await ConnectionProbe.TestAsync(
-            form,
-            ProviderPresets.Find(_state.Text),
-            httpClient: HttpClients.Shared);
-
-        _test.IsEnabled = true;
-        ShowResult(
-            Describe(outcome),
-            outcome.Verdict switch
+        try
+        {
+            var outcome = await ConnectionProbe.TestAsync(form, ProviderPresets.Find(_state.Text),
+                httpClient: HttpClients.Shared, cancellation: request.Token);
+            if (_activeTest != request) return;
+            ShowResult(Describe(outcome), outcome.Verdict switch
             {
                 ConnectionTestVerdict.Success => "Brush.Accent",
                 ConnectionTestVerdict.NeedsKey => "Brush.TextSecondary",
-                ConnectionTestVerdict.InvalidKey => "Brush.Danger",
                 _ => "Brush.Danger",
             });
+        }
+        catch (Exception failure) when (request.IsCancellationRequested || failure is FormatException
+            or ArgumentException or InvalidOperationException or System.IO.IOException)
+        {
+            // expected: 不展示请求或服务返回原文，旧表单不再接收结果。
+            if (_activeTest == request) ShowResult("连接失败，请检查地址、模型和凭据。", "Brush.Danger");
+        }
+        finally
+        {
+            if (_activeTest == request) FinishTest();
+        }
     }
 
     private static string Describe(ConnectionTestOutcome outcome)

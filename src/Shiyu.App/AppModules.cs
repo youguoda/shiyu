@@ -70,7 +70,12 @@ internal sealed class AppModules
         shell.ShowTranslationLog = modules.Library.ShowTranslationLog;
         shell.ShowSettings = modules.Settings.Show;
         shell.ShowUpdateWindow = modules.Update.ShowWindow;
-        shell.BuildStreamingModel = modules.Translation.BuildStreamingModel;
+        shell.EditorActions = new ResultEditorWindow.Actions(
+            Copy: value => !shell.IsProbe && shell.Writer?.SetText(value) == true,
+            Exclusions: () => shell.Exclusions,
+            Settings: () => shell.IsProbe ? null : shell.Settings,
+            Model: settings => settings.BuildOwnKeyModel(),
+            Configure: () => shell.OpenSettingsAt?.Invoke("service.backend-kind"));
 
         return modules;
     }

@@ -25,6 +25,44 @@ public static partial class UserDataRemoval
         UpdateStaging.InstallerName, UpdateStaging.InstallerName + ".partial", "pending.json", "staged", "backup",
     ];
 
+    /// <summary>A pending destination has not been used yet. Do not delete it,
+    /// or a different drive that happens to have the old drive letter.</summary>
+    public static IReadOnlyList<string> RemoveConfigured(string defaultRoot, AppSettings settings, Func<string, string> identify)
+    {
+        var configured = DataLocation.Resolve(settings.DataDirectoryOverride, defaultRoot);
+        if (configured is null) return [defaultRoot];
+        var directory = settings.ActiveLibrary?.Directory ?? configured;
+        if (DataLocation.Resolve(directory, "") is null) return [defaultRoot];
+        if (settings.PendingLibrary is { } pending &&
+            (settings.ActiveLibrary is null || !DataLocation.Same(configured, pending.Directory)
+                || IsSameOrInside(configured, defaultRoot) || IsSameOrInside(configured, directory))) return [configured];
+
+        var file = Path.Combine(directory, "history.db");
+        if (settings.ActiveLibrary is { } active)
+        {
+            try
+            {
+                if ((settings.PendingLibrary is null && !DataLocation.Same(directory, configured))
+                    || active.DatabaseId is null || !File.Exists(file)
+                    || identify(directory) != active.FolderId || identify(file) != active.DatabaseId)
+                    return [directory];
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                // expected: keep all files if ownership cannot be established.
+                return [directory];
+            }
+        }
+        else if (!DataLocation.Same(directory, defaultRoot) &&
+            (!File.Exists(file) || DataLocation.CheckTarget(directory, checkWrite: false) is not null))
+        {
+            // Legacy settings have no file IDs. At least require a recognizable library.
+            return [directory];
+        }
+
+        return Remove(defaultRoot, directory);
+    }
+
     /// <summary>
     /// 删掉拾语的数据：<paramref name="defaultRoot"/> 整个删；<paramref name="movedDirectory"/>
     /// （设置里的「数据位置」，没挪过就是空）只删拾语认得的。缺的就当已经删了。

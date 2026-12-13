@@ -235,6 +235,110 @@ public class UpdateOrchestratorTests
         Assert.True(ok, retryError);
     }
 
+    // A cancelled HTTP request can complete after the next window has opened.
+    // Hold it between the zip and signature, when no file handle protects the directory.
+    private sealed class LateSignature : DelegatingHandler
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Finish { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith(".sig", StringComparison.Ordinal))
+            {
+                Started.TrySetResult();
+                await Finish.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                cancel.ThrowIfCancellationRequested();
+            }
+            return await base.SendAsync(request, cancel);
+        }
+    }
+
+    [Fact]
+    public async Task A_closed_window_cannot_erase_a_reopened_windows_signed_update()
+    {
+        using var area = new TempDirectory();
+        var package = InstallerZip();
+        var (signature, pem) = Sign(package);
+        FakeReleaseServer Source() => new(new Dictionary<string, object>
+        {
+            ["/shiyu-win-x64.zip"] = package,
+            ["/shiyu-win-x64.zip.sig"] = signature,
+            ["/shiyu-win-x64.zip.sha256"] = ChecksumText(package),
+        });
+        using var late = new LateSignature { InnerHandler = Source() };
+        using var first = new HttpClient(late);
+        using var closed = new CancellationTokenSource();
+        var download = new UpdateOrchestrator(first, area.Path, Channel, pem)
+            .DownloadAsync(Release(package.Length), null, closed.Token);
+        await late.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await closed.CancelAsync();
+
+        using var next = new HttpClient(Source());
+        var retry = new UpdateOrchestrator(next, Path.Combine(area.Path, "."), Channel, pem);
+        var newer = Release(package.Length) with { Version = new UpdateVersion(1, 4, 3) };
+        var pending = retry.DownloadAsync(newer, null, CancellationToken.None);
+        try
+        {
+            // A third window closing while it waits must not clean up either transfer.
+            using var third = new CancellationTokenSource();
+            var abandoned = retry.DownloadAsync(newer, null, third.Token);
+            await third.CancelAsync();
+            Assert.Contains("取消", (await abandoned.WaitAsync(TimeSpan.FromSeconds(3))).Error);
+            Assert.True(File.Exists(UpdateStaging.InstallerPath(area.Path)));
+        }
+        finally { late.Finish.TrySetResult(); }
+
+        Assert.Contains("取消", (await download).Error);
+        var result = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(result.Ok, result.Error);
+        Assert.Equal("1.4.3", UpdateStaging.ReadPending(area.Path)?.Version);
+        Assert.Equal(package, await File.ReadAllBytesAsync(UpdateStaging.InstallerPath(area.Path)));
+        Assert.Equal("new exe", await File.ReadAllTextAsync(Path.Combine(UpdateStaging.StagedDirectory(area.Path), "Shiyu.App.exe")));
+    }
+
+    [Fact]
+    public async Task A_pre_cancelled_request_does_not_wipe_the_last_successful_download()
+    {
+        using var area = new TempDirectory();
+        var release = Release(1);
+        UpdateStaging.WritePending(area.Path, release);
+        using var server = new FakeReleaseServer([]);
+        var result = await Orchestrator(server, area.Path, "").DownloadAsync(release, null, new CancellationToken(true));
+        Assert.Contains("取消", result.Error);
+        Assert.Equal("1.4.2", UpdateStaging.ReadPending(area.Path)?.Version);
+    }
+
+    [Fact]
+    public async Task Unexpected_source_timeout_is_not_a_user_cancellation()
+    {
+        using var area = new TempDirectory();
+        using var http = new HttpClient(new TimedOutSource());
+        var result = await new UpdateOrchestrator(http, area.Path, Channel).DownloadAsync(Release(1), null, CancellationToken.None);
+        Assert.False(result.Ok);
+        Assert.Contains("超时", result.Error);
+        Assert.False(Directory.Exists(UpdateStaging.Root(area.Path)));
+    }
+
+    private sealed class TimedOutSource : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
+            => throw new TaskCanceledException("source timeout");
+    }
+
+    [Fact]
+    public async Task A_previous_recovery_backup_requires_attention_before_starting_a_download()
+    {
+        using var area = new TempDirectory();
+        var backup = Directory.CreateDirectory(Path.Combine(UpdateStaging.Root(area.Path), "backup")).FullName;
+        File.WriteAllText(Path.Combine(backup, "old.txt"), "keep");
+        using var server = new FakeReleaseServer([]);
+        var result = await Orchestrator(server, area.Path, "").DownloadAsync(Release(1), null, CancellationToken.None);
+        Assert.False(result.Ok);
+        Assert.Contains("备份", result.Error);
+        Assert.Equal("keep", File.ReadAllText(Path.Combine(backup, "old.txt")));
+    }
+
     [Fact]
     public async Task CheckAsync_reads_the_latest_release_from_the_channel()
     {
@@ -273,6 +377,37 @@ public class UpdateOrchestratorTests
         """;
 
     private static readonly DateTimeOffset ResetAt = DateTimeOffset.FromUnixTimeSeconds(1_792_642_518);
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("""{"tag_name":123}""")]
+    [InlineData("""{"tag_name":"v9999999999999.0"}""")]
+    [InlineData("""{"tag_name":"v1.0.0","assets":[false]}""")]
+    [InlineData("""{"tag_name":"v1.0.0","assets":[{"name":"x","size":1.5,"browser_download_url":"x"}]}""")]
+    [InlineData("""{"tag_name":"v1.0.0","assets":[{"name":"x","size":"?","browser_download_url":"x"}]}""")]
+    public async Task A_malformed_api_response_still_tries_the_published_manifest(string json)
+    {
+        using var http = new HttpClient(new GitHubLike(false, new()
+        {
+            ["/repos/example/shiyu/releases/latest"] = json,
+            ["/example/shiyu/releases/latest/download/latest.json"] = ManifestJson,
+        }));
+        var check = await new UpdateOrchestrator(http, Path.GetTempPath(), Channel).CheckAsync();
+        Assert.Equal((200, 200), (check.ApiStatus, check.ManifestStatus));
+        Assert.Equal(new UpdateVersion(1, 4, 2), check.Release?.Version);
+    }
+
+    [Fact]
+    public async Task An_invalid_reset_time_cannot_prevent_fallback()
+    {
+        using var http = new HttpClient(new GitHubLike(true, new()
+        {
+            ["/example/shiyu/releases/latest/download/latest.json"] = ManifestJson,
+        }, long.MaxValue));
+        var check = await new UpdateOrchestrator(http, Path.GetTempPath(), Channel).CheckAsync();
+        Assert.Equal((403, 200), (check.ApiStatus, check.ManifestStatus));
+        Assert.NotNull(check.Release);
+    }
 
     /// <summary>用户反馈 2026-10-22：公司出口 IP 的匿名额度用光，API 403——清单这条路照样拿得到。</summary>
     [Fact]
@@ -332,7 +467,7 @@ public class UpdateOrchestratorTests
     }
 
     /// <summary>API 那条路可以是限流的 403（带 GitHub 的额度回执），其余按路径回放文本，没有就 404。</summary>
-    private sealed class GitHubLike(bool rateLimitedApi, Dictionary<string, string> files) : HttpMessageHandler
+    private sealed class GitHubLike(bool rateLimitedApi, Dictionary<string, string> files, long? reset = null) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellation)
@@ -345,7 +480,7 @@ public class UpdateOrchestratorTests
                     Content = new StringContent("""{"message":"API rate limit exceeded"}"""),
                 };
                 limited.Headers.Add("X-RateLimit-Remaining", "0");
-                limited.Headers.Add("X-RateLimit-Reset", ResetAt.ToUnixTimeSeconds().ToString());
+                limited.Headers.Add("X-RateLimit-Reset", (reset ?? ResetAt.ToUnixTimeSeconds()).ToString());
                 return Task.FromResult(limited);
             }
 

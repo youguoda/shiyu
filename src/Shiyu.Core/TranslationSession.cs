@@ -29,6 +29,7 @@ public enum TranslationState
 public sealed class TranslationSession(ITranslationBackend backend)
 {
     private readonly object _gate = new();
+    private readonly bool _cleanModelOutput = backend.MayAddPromptWrapping;
     private readonly System.Text.StringBuilder _raw = new();
 
     /// <summary>清洗过的那一份与它对应的原始长度、请求：长度与请求都没变就直接给它，不再拼、不再洗。</summary>
@@ -61,8 +62,10 @@ public sealed class TranslationSession(ITranslationBackend backend)
                 // 原来每读一次都把所有片段重拼一遍、重洗一遍，界面一次刷新要读好几回，越长越慢。
                 if (_cleanedFrom != _raw.Length || !ReferenceEquals(_cleanedFor, CurrentRequest))
                 {
-                    _cleaned = TranslationCleanup.Clean(
-                        _raw.ToString(), CurrentRequest?.Template ?? PromptTemplates.Standard);
+                    var text = _raw.ToString();
+                    _cleaned = _cleanModelOutput
+                        ? TranslationCleanup.Clean(text, CurrentRequest?.Template ?? PromptTemplates.Standard)
+                        : text;
                     _cleanedFrom = _raw.Length;
                     _cleanedFor = CurrentRequest;
                 }
@@ -95,7 +98,7 @@ public sealed class TranslationSession(ITranslationBackend backend)
             && request.SourceLanguage is null
             && TranslationEcho.IsEchoish(request.Text, Text))
         {
-            await AttemptAsync(EchoRetryRequest(request), cancellation);
+            await AttemptAsync(request.SwapDirection(), cancellation);
         }
     }
 
@@ -133,11 +136,24 @@ public sealed class TranslationSession(ITranslationBackend backend)
             }
 
             cancellation.ThrowIfCancellationRequested();
+            // A valid stream can still contain only a model-added label.
+            // Validate the same cleaned body the panel and pending Enter see.
+            if (!TextBoundaries.HasReadableText(Text))
+                throw new TranslationFailedException("未收到可读正文，请重试。");
             State = TranslationState.Finished;
         }
-        catch (OperationCanceledException)
+        catch (Exception failure) when (TranslationCancellation.IsCallerStop(cancellation, failure))
         {
+            // expected: caller stopped the request, even if the reader surfaced a transport error.
             State = TranslationState.Cancelled;
+        }
+        catch (OperationCanceledException timeout)
+        {
+            // ReverseInputRunner ignores Cancelled outcomes. An independent
+            // deadline must finish the pending Enter and allow a new attempt.
+            State = TranslationState.Failed;
+            Error = "翻译请求超时，请重试。";
+            Failure = new TimeoutException(Error, timeout);
         }
         catch (TranslationFailedException failure)
         {
@@ -156,32 +172,6 @@ public sealed class TranslationSession(ITranslationBackend backend)
         }
 
         Updated?.Invoke();
-    }
-
-    /// <summary>
-    /// 换向重试的请求：旧目标成为声明的源语言，新目标取原文的本地先验——
-    /// 先验与旧目标同名或不可用时退到 English，再同名退到 Chinese，
-    /// 与面板手动换向的缺省一致。"中文原文配中文目标"这一最常见回声
-    /// 因此恰好落进 Chinese→English 的有用方向。
-    /// </summary>
-    private static TranslationRequest EchoRetryRequest(TranslationRequest request)
-    {
-        var target = LanguageGuess.FromText(request.Text).LanguageName ?? "English";
-        if (string.Equals(target, request.TargetLanguage, StringComparison.OrdinalIgnoreCase))
-        {
-            target = "English";
-        }
-
-        if (string.Equals(target, request.TargetLanguage, StringComparison.OrdinalIgnoreCase))
-        {
-            target = "Chinese";
-        }
-
-        return request with
-        {
-            TargetLanguage = target,
-            SourceLanguage = request.TargetLanguage,
-        };
     }
 }
 

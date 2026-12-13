@@ -26,14 +26,14 @@ $started = Get-Date
 # probe-*.ps1: some manual probes use real input, the clipboard or the network.
 $probeNames = @(
     'bar', 'bar-newest', 'bar-sharp', 'panel', 'settings', 'library', 'quickbar', 'preview',
-    'tray', 'caret', 'tooltip', 'reverse-select', 'reverse-enter', 'settings-front', 'source-icons',
-    'content-size', 'panel-templates', 'translation-log', 'result-editor', 'interactions', 'preview-image',
-    'credentials', 'badge', 'bar-pin', 'scroll-lane', 'markdown', 'stream-jank', 'auto-backup',
-    'panel-dictionary', 'settings-more', 'panel-speech', 'ocr', 'vocabulary', 'degraded-shell',
-    'overlay-pin', 'preview-pin', 'folder-open-locate', 'bar-dock', 'retention', 'backup-nonempty',
-    'settings-cycle', 'bar-dock-start', 'bar-slide', 'bar-keys', 'bar-keys2', 'preview-workbench',
+    'tray', 'shortcuts', 'caret', 'tooltip', 'reverse-select', 'reverse-enter', 'settings-front', 'source-icons',
+    'content-size', 'ui-layout', 'monitors', 'accessibility', 'panel-templates', 'translation-log', 'result-editor', 'editor-flow', 'interactions', 'paste-delivery', 'library-ai', 'library-layout', 'preview-image',
+    'credentials', 'model-speed', 'expressions', 'practice', 'recording', 'location', 'badge', 'bar-pin', 'scroll-lane', 'markdown', 'stream-jank', 'auto-backup',
+    'panel-dictionary', 'settings-more', 'panel-speech', 'ocr', 'ocr-library', 'vocabulary', 'degraded-shell',
+    'overlay-pin', 'preview-pin', 'folder-open-locate', 'bar-dock', 'retention', 'backup-nonempty', 'update-flow',
+    'settings-cycle', 'bar-dock-start', 'bar-slide', 'bar-keys', 'bar-keys2', 'preview-workbench-local', 'preview-workbench',
     'preview-multipin', 'window-resize', 'preview-anchor', 'preview-zoom-perf',
-    'preview-decode-cost', 'preview-churn'
+    'preview-decode-cost', 'preview-churn', 'preview-detail'
 )
 
 function Add-RunnerFailure([string]$Source, [string]$Detail) {

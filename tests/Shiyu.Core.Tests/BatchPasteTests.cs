@@ -47,10 +47,11 @@ public class BatchPasteTests
         };
         var image = new Entry(3, "图片 10×10", "test", Noon) { Kind = EntryKind.Image };
 
-        var batch = BatchPaste.Join([Text(1, "note"), files, image]);
+        var batch = BatchPaste.Join([Text(1, "note"), files, image, Text(4, "\n")]);
 
         Assert.Equal("note\r\nC:\\docs\\a.txt\r\nC:\\docs\\b.txt", batch.Text);
         Assert.Equal(2, batch.Pasted);
+        Assert.Equal([1L, 2L], batch.IncludedIds);
         Assert.Equal(1, batch.SkippedImages);
     }
 
@@ -99,6 +100,17 @@ public class BatchPasteTests
 
         // 5 是点选的；7、6 是重载补回时出现的、没记到先后的。
         Assert.Equal([5, 6, 7], order.Arrange([6, 5, 7]));
+    }
+
+    [Fact]
+    public void Retry_replaces_stale_selection_and_respects_the_original_order_even_after_a_reload()
+    {
+        var order = new SelectionOrder();
+        order.Add([10, 20, 30]);
+        order.Replace([30, 10, 30]);
+        Assert.Equal([30, 10], order.Arrange([10, 30]));
+        order.Add([20]);
+        Assert.Equal([30, 10, 20], order.Arrange([10, 20, 30]));
     }
 
     [Fact]

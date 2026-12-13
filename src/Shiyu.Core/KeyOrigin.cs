@@ -60,6 +60,10 @@ public static class KeyOrigin
     public static bool Same(string? a, string? b)
         => Of(a) is { Length: > 0 } left && string.Equals(left, Of(b), StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>用户确认发送时需要可直接请求的地址，不能把残缺或带私有参数的 URL 当成目标标签。</summary>
+    public static bool IsServiceAddress(string baseUrl)
+        => TryHttp(baseUrl, out var uri) && uri.UserInfo.Length == 0 && uri.Query.Length == 0 && uri.Fragment.Length == 0;
+
     private static bool TryHttp(string text, out Uri uri)
     {
         if (Uri.TryCreate(text, UriKind.Absolute, out var parsed)

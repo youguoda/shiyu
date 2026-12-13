@@ -62,6 +62,9 @@ public sealed record SettingsItem(
 {
     public string[] ChoiceList => Choices ?? [];
     public string[] KeywordList => Keywords ?? [];
+
+    public bool TryReadNumber(string text, out int value) =>
+        int.TryParse(text, out value) && Control == SettingsControl.Number && value >= Min && value <= Max;
 }
 
 public sealed record SettingsSection(string Id, string Title, params SettingsItem[] Items);
@@ -112,8 +115,9 @@ public static class SettingsSchema
                     // 顺序钉在 ContentFontSize 的声明顺序上：分段存下标、设置存枚举（ContentRampTests）。
                     Choices: ["较小", "小", "标准", "大", "特大"],
                     Hint: "被阅读的文字有多大：窄条卡片、预览、翻译面板的译文与反向输入框跟着变；按钮、菜单与设置项保持原样。",
-                    Keywords: ["字号", "字体", "文字", "大小", "放大", "缩小", "看不清", "阅读"],
-                    Icon: "E8D2"),
+                    Keywords: ["字号", "字体", "文字", "大小", "放大", "缩小", "看不清", "阅读", "字太小", "字太大", "调大字体"],
+                    Icon: "E8D2",
+                    FullBleed: true),
 
                 // 用户需求 2026-10-14：来源图标可以关。关掉后那一格收起；开着而某个应用取不到图标时，
                 // 那一格留空——不再拿拾语的标志顶上（用户选定「什么都不放」）。
@@ -140,24 +144,25 @@ public static class SettingsSchema
             new SettingsSection("general.data", "数据",
                 new SettingsItem(
                     "store.directory", "数据位置", SettingsControl.Directory,
-                    Hint: "历史与图片存在这里；留空用默认位置。移动后重启拾语生效。",
-                    Keywords: ["位置", "目录", "数据", "移动", "迁移", "换盘"],
-                    Icon: "E8B7"),
+                    Hint: "选择空文件夹或已有的拾语历史库。留空用默认位置。重启后切换，不会自动搬移数据。",
+                    Keywords: ["位置", "目录", "数据", "移动", "迁移", "换盘", "历史存在哪", "保存在哪里", "换个盘", "移动数据库"],
+                    Icon: "E8B7",
+                    FullBleed: true),
                 new SettingsItem(
                     "store.usage", "磁盘占用", SettingsControl.Custom,
-                    Hint: "数据库、图片原图与合计占用；可一键打开数据所在文件夹。",
+                    Hint: "当前使用的数据库和原图占用，可直接打开当前文件夹。",
                     Keywords: ["占用", "磁盘", "大小", "空间", "多少"],
                     Icon: "E7C3"),
                 new SettingsItem(
                     "store.backup", "备份", SettingsControl.Custom,
-                    Hint: "导出全部历史、图片原图与设置；可加密。导入可合并或覆盖。",
+                    Hint: "导出全部历史（含图片识别文字）、保留的原图和设置。可加密，导入可合并或覆盖。",
                     Keywords: ["备份", "导出", "导入", "加密"],
                     Icon: "E74E"),
 
                 // 评审 2026-10-16 F-20：历史越久越值钱，手动备份总有忘的时候。
                 new SettingsItem(
                     "store.auto-backup", "定期备份", SettingsControl.Toggle,
-                    Hint: "每周一次，把历史、图片原图与设置备份到你选的文件夹（与手动备份同一种文件），保留最近几份。失败只记日志、托盘提示一次。",
+                    Hint: "每周把历史（含图片识别文字）、保留的原图和设置备份到指定文件夹，保留最近几份。失败时记日志并提示一次。",
                     Keywords: ["备份", "定期", "自动", "每周", "加密", "文件夹", "网盘", "丢失"],
                     Icon: "E777"),
                 new SettingsItem(
@@ -180,13 +185,13 @@ public static class SettingsSchema
                 new SettingsItem(
                     "bar.pinned", "常驻钉住", SettingsControl.Toggle,
                     Hint: "窄条由快速粘贴在输入光标旁呼出。关闭时选一条贴完就收起，点别处也收起；开启后贴完、点别处都不收，留在原地并保持在其他窗口之上，按 Esc 收起。窄条右上角的图钉随时切换。",
-                    Keywords: ["钉住", "常驻", "图钉", "置顶", "最前", "保持在最前", "不消失", "一直显示", "收起", "遮挡", "浮在最上层"],
+                    Keywords: ["钉住", "常驻", "图钉", "置顶", "最前", "保持在最前", "窄条不消失", "一直显示", "收起", "遮挡", "浮在最上层", "固定窄条"],
                     Icon: "E718"),
                 new SettingsItem(
                     "bar.edge-dock", "贴边隐藏", SettingsControl.Toggle,
                     Parent: "bar.pinned",
                     Hint: "常驻钉住的窄条缩进屏幕顶缘，只露一条细边；鼠标靠近顶缘时展开。看全屏视频/游戏时不展开。开启后把窄条拖到屏幕顶端松手即收起；拖到别处的窄条照常显示，拖回顶端再收起。需要窄条常在、又不想常占屏幕时开。",
-                    Keywords: ["贴边", "隐藏", "自动隐藏", "顶", "顶部", "边缘", "吸附", "展开", "细条", "常驻"],
+                    Keywords: ["贴边", "隐藏", "自动隐藏", "顶", "顶部", "边缘", "吸附", "展开", "细条", "常驻", "拖到顶部", "缩到屏幕顶部"],
                     Icon: "E718")),
             new SettingsSection("bar.density", "密度",
                 new SettingsItem(
@@ -239,7 +244,7 @@ public static class SettingsSchema
                 new SettingsItem(
                     "action.sound", "完成提示音", SettingsControl.Toggle,
                     Hint: "动作完成后播放一声提示；默认只显示对勾。",
-                    Keywords: ["声音", "提示音", "反馈", "音效"],
+                    Keywords: ["声音", "提示音", "反馈", "音效", "关闭提示音", "关掉声音", "静音"],
                     Icon: "E767",
                     More: true))),
 
@@ -247,24 +252,24 @@ public static class SettingsSchema
             new SettingsSection("privacy.record", "记录什么",
                 new SettingsItem(
                     "record.text", "记录文本", SettingsControl.ReadOnly,
-                    Hint: "始终记录——没有它拾语就不成立。",
-                    Keywords: ["文本", "记录"],
+                    Hint: "默认保存在本机。右键托盘图标可暂停新增记录，排除规则始终生效。",
+                    Keywords: ["文本", "记录", "暂停记录", "恢复记录", "暂停剪贴板", "不再记录"],
                     Icon: "E8D2"),
                 new SettingsItem(
                     "record.images", "记录图片", SettingsControl.Toggle,
                     Hint: "复制图片内容时是否入库。",
-                    Keywords: ["图片", "截图", "记录"],
+                    Keywords: ["图片", "截图", "记录", "不记录截图", "不保存图片", "不记录图片"],
                     Icon: "E8B9"),
                 new SettingsItem(
                     "record.files", "记录文件", SettingsControl.Toggle,
                     Hint: "复制文件时是否入库（文件列表与图片文件预览）。",
-                    Keywords: ["文件", "记录"],
+                    Keywords: ["文件", "记录", "不记录文件", "不保存文件"],
                     Icon: "E8B7")),
             new SettingsSection("privacy.exclusions", "排除",
                 new SettingsItem(
                     "exclusions", "排除规则", SettingsControl.Custom,
-                    Hint: "内置清单始终生效；你自己的排除可从正在运行的应用添加；高级规则用 re: 正则匹配内容。",
-                    Keywords: ["排除", "隐私", "密码", "不记录", "敏感", "正则", "密码管理器"],
+                    Hint: "内置清单始终生效。可添加应用或内容正则，用样例试算当前规则。",
+                    Keywords: ["排除", "隐私", "密码", "不记录", "敏感", "正则", "密码管理器", "试算", "检查样例", "测试规则", "排除某个应用", "忽略应用", "不记录密码"],
                     Icon: "E72E",
                     FullBleed: true)),
             new SettingsSection("privacy.retention", "保留与保护",
@@ -298,7 +303,7 @@ public static class SettingsSchema
                     Icon: "E718"))),
 
         new SettingsPage("translate", "翻译", "E774",
-            "只有被翻译的文本会离开这台电脑；剪贴板历史始终只在本机。",
+            "翻译和 AI 操作会把指定内容发给所选服务。不会自动上传整个剪贴板历史。",
             new SettingsSection("translate.languages", "语言",
                 new SettingsItem(
                     "service.target-language", "译文语言", SettingsControl.Choice,
@@ -331,14 +336,15 @@ public static class SettingsSchema
                 new SettingsItem(
                     "service.free-status", "免费引擎状态", SettingsControl.Custom,
                     Parent: "service.backend-kind",
-                    Hint: "这次启动以来：上次成功、上次失败各是几点、哪一家，现在在用哪一家。只记时间与引擎名，不记翻译的内容。",
-                    Keywords: ["状态", "引擎", "免费引擎", "微软", "必应", "腾讯", "失败", "成功", "不可用", "坏了", "没反应"],
+                    Hint: "显示本次启动以来的成功和失败时间、所用引擎及下次可重试时间。到时只更新状态，不自动重发。这里不记录原文和译文。",
+                    Keywords: ["状态", "引擎", "免费引擎", "微软", "必应", "腾讯", "失败", "成功", "不可用", "坏了", "没反应",
+                        "腾讯超时", "免费翻译失败", "译文不完整", "限流", "繁忙", "冷却", "暂停请求"],
                     Icon: "E9D9"),
                 new SettingsItem(
                     "service.preset", "服务商预设", SettingsControl.Custom,
                     Parent: "service.backend-kind",
-                    Hint: "选中即填好服务地址与模型；手改地址或模型则视为自定义。预设附带「申请密钥」直达与「测试连接」。",
-                    Keywords: ["预设", "服务商", "百炼", "阿里云", "deepseek", "智谱", "glm", "硅基流动", "kimi", "测试连接", "申请密钥", "自定义"],
+                    Hint: "选中即填好服务地址与模型；手改地址或模型则视为自定义。「测试连接」检查配置，「流式测速」确认后发送一次固定样例。",
+                    Keywords: ["预设", "服务商", "百炼", "阿里云", "deepseek", "智谱", "glm", "硅基流动", "kimi", "测试连接", "申请密钥", "自定义", "流式测速", "模型测速", "首包", "首字", "翻译慢", "翻译很慢", "出字慢", "响应时间"],
                     Icon: "E713"),
                 new SettingsItem(
                     "service.base-url", "服务地址", SettingsControl.Text,
@@ -350,7 +356,7 @@ public static class SettingsSchema
                     "service.model", "模型", SettingsControl.Text,
                     Parent: "service.backend-kind",
                     Hint: "自备密钥时使用。",
-                    Keywords: ["模型", "服务"],
+                    Keywords: ["模型", "服务", "换模型", "切换模型"],
                     Icon: "E8D2"),
                 new SettingsItem(
                     "service.api-key", "凭据", SettingsControl.Password,
@@ -378,7 +384,7 @@ public static class SettingsSchema
                 new SettingsItem(
                     "translate.auto-copy", "自动复制译文", SettingsControl.Toggle,
                     Hint: "翻译完成后，译文自动复制到剪贴板并存入历史，在窄条里就能找到。反向输入框贴回后，译文也留在剪贴板上，不再还原成原来的内容。提示词优化的结果不在此列。",
-                    Keywords: ["译文", "复制", "自动", "剪贴板", "历史", "窄条", "保存", "存入", "反向输入"],
+                    Keywords: ["译文", "复制", "自动", "剪贴板", "历史", "窄条", "保存", "存入", "反向输入", "不自动复制", "关闭自动复制", "保留原剪贴板"],
                     Icon: "E8C8")),
 
             // 用户需求 2026-10-09：翻译记录与剪贴板历史分开存、分开清。周期与清空不挂在开关下面——
@@ -391,14 +397,14 @@ public static class SettingsSchema
                     Icon: "E81C"),
                 new SettingsItem(
                     "translate.log-retention", "自动清空", SettingsControl.Segmented,
-                    Hint: "早于这个时间的翻译记录自动删除；选「永不」则一直保留。",
+                    Hint: "早于这个时间的普通翻译记录自动删除；生词保留。选「永不」则一直保留。",
                     Choices: ["7 天", "30 天", "90 天", "永不"],
                     Keywords: ["清空", "周期", "保留", "过期", "自动删除", "翻译记录", "翻译历史"],
                     Icon: "E823"),
                 new SettingsItem(
                     "translate.log-clear", "立即清空", SettingsControl.Custom,
-                    Hint: "删除全部翻译记录；剪贴板历史不受影响。",
-                    Keywords: ["清空", "删除", "翻译记录", "立即", "一键"],
+                    Hint: "清空普通翻译记录，保留生词本和剪贴板历史。",
+                    Keywords: ["清空", "删除", "翻译记录", "立即", "一键", "清空翻译记录", "删除翻译记录"],
                     Icon: "E74D")),
             // 用户需求 2026-10-13：徽标先有总开关，默认关——关着时复制、拖选都不弹「译」。拖选那条
             // 折成它的子项（子行只显示标签），鼠标钩子的开销于是写进总开关的说明里。
@@ -425,7 +431,7 @@ public static class SettingsSchema
                 new SettingsItem(
                     "hotkey.quickbar", "快速粘贴", SettingsControl.Hotkey,
                     Hint: "呼出窄条：在输入光标旁出现（取不到就在鼠标处），打字过滤，Enter 或编号键贴回原处。贴完、点别处即收起；想让它一直留着，点窄条右上角的图钉，或在「快速粘贴」页打开「常驻钉住」。",
-                    Keywords: ["快速粘贴", "粘贴", "窄条", "呼出", "快捷键"],
+                    Keywords: ["快速粘贴", "粘贴", "窄条", "呼出", "快捷键", "快捷键冲突", "热键被占用", "改快捷键", "呼不出来"],
                     Icon: "E8C8"),
                 new SettingsItem(
                     "winv.takeover", "也用 Win+V 呼出", SettingsControl.Toggle,
@@ -456,8 +462,8 @@ public static class SettingsSchema
             new SettingsSection("hotkeys.cheatsheet", "窗口内按键",
                 new SettingsItem(
                     "hotkeys.cheatsheet", "按键速查", SettingsControl.Custom,
-                    Hint: "窄条与设置窗里的按键，全部来自同一张键位表——全局键在上面改，窗口键随版本定。",
-                    Keywords: ["速查", "键位", "按键", "键盘", "键帽", "快捷键", "口诀"],
+                    Hint: "选择正在使用的窗口或页签，查看当前可用的按键。全局快捷键在上方修改。",
+                    Keywords: ["速查", "键位", "键位速查", "按键", "键盘", "键帽", "快捷键", "口诀", "F1", "钉住预览", "复制原文"],
                     Icon: "E765",
                     FullBleed: true)),
             new SettingsSection("hotkeys.defaults", "默认",
@@ -490,8 +496,8 @@ public static class SettingsSchema
             new SettingsSection("about.help", "帮助",
                 new SettingsItem(
                     "about.onboarding", "新手引导", SettingsControl.Custom,
-                    Hint: "重新运行首次启动时的引导。",
-                    Keywords: ["引导", "首次", "新手"],
+                    Hint: "练习找回复制过的文字，查看离线翻译示例。不会更改设置。",
+                    Keywords: ["引导", "首次", "新手", "重看教学", "练习", "找回", "教程", "怎么用"],
                     Icon: "E765"),
                 new SettingsItem(
                     "about.logs", "打开日志目录", SettingsControl.Custom,
@@ -501,7 +507,7 @@ public static class SettingsSchema
             new SettingsSection("about.privacy", "隐私",
                 new SettingsItem(
                     "about.privacy-note", "隐私说明", SettingsControl.Custom,
-                    Hint: "剪贴板历史与设置只存在本机；备份是否带走密钥由你在导出时决定；只有被翻译的文本会按你的选择发送。",
+                    Hint: "剪贴板历史与设置保存在本机；备份是否带走密钥由你在导出时决定。翻译、解释和 AI 操作会把指定内容发送到所选服务。",
                     Keywords: ["隐私", "数据", "发送"],
                     Icon: "E72E"))),
     ];

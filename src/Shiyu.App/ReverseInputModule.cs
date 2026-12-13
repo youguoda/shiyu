@@ -25,41 +25,23 @@ internal sealed class ReverseInputModule
     }
 
 #if DEBUG
-    /// <summary>探针命令 reverse-select 的入口（见 ReverseInputWindow.ProbeSelectableOutput）。</summary>
-    internal async void ProbeSelectableOutput(string text)
+    // Exercise the real SizeWanted subscription without Summon taking or
+    // restoring foreground ownership. This probe never types or pastes.
+    internal ReverseInputWindow? ProbeResizeWindow()
     {
-        Show();
-        if (_window is null)
-        {
-            return;
-        }
-
-        var directory = DebugOverrides.ProbeDirectory!;
-        var log = await _window.ProbeSelectableOutput(text, System.IO.Path.Combine(directory, "reverse-select.png"));
-        System.IO.File.WriteAllText(System.IO.Path.Combine(directory, "reverse-select.log"), log + "done" + Environment.NewLine);
-    }
-
-    /// <summary>探针命令 reverse-enter 的入口（见 ReverseInputWindow.ProbeEnterButton）。</summary>
-    internal async void ProbeEnterButton(string text)
-    {
-        Show();
-        if (_window is null)
-        {
-            return;
-        }
-
-        var directory = DebugOverrides.ProbeDirectory!;
-        var log = await _window.ProbeEnterButton(text, System.IO.Path.Combine(directory, "reverse-enter.png"));
-        System.IO.File.WriteAllText(System.IO.Path.Combine(directory, "reverse-enter.log"), log + "done" + Environment.NewLine);
+        if (EnsureWindow() is not { } window) return null;
+        window.ShowActivated = false;
+        window.ProbeAt(new ScreenPoint(160, 160));
+        window.ProbeClickPin();
+        return window;
     }
 
     /// <summary>探针命令 translation-log 的反向输入框一段（见 ReverseInputWindow.ProbeTranslationLog）。</summary>
     internal async Task<string> ProbeTranslationLog(string text)
     {
-        Show();
-        return _window is null
-            ? "reverse|missing" + Environment.NewLine
-            : await _window.ProbeTranslationLog(text);
+        return EnsureWindow() is { } window
+            ? await window.ProbeTranslationLog(text)
+            : "reverse|missing" + Environment.NewLine;
     }
 #endif
 
@@ -69,42 +51,36 @@ internal sealed class ReverseInputModule
     /// </summary>
     public void Show()
     {
-        var shell = _shell!;
-
-        if (shell.Writer is null || shell.Capture is null)
-        {
-            return;
-        }
-
         try
         {
-            var created = _window is null;
-            _window ??= new ReverseInputWindow(
-                shell.Settings,
-                BuildBackend,
-                new ReversePaste(new WindowsReversePasteClipboard(shell.MessageWindow, shell.Writer), shell.Capture),
-                () => shell.OpenSettingsAt?.Invoke("service.preset"),
-                shell.TellUser,
-                // 「自动复制译文」（用户需求 2026-10-05）：经 shell 找翻译模块存，与面板同一处。
-                (original, translated) => shell.KeepTranslation?.Invoke(original, translated),
-
-                // 翻译记录（用户需求 2026-10-09）：贴回时、或带着落定的结果关窗时记一笔。
-                (original, translated, template)
-                    => shell.LogTranslation(original, translated, TranslationOrigin.ReverseInput, template));
-
-            // 右下角拖出来的尺寸（用户需求 2026-10-28）：记进设置，下次呼出照用。
-            if (created)
-            {
-                _window.SizeWanted += (width, height) => shell.TryUpdateSettings(s => s with { ReverseWidth = width, ReverseMaxHeight = height });
-            }
-
-            _window.Summon();
+            EnsureWindow()?.Summon();
         }
         catch (Exception failure)
         {
             Log.Event(LogEvent.TranslationFailed, failure, ("reverse", 1));
-            shell.TellUser("反向输入框没能打开，已记录到日志。");
+            _shell!.TellUser("反向输入框没能打开，已记录到日志。");
         }
+    }
+
+    private ReverseInputWindow? EnsureWindow()
+    {
+        var shell = _shell!;
+        if (shell.Writer is null || shell.Capture is null) return null;
+        if (_window is not null) return _window;
+        _window = new ReverseInputWindow(
+            shell.Settings,
+            BuildBackend,
+            new ReversePaste(new WindowsReversePasteClipboard(shell.MessageWindow, shell.Writer), shell.Capture),
+            () => shell.OpenSettingsAt?.Invoke("service.preset"),
+            shell.TellUser,
+            (original, translated) => shell.KeepTranslation?.Invoke(original, translated),
+            (original, translated, template)
+                => shell.LogTranslation(original, translated, TranslationOrigin.ReverseInput, template))
+        {
+            Expressions = shell.Expressions,
+        };
+        _window.SizeWanted += (width, height) => shell.TryUpdateSettings(s => s with { ReverseWidth = width, ReverseMaxHeight = height });
+        return _window;
     }
 
     private ITranslationBackend BuildBackend()

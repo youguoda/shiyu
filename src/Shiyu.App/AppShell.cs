@@ -54,23 +54,14 @@ internal sealed class AppShell
     /// <summary>
     /// 暂停记录（评审 2026-10-16 F-06）：托盘里开关，流水线与拖选徽标照它办。只在内存里——重启即恢复记录。
     /// </summary>
-    public RecordingPause RecordingPause { get; } = new();
+    public RecordingDisplay Recording { get; } = new(TimeProvider.System);
+    public RecordingPause RecordingPause => Recording.Pause;
 
     /// <summary>生效设置，永远是 store 的最新值。</summary>
     public AppSettings Settings => SettingsStore.Current;
 
     /// <summary>单一变更广播（O-20）：各模块订阅自己的 Apply，宿主装配完成时 <see cref="Connect"/>。</summary>
     public event Action<AppSettings>? SettingsChanged;
-
-    /// <summary>
-    /// 热键注册表刚被整体重建、新热键已经装好（票 41）。面板持有的作用域 Esc 靠它在新
-    /// 注册表上重挂——重挂必须排在重建之后：订阅 SettingsChanged 的话次序全靠订阅序，
-    /// 而这个事件由热键模块在重建完成那一刻才发，次序是构造出来的，不是约定出来的。
-    /// </summary>
-    public event Action? HotkeysRebuilt;
-
-    /// <summary>热键模块在注册表重建完成后调用。</summary>
-    public void NoteHotkeysRebuilt() => HotkeysRebuilt?.Invoke();
 
     /// <summary>上一次已应用的设置：靠它分辨"数据位置是否刚被改过"。</summary>
     private AppSettings _applied = new();
@@ -94,10 +85,10 @@ internal sealed class AppShell
     /// <summary>一次拖选完成（UI 线程）：热键模块的钩子把事件转给取词模块。</summary>
     public Action? DragSelected { get; set; }
 
-    /// <summary>翻译面板：文本 + 面板上屏那一刻的一次性回调（票 37 的债转手）。</summary>
-    public Action<string, Action?>? ShowPanel { get; set; }
+    /// <summary>翻译面板：正文、上屏回调、已知来源。来源只在本地核对排除规则。</summary>
+    public Action<string, Action?, string?>? ShowPanel { get; set; }
 
-    public Action<string, DeferredCapture?>? ShowBadge { get; set; }
+    public Action<string, DeferredCapture?, string?>? ShowBadge { get; set; }
 
     /// <summary>
     /// 不出声地存一条译文（原文、译文）：「自动复制译文」开着时反向输入框贴回后用
@@ -122,20 +113,9 @@ internal sealed class AppShell
 
     public Action? ShowSettings { get; set; }
     public Action? ShowUpdateWindow { get; set; }
-    public Func<IStreamingModel>? BuildStreamingModel { get; set; }
+    public ResultEditorWindow.Actions? EditorActions { get; set; }
 
-    /// <summary>窄条被呼出（快速粘贴的热键或托盘菜单）。引导「试一试」靠它打勾（§5.3）。</summary>
-    public event Action? BarSummoned;
-
-    /// <summary>从窄条粘贴了一条（Enter 或编号键）。引导「试一试」靠它打勾。</summary>
-    public event Action? BarPasted;
-
-    /// <summary>窄条模块回放上面的两个信号（模块间经壳中转，互不认识）。</summary>
-    public void NoteBarSummoned() => BarSummoned?.Invoke();
-
-    public void NoteBarPasted() => BarPasted?.Invoke();
-
-    /// <summary>当前热键注册表的取用口（O-43）：注册表随设置保存整体重建，面板持它而非一次性捕获。</summary>
+    /// <summary>面板借用 Esc 的注册入口。修改常驻键不再替换整张注册表。</summary>
     public Func<HotkeyRegistry>? Hotkeys { get; set; }
 
     /// <summary>
@@ -146,6 +126,7 @@ internal sealed class AppShell
     /// </summary>
     public void Connect()
     {
+        MessageWindow.MessageReceived += Recording.OnMessage;
         _applied = SettingsStore.Current;
         var renderedWithHardware = _applied.HardwareAcceleration;
 
@@ -159,7 +140,10 @@ internal sealed class AppShell
 
             if (TakePendingDataMove())
             {
-                TellUser("数据位置已更改，重启拾语后生效。");
+                var target = DataLocation.Resolve(updated.DataDirectoryOverride, Path.GetDirectoryName(AppPaths.SettingsFile)!);
+                TellUser(target is not null && DataLocation.Same(target, AppPaths.DataDirectory)
+                    ? "已取消切换，继续使用当前数据位置。"
+                    : "重启后切换数据位置，不会搬移旧历史。");
             }
 
             // 渲染方式在启动时定下：拨回启动时那一档就不必重启，不打扰。
@@ -218,31 +202,16 @@ internal sealed class AppShell
     /// 设置的启动装载（O-40 拆自宿主）：密钥保护器先于一切设置 IO——首次
     /// 读取可能遇见受保护的密钥，首次保存（中转客户端 id）时若已有密钥则
     /// 必须保护（ADR-0011）。中转覆盖骑在 store 的不落盘旁路上：读得到，
-    /// 文件从不认识它。探针的数据目录覆盖排在设置行之后——真实使用里
-    /// 设置文件永远赢，变量只为探针而存在。
+    /// 文件从不认识它。此处只读设置；库通过启动检查后才切换进程数据目录。
     /// </summary>
-    public static (SettingsStore Store, string? QuarantineNotice) LoadSettings()
+    public static StartupSettings LoadSettings(bool requireExisting = false)
     {
         AppSettings.SecretProtector = new DpapiSecretProtector();
 
-        var loaded = SettingsStore.Load(
+        return SettingsStore.ReadForStartup(
             AppPaths.SettingsFile,
-            DebugOverrides.RelayUrl is { } relayUrl ? s => s with { RelayEndpoint = relayUrl } : null);
-
-        AppPaths.UseDirectory(loaded.Store.Current.DataDirectoryOverride);
-
-        if (DebugOverrides.ProbeDirectory is { } dataDirectory)
-        {
-            AppPaths.UseDirectory(dataDirectory);
-        }
-
-        // An unparseable settings file was renamed aside, not overwritten:
-        // that deserves one honest sentence once a tray exists to say it in.
-        var quarantine = loaded.QuarantinedPath is { } quarantined
-            ? "设置文件无法读取，已把原文件保留为 " + Path.GetFileName(quarantined) + "，并暂时使用默认设置。"
-            : null;
-
-        return (loaded.Store, quarantine);
+            DebugOverrides.RelayUrl is { } relayUrl ? s => s with { RelayEndpoint = relayUrl } : null,
+            requireExisting);
     }
 
     /// <summary>
@@ -261,7 +230,7 @@ internal sealed class AppShell
             return;
         }
 
-        var clipboard = new WindowsClipboardMonitor(MessageWindow);
+        var clipboard = new WindowsClipboardMonitor(MessageWindow, RecordingPause);
         var pipeline = new ClipboardPipeline(
             clipboard, Store, TimeProvider.System, Exclusions, Images,
             icons: new SourceIconCache(Store, new WindowsSourceIcons()))
@@ -275,7 +244,7 @@ internal sealed class AppShell
         pipeline.ImageFailed += reason => TellUser($"复制的图片没能保存：{reason}");
 
         // 复制徽标与划词徽标共用一扇窗：取词模块经中转位接手（票 16 的账本）。
-        pipeline.BadgeDeserved += text => ShowBadge?.Invoke(text, null);
+        pipeline.BadgeDeserved += (text, source) => ShowBadge?.Invoke(text, null, source);
 
         Clipboard = clipboard;
         Pipeline = pipeline;
@@ -325,6 +294,8 @@ internal sealed class AppShell
     /// </summary>
     public TranslationLogger TranslationLog => new(Store, () => Settings, () => Exclusions, TimeProvider.System);
 
+    public ExpressionBook Expressions => new(Store, () => Exclusions, TimeProvider.System);
+
     /// <summary>
     /// 记一条翻译记录。写不进去只进日志、不打扰用户：翻译本身已经成了，不该因为记不下而报错。
     /// </summary>
@@ -359,6 +330,8 @@ internal sealed class AppShell
     /// <summary>反向拆除——顺序即 OnExit 的原顺序：托盘、流水线、监听、消息窗、库。</summary>
     public void Dispose()
     {
+        MessageWindow.MessageReceived -= Recording.OnMessage;
+        Recording.Dispose();
         Tray?.Dispose();
         Pipeline?.Dispose();
         Clipboard?.Dispose();

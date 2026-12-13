@@ -16,7 +16,15 @@ internal static class StorageUsagePanel
 {
     public static FrameworkElement Build()
     {
-        var panel = new StackPanel();
+        var panel = new StackPanel { MaxWidth = 290 };
+        var refresh = new Button
+        {
+            Content = "刷新",
+            Padding = new Thickness(10, 4, 10, 4),
+            Margin = new Thickness(8, 6, 0, 0),
+            Cursor = Cursors.Hand,
+        };
+        CancellationTokenSource? reading = null;
 
         TextBlock Row(string name, long bytes)
         {
@@ -30,15 +38,9 @@ internal static class StorageUsagePanel
             return row;
         }
 
-        void Measure()
+        void Display(long database, long images)
         {
             panel.Children.Clear();
-
-            var database = SizeOfFile(AppPaths.DatabaseFile)
-                + SizeOfFile(AppPaths.DatabaseFile + "-wal")
-                + SizeOfFile(AppPaths.DatabaseFile + "-shm");
-            var images = SizeOfDirectory(AppPaths.ImageDirectory);
-
             panel.Children.Add(Row("数据库", database));
             panel.Children.Add(Row("图片原图", images));
             panel.Children.Add(Row("合计", database + images));
@@ -60,7 +62,43 @@ internal static class StorageUsagePanel
             }
         }
 
-        Measure();
+        async void Measure()
+        {
+            if (reading is not null) return;
+            using var request = reading = new CancellationTokenSource();
+            var token = request.Token;
+            refresh.IsEnabled = false;
+            try
+            {
+                var (database, images) = await Task.Run(() =>
+                {
+                    var db = SizeOfFile(AppPaths.DatabaseFile)
+                        + SizeOfFile(AppPaths.DatabaseFile + "-wal")
+                        + SizeOfFile(AppPaths.DatabaseFile + "-shm");
+                    return (db, SizeOfDirectory(AppPaths.ImageDirectory, token));
+                }, token);
+                if (!token.IsCancellationRequested) Display(database, images);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // expected: this settings page was unloaded.
+            }
+            catch (Exception failure)
+            {
+                Log.Event(LogEvent.BackupOperationFailed, failure, ("measure", 1));
+                if (token.IsCancellationRequested) return;
+                panel.Children.Clear();
+                panel.Children.Add(new TextBlock { Text = "无法统计，请检查文件夹权限后刷新。", TextWrapping = TextWrapping.Wrap });
+            }
+            finally
+            {
+                if (reading == request)
+                {
+                    reading = null;
+                    refresh.IsEnabled = true;
+                }
+            }
+        }
 
         var open = new Button
         {
@@ -86,27 +124,26 @@ internal static class StorageUsagePanel
             }
         };
 
-        var refresh = new Button
-        {
-            Content = "刷新",
-            Padding = new Thickness(10, 4, 10, 4),
-            Margin = new Thickness(8, 6, 0, 0),
-            Cursor = Cursors.Hand,
-        };
         refresh.Click += (_, _) => Measure();
 
         var row = new StackPanel { Orientation = Orientation.Horizontal };
         row.Children.Add(open);
         row.Children.Add(refresh);
-        panel.Children.Add(row);
-
-        return panel;
+        // Refresh only replaces the measurements, never its own buttons.
+        var root = new StackPanel { Children = { panel, row } };
+        root.Loaded += (_, _) => Measure();
+        root.Unloaded += (_, _) =>
+        {
+            reading?.Cancel();
+            reading = null;
+        };
+        return root;
     }
 
     private static long SizeOfFile(string path)
         => File.Exists(path) ? new FileInfo(path).Length : 0;
 
-    private static long SizeOfDirectory(string path)
+    private static long SizeOfDirectory(string path, CancellationToken cancel)
     {
         if (!Directory.Exists(path))
         {
@@ -114,17 +151,22 @@ internal static class StorageUsagePanel
         }
 
         long total = 0;
-        foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+        var options = new EnumerationOptions
         {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = false,
+        };
+        foreach (var file in Directory.EnumerateFiles(path, "*", options))
+        {
+            cancel.ThrowIfCancellationRequested();
             try
             {
                 total += new FileInfo(file).Length;
             }
-            catch (IOException)
+            catch (FileNotFoundException)
             {
-            }
-            catch (UnauthorizedAccessException)
-            {
+                // A retention sweep removed this original after enumeration.
             }
         }
 

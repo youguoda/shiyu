@@ -295,6 +295,85 @@ public class RelayBackendTests
         Assert.Empty(await Drain(backend));
     }
 
+    [Theory]
+    [InlineData(429, "", "额度", 1)]
+    [InlineData(404, "{}", "地址", 1)]
+    [InlineData(400, "not-json", "400", 1)]
+    [InlineData(403, "{\"error\":{\"message\":false}}", "403", 1)]
+    [InlineData(502, "{\"error\":{\"message\":\" \"}}", "暂时不可用", 3)]
+    [InlineData(503, "[]", "暂时不可用", 3)]
+    public async Task Nonstandard_errors_fall_back_to_the_status_without_changing_retry_policy(
+        int code, string body, string summary, int attempts)
+    {
+        var handler = new ScriptedHandler(_ => RelayError(code, body));
+        using var client = new HttpClient(handler);
+        using var backend = new RelayBackend(Configured(), client, transientBackoff: ZeroBackoff());
+        Assert.Contains(summary, (await Fails(backend)).Message);
+        Assert.Equal(attempts, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task A_wrong_translation_type_is_not_an_empty_success()
+    {
+        using var client = new HttpClient(new ScriptedHandler(_ => RelayError(200, """{"translation":42}""")));
+        using var backend = new RelayBackend(Configured(), client);
+        Assert.Contains("无法理解", (await Fails(backend)).Message);
+    }
+
+    [Theory]
+    [InlineData(200)]
+    [InlineData(429)]
+    public async Task Cancellation_during_body_read_remains_cancellation_and_releases_the_response(int status)
+    {
+        using var cancel = new CancellationTokenSource();
+        var body = new WaitingBody();
+        var handler = new ScriptedHandler(_ => new HttpResponseMessage((HttpStatusCode)status) { Content = body });
+        using var client = new HttpClient(handler);
+        using var backend = new RelayBackend(Configured(), client);
+        await using var answer = backend.TranslateAsync(new TranslationRequest("hello", "Chinese"), cancel.Token)
+            .GetAsyncEnumerator();
+        var next = answer.MoveNextAsync().AsTask();
+        await body.Reading.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        cancel.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => next.WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.True(body.Disposed);
+        Assert.Single(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(200)]
+    [InlineData(503)]
+    [InlineData(429)]
+    public async Task The_timeout_includes_response_bodies_and_never_starts_another_request(int status)
+    {
+        var body = new WaitingBody();
+        var handler = new ScriptedHandler(_ => new HttpResponseMessage((HttpStatusCode)status) { Content = body });
+        using var client = new HttpClient(handler);
+        using var backend = new RelayBackend(Configured() with { Timeout = TimeSpan.FromMilliseconds(180) }, client);
+        var failure = await Fails(backend).WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.Contains("超时", failure.Message);
+        Assert.True(body.Disposed);
+        Assert.Single(handler.Requests);
+    }
+
+    private sealed class WaitingBody : HttpContent
+    {
+        public TaskCompletionSource Reading { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Disposed { get; private set; }
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+            => throw new NotSupportedException("Must supply the request budget.");
+
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken token)
+        {
+            Reading.TrySetResult();
+            return Task.Delay(Timeout.Infinite, token);
+        }
+
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
+        protected override void Dispose(bool disposing) { Disposed = true; base.Dispose(disposing); }
+    }
+
     private static Func<TimeSpan> ZeroBackoff(List<TimeSpan>? asked = null)
         => () =>
         {

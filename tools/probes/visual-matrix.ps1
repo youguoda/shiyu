@@ -594,7 +594,7 @@ Shot 'E8' {
 }
 
 # =====================================================================
-# F - onboarding five screens
+# F - local practice plus four optional destinations
 # =====================================================================
 Shot 'F1' {
     param($path)
@@ -604,9 +604,8 @@ Shot 'F1' {
     $p = Start-ProbeApp -Exe $Exe -DataDir $d -Cmd 'onboarding'
     try {
         # The wizard is the process's single visible top-level Window element;
-        # width matching is flaky here because where it spawns varies. The
-        # Next button is the first CJK-named button; its name spells the
-        # action (xia yibu). Move to the probe spot AFTER the entrance has
+        # width matching is flaky here because where it spawns varies.
+        # Move to the probe spot AFTER the entrance has
         # settled, and retry the capture: PrintWindow has been observed to
         # fail on a cold first call for this window.
         $win = $null
@@ -631,13 +630,19 @@ Shot 'F1' {
         $shot.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
         $shot.Dispose()
 
-        $xiaYiBu = New-Zh 0x4E0B,0x4E00,0x6B65   # next step
-        foreach ($name in 'F2', 'F3', 'F4', 'F5') {
-            if (-not $win) { break }
-            $next = Get-UiaTree $win | Where-Object { $_.Type -eq 'Button' -and $_.Name -eq $xiaYiBu } | Select-Object -First 1
-            if (-not $next) { break }
-            Click-Item $next
+        $pages = [ordered]@{
+            F2 = New-Zh 0x8BB0,0x5F55,0x4E0E,0x9690,0x79C1  # privacy
+            F3 = New-Zh 0x5FEB,0x6377,0x952E               # hotkeys
+            F4 = New-Zh 0x914D,0x7F6E,0x7FFB,0x8BD1        # translation setup
+            F5 = New-Zh 0x7FFB,0x8BD1,0x793A,0x4F8B        # offline example
+        }
+        $back = New-Zh 0x8FD4,0x56DE,0x7EC3,0x4E60
+        foreach ($name in $pages.Keys) {
+            $label = $pages[$name]
+            Click-Element $win { $_.Type -eq 'Button' -and $_.Name -eq $label }
             Start-Sleep -Milliseconds 1000
+            $return = Get-UiaTree $win | Where-Object { $_.Type -eq 'Button' -and $_.Name -eq $back } | Select-Object -First 1
+            if (-not $return) { throw ('missing back button for ' + $name) }
             $s2 = $null
             for ($try = 1; $try -le 3 -and -not $s2; $try++) {
                 $s2 = Get-WindowShot $hwnd
@@ -648,6 +653,8 @@ Shot 'F1' {
             $s2.Dispose()
             [void]$Matrix.Add([pscustomobject]@{ Scene = $name; Status = 'PASS'; Detail = $name + '.png' })
             Write-Host ("  [OK  ] {0}" -f $name)
+            Click-Item $return
+            Start-Sleep -Milliseconds 500
         }
     } finally { Stop-ProbeApp $p }
 }

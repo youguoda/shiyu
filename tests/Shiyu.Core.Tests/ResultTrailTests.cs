@@ -43,4 +43,26 @@ public class ResultTrailTests
         trail.Capture(new ResultDraft("reply"));
         Assert.False(trail.HasChanges);
     }
+
+    [Fact]
+    public void Each_branch_keeps_its_own_reading_position_and_incomplete_marker()
+    {
+        var trail = new ResultTrail("source");
+        trail.Capture(new ResultDraft("source", 1, 3), 247.5);
+        trail.AddAnswer("part", incomplete: true);
+        Assert.Contains("未完成", trail.Label(1));
+        Assert.False(trail.HasChanges);
+        Assert.Equal(0, trail.VerticalOffset);
+        trail.Capture(new ResultDraft("part edited"), 40);
+        trail.Navigate(0);
+        Assert.Equal(247.5, trail.VerticalOffset);
+        Assert.Equal("our", trail.Draft.Target);
+        trail.AddAnswer("full");
+        Assert.DoesNotContain("未完成", trail.Label(2));
+        Assert.Equal(0, trail.VerticalOffset);
+        trail.Navigate(1);
+        Assert.Contains("未完成", trail.Label(1));
+        Assert.Contains("已修改", trail.Label(1));
+        Assert.Equal(40, trail.VerticalOffset);
+    }
 }

@@ -140,7 +140,8 @@ public sealed class UpdateOrchestrator(
             || !response.Headers.TryGetValues("X-RateLimit-Remaining", out var remaining)
             || remaining.FirstOrDefault() != "0"
             || !response.Headers.TryGetValues("X-RateLimit-Reset", out var reset)
-            || !long.TryParse(reset.FirstOrDefault(), out var seconds))
+            || !long.TryParse(reset.FirstOrDefault(), out var seconds)
+            || seconds < 0 || seconds > DateTimeOffset.MaxValue.ToUnixTimeSeconds())
         {
             return null;
         }
@@ -148,35 +149,52 @@ public sealed class UpdateOrchestrator(
         return DateTimeOffset.FromUnixTimeSeconds(seconds);
     }
 
-    /// <summary>
-    /// Downloads, verifies and stages an update. Every refusal clears the
-    /// whole staging area — the ticket's "no half installers" is a directory
-    /// invariant, not a promise.
-    /// </summary>
+    // Windows can close before their last HTTP callback returns. The next
+    // window has a new orchestrator, but still uses the same on-disk files.
+    private static readonly Dictionary<string, Task> ActiveDownloads = new(StringComparer.OrdinalIgnoreCase);
+
     public async Task<(bool Ok, string Error)> DownloadAsync(
         ReleaseManifest release, IProgress<double>? progress, CancellationToken cancel)
     {
+        var root = Path.GetFullPath(UpdateStaging.Root(_dataDirectory));
+        var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        while (true)
+        {
+            if (cancel.IsCancellationRequested) return (false, "已取消。");
+            Task previous;
+            lock (ActiveDownloads)
+            {
+                if (ActiveDownloads.TryAdd(root, finished.Task)) break;
+                previous = ActiveDownloads[root];
+            }
+            try { await previous.WaitAsync(TimeSpan.FromSeconds(15), cancel); }
+            catch (OperationCanceledException) { return (false, "已取消。"); }
+            catch (TimeoutException) { return (false, "上次下载仍在结束，请稍后重试。"); }
+        }
+
+        var ready = false;
         try
         {
             if (release.Asset(_channel.AssetName) is not { } asset)
             {
-                UpdateStaging.TryReset(_dataDirectory);
                 return (false, $"这个发布（v{release.Version.Text}）没有 {_channel.AssetName}。");
             }
 
             if (release.SignatureFor(asset.Name) is not { } signatureAsset)
             {
                 // 没有签名就没有信任可言——这不是"少了一个可选附件"。
-                UpdateStaging.TryReset(_dataDirectory);
                 return (false, $"这个发布（v{release.Version.Text}）没有安装包签名（{asset.Name}.sig），已拒绝安装。");
             }
 
-            // 拒绝即空目录：从第一步起就没有旧失败留下的东西。
+            if (UpdateApply.HasRecoveryCopy(Path.Combine(root, "backup")))
+                return (false, "上次更新留下了恢复备份。请先核对并移出数据目录下的 updates\\backup，再重试。");
+
             UpdateStaging.Reset(_dataDirectory);
             Directory.CreateDirectory(UpdateStaging.Root(_dataDirectory));
 
             var partialPath = UpdateStaging.InstallerPath(_dataDirectory) + ".partial";
             await DownloadFileAsync(asset.Url, partialPath, asset.Size, progress, cancel);
+            cancel.ThrowIfCancellationRequested();
             File.Move(partialPath, UpdateStaging.InstallerPath(_dataDirectory), overwrite: true);
 
             // 信任之门开在一切内容检查之前：验不过，大小、校验和、zip
@@ -185,40 +203,51 @@ public sealed class UpdateOrchestrator(
             var installer = await File.ReadAllBytesAsync(UpdateStaging.InstallerPath(_dataDirectory), cancel);
             if (!UpdateSignature.Verify(installer, signature, _publicKeyPem))
             {
-                UpdateStaging.TryReset(_dataDirectory);
                 return (false, "更新包签名不符，已拒绝安装。");
             }
 
             // 完整性（不是信任）：带了 .sha256 就必须下得来、对得上。
             var checksum = await DownloadChecksumAsync(release, asset, cancel);
+            cancel.ThrowIfCancellationRequested();
             var (ok, error) = UpdateStaging.VerifyInstaller(
                 UpdateStaging.InstallerPath(_dataDirectory), asset.Size, checksum);
             if (!ok)
             {
-                UpdateStaging.TryReset(_dataDirectory);
                 return (false, error);
             }
 
             UpdateStaging.Extract(
                 UpdateStaging.InstallerPath(_dataDirectory), UpdateStaging.StagedDirectory(_dataDirectory));
+            cancel.ThrowIfCancellationRequested();
             UpdateStaging.WritePending(_dataDirectory, release);
+            ready = true;
             return (true, string.Empty);
         }
         catch (OperationCanceledException)
         {
-            UpdateStaging.TryReset(_dataDirectory);
-            return (false, "已取消。");
+            return (false, cancel.IsCancellationRequested ? "已取消。" : "下载超时，请稍后重试。");
         }
         catch (HttpRequestException failure)
         {
-            UpdateStaging.TryReset(_dataDirectory);
             return (false, "下载失败：" + failure.Message);
+        }
+        catch (InvalidDataException)
+        {
+            return (false, "更新包无法解压，请重新下载。");
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
         {
             // expected: 暂存区被占着（前一次下载没停）、磁盘满、没有权限——都收成一句话。
-            UpdateStaging.TryReset(_dataDirectory);
             return (false, "写入失败：" + failure.Message);
+        }
+        finally
+        {
+            try { if (!ready) UpdateStaging.TryReset(_dataDirectory); }
+            finally
+            {
+                lock (ActiveDownloads) ActiveDownloads.Remove(root);
+                finished.SetResult();
+            }
         }
     }
 

@@ -23,11 +23,6 @@ internal sealed class TranslationModule
         // The panel's languages follow without a restart (原单体应用函数的
         // 一段，O-20)：面板是复用实例，下一次翻译就用新语言。
         shell.SettingsChanged += s => _panel?.ApplySettings(s);
-
-        // 面板在场时写设置，热键注册表随之整体重建，面板的 Esc 要在新注册表上重挂
-        // （票 41）。听的是"重建完成"而不是 SettingsChanged：本模块比热键模块先订阅，
-        // 直接听 SettingsChanged 会在重建之前就重挂——挂上的是即将退役的旧注册表。
-        shell.HotkeysRebuilt += () => _panel?.ReclaimEscape();
     }
 
     /// <summary>
@@ -38,7 +33,7 @@ internal sealed class TranslationModule
     /// <paramref name="onDisplayed"/> 在面板上屏的那一刻触发；面板出不来时
     /// 立刻触发——挂着不执行的还原就是白借。
     /// </summary>
-    public async void ShowPanel(string text, Action? onDisplayed = null)
+    public async void ShowPanel(string text, Action? onDisplayed = null, string? sourceApp = null)
     {
         var shell = _shell!;
 
@@ -67,8 +62,6 @@ internal sealed class TranslationModule
 
             var created = _panel is null;
             _panel ??= new PanelWindow(
-                // O-43：面板持注册表取用口而非一次性捕获——注册表随设置
-                // 保存整体重建，退役实例现在会大声拒绝而不是悄悄失灵。
                 shell.Hotkeys, shell.Writer, BuildPanelBackend, shell.Settings,
                 SaveTranslationToHistory,
                 dictionary: BuildDictionary,
@@ -95,7 +88,10 @@ internal sealed class TranslationModule
                 vocabulary: new PanelVocabulary(
                     (original, translated, template, card) => shell.TranslationLog.StarWord(original, translated, template, card),
                     headword => shell.TranslationLog.UnstarWord(headword),
-                    headword => shell.TranslationLog.IsStarred(headword)));
+                    headword => shell.TranslationLog.IsStarred(headword)))
+            {
+                Expressions = shell.Expressions,
+            };
 
             // 右下角拖出来的尺寸（用户需求 2026-10-28）：记进设置，下次打开照用。
             if (created)
@@ -103,7 +99,7 @@ internal sealed class TranslationModule
                 _panel.SizeWanted += (width, height) => shell.TryUpdateSettings(s => s with { PanelWidth = width, PanelMaxHeight = height });
             }
 
-            await _panel.TranslateAsync(text, Displayed);
+            await _panel.TranslateAsync(text, Displayed, sourceApp);
         }
         catch (Exception failure)
         {
@@ -151,30 +147,10 @@ internal sealed class TranslationModule
         new(Path.Combine(AppContext.BaseDirectory, "Assets", "dictionary.db"));
 
     /// <summary>
-    /// 自备密钥后端的唯一组装点（票 08）：预设解析出的附加字段与温度规则
-    /// 在这里生效——面板的词典、动作、批量翻译都从这一个门进，预设对
-    /// 所有模型路径一视同仁。
+    /// 面板词典和历史动作共用 AppSettings 的自备模型工厂。
     /// </summary>
     private OpenAiCompatibleBackend BuildOwnKeyBackend()
-    {
-        var settings = _shell!.Settings;
-        var preset = ProviderPresets.ResolveFor(settings);
-        return new OpenAiCompatibleBackend(
-            settings.Backend,
-            httpClient: HttpClients.Shared,
-            extraBody: preset?.ExtraBody,
-            maxTemperature: preset?.MaxTemperature,
-            sendTemperature: preset?.SendTemperature ?? true);
-    }
-
-    /// <summary>
-    /// 动作与批量翻译的模型工厂，与面板共用同一条路（票 08）：公共通道
-    /// 未上线时它就是自备密钥后端；哪天通道上线而中转还不支持流式对话，
-    /// 这里回落自备密钥，而不是把窗口架在一条没有的路上。
-    /// </summary>
-    public IStreamingModel BuildStreamingModel()
-        => _shell!.Settings.BuildTranslationBackend() as IStreamingModel
-            ?? BuildOwnKeyBackend();
+        => _shell!.Settings.BuildOwnKeyModel();
 
     /// <summary>
     /// 自备密钥的 LLM 词典路：有能用的自备后端才有路——"能用"问
@@ -192,15 +168,17 @@ internal sealed class TranslationModule
     /// <summary>
     /// The panel's 「存入历史」: files the translation and says so once.
     /// </summary>
-    public void SaveTranslationToHistory(string original, string translated)
+    private TranslationSave SaveTranslationToHistory(string original, string translated)
     {
-        if (_shell!.Pipeline is null)
+        var result = KeepTranslation(original, translated);
+        _shell!.TellUser(result switch
         {
-            return;
-        }
-
-        KeepTranslation(original, translated);
-        _shell.TellUser("译文已存入历史。");
+            TranslationSave.Saved => "译文已存入历史。",
+            TranslationSave.AlreadyPresent => "译文已在历史中，未重复保存。",
+            TranslationSave.Excluded => "原文或译文命中排除规则，未存入历史。",
+            _ => "未能存入历史，请稍后重试。",
+        });
+        return result;
     }
 
     private ITranslationBackend BuildPanelBackend()
@@ -341,35 +319,11 @@ internal sealed class TranslationModule
 #endif
 
     /// <summary>
-    /// Files a kept translation, silently — 「自动复制译文」 keeps every result
-    /// (用户需求 2026-10-05), and a sentence each time would be noise. The link
-    /// is made only when the original was itself recorded — a selection captured
-    /// straight off the screen never entered history, and inventing a link
-    /// would be pointing at nothing. A result identical to the newest entry is
-    /// not filed twice: switching template or retrying can land the same text
-    /// again, and the auto path plus a later click on the button would too.
+    /// Automatic copies use the same source lookup, deduplication and content
+    /// rules as an explicit save, without a tray notification per translation.
     /// </summary>
-    /// <returns>Whether a new entry was written.</returns>
-    public bool KeepTranslation(string original, string translated)
-    {
-        var shell = _shell!;
-
-        if (shell.Pipeline is null || string.IsNullOrWhiteSpace(translated))
-        {
-            return false;
-        }
-
-        if (shell.Store.MostRecent() is { Kind: EntryKind.Text } newest && newest.Text == translated)
-        {
-            return false;
-        }
-
-        var linked = shell.Store.Recent(limit: 200)
-            .FirstOrDefault(entry => entry.Text == original && entry.TranslatedFrom is null)
-            ?.Id;
-
-        return shell.Pipeline.RecordTranslation(translated, linked);
-    }
+    public TranslationSave KeepTranslation(string original, string translated)
+        => _shell!.Pipeline?.KeepTranslation(original, translated) ?? TranslationSave.Unavailable;
 
     /// <summary>面板先关，朗读服务随行——原 OnExit 中间的两步。</summary>
     public void Shutdown()

@@ -10,9 +10,6 @@ internal sealed class LibraryModule
     private AppShell? _shell;
     private LibraryWindow? _library;
 
-    /// <summary>上一次呼出历史窗口前用户所在的窗口（评审 2026-10-16 F-12「粘贴全部」贴回那里）。</summary>
-    private ForegroundWindow _pasteTarget;
-
     public void Attach(AppShell shell)
     {
         _shell = shell;
@@ -22,6 +19,7 @@ internal sealed class LibraryModule
         var showIcons = shell.Settings.ShowSourceIcons;
         shell.SettingsChanged += settings =>
         {
+            _library?.RefreshAiTarget(settings);
             if (settings.ShowSourceIcons != showIcons)
             {
                 showIcons = settings.ShowSourceIcons;
@@ -38,16 +36,13 @@ internal sealed class LibraryModule
 
     /// <summary>
     /// 呼出历史窗口，并记下呼出前用户所在的窗口——「粘贴全部」（评审 2026-10-16 F-12）贴回那里。
-    /// 拾语自己的窗口（窄条、托盘菜单的消息窗口、设置、历史窗口本身）不算，沿用上一次记下的；
+    /// 拾语自己的窗口和未知前台不能沿用上次的外部目标，降级为只复制；
     /// 窄条的品牌钮把它自己记着的那扇窗传进来。
     /// </summary>
     public void ShowFor(ForegroundWindow before)
     {
         var shell = _shell!;
-        if (before.IsSomething && !before.BelongsToThisProcess)
-        {
-            _pasteTarget = before;
-        }
+        var pasteTarget = before.IsSomething && !before.BelongsToThisProcess ? before : default;
 
         // 探针实例没有剪贴板写入器（刻意不接监听，票 15 的合成数据纪律），
         // 但管理窗必须能开——探针的 SHIYU_PROBE_CMD=library 正是从这里进
@@ -58,20 +53,21 @@ internal sealed class LibraryModule
             // 与面板共用同一个后端工厂（票 08）：预设的附加字段与温度
             // 规则对它们一视同仁。没配密钥时按钮在管理窗侧禁用并说明。
             _library = new LibraryWindow(
-                shell.Store, shell.Writer!, shell.Images, shell.BuildStreamingModel!,
+                shell.Store, shell.Writer!, shell.Images, settings => settings.BuildOwnKeyModel(),
                 shell.Icons, () => shell.Settings, shell.Pipeline)
             {
                 // 翻译记录页关着时的空态「去设置」（用户需求 2026-10-09）。
                 OpenSettingsAt = id => shell.OpenSettingsAt?.Invoke(id),
                 Paster = shell.Capture,
-                PasteTarget = _pasteTarget,
+                PasteTarget = pasteTarget,
             };
+            _library.FollowRecording(shell.Recording);
             _library.Closed += (_, _) => _library = null;
             _library.Show();
         }
         else
         {
-            _library.PasteTarget = _pasteTarget;
+            _library.PasteTarget = pasteTarget;
             _library.ReloadOnReturn();
             if (_library.WindowState == WindowState.Minimized)
             {

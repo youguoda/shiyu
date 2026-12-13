@@ -23,7 +23,7 @@ public sealed class HistoryBrowser(EntryStore store, int pageSize = 100)
     /// <summary>What has been read so far, newest first.</summary>
     public IReadOnlyList<Entry> Loaded => _loaded;
 
-    /// <summary>False once a page came back short, meaning the end was reached.</summary>
+    /// <summary>False at the end of history or while the pages are released.</summary>
     public bool HasMore { get; private set; } = true;
 
     /// <summary>
@@ -51,6 +51,18 @@ public sealed class HistoryBrowser(EntryStore store, int pageSize = 100)
     {
         get => _filter.Query ?? string.Empty;
         set => Filter = _filter with { Query = value };
+    }
+
+    /// <summary>
+    /// Drop the rows without querying the store. Late scroll notifications
+    /// must not page them back in while hidden. Reset retains the filter.
+    /// </summary>
+    public void Release()
+    {
+        _loaded.Clear();
+        if (_loaded.Capacity > pageSize) _loaded.TrimExcess();
+        _cursor = null;
+        HasMore = false;
     }
 
     /// <summary>Discards what was read and loads the first page again.</summary>
@@ -83,6 +95,18 @@ public sealed class HistoryBrowser(EntryStore store, int pageSize = 100)
         }
 
         return page.Count;
+    }
+
+    /// <summary>
+    /// Keep the loaded page in sync after an in-place edit. Changes that can
+    /// affect membership or order (e.g. pins) still need a full reset.
+    /// </summary>
+    public void RefreshMarkers(long id)
+    {
+        var index = _loaded.FindIndex(row => row.Id == id);
+        if (index < 0) return;
+        if (store.WithCurrentMarkers(_loaded[index]) is { } updated) _loaded[index] = updated;
+        else _loaded.RemoveAt(index);
     }
 
     /// <summary>

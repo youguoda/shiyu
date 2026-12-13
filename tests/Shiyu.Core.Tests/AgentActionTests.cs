@@ -93,6 +93,57 @@ public class AgentActionTests
     }
 
     [Fact]
+    public async Task Cancellation_disallows_a_late_piece_even_if_the_model_ignores_the_token()
+    {
+        using var stop = new CancellationTokenSource();
+        async IAsyncEnumerable<string> Late(ModelRequest _, [EnumeratorCancellation] CancellationToken token)
+        {
+            yield return "partial";
+            await Task.Yield();
+            stop.Cancel();
+            yield return "late";
+        }
+
+        var run = new AgentRun(new StreamingModelAdapter(Late));
+        await run.RunAsync(AgentActionKind.Summarise, [Make(1, "材料")], stop.Token);
+
+        Assert.Equal(TranslationState.Cancelled, run.State);
+        Assert.Equal("partial", run.Output);
+    }
+
+    [Fact]
+    public async Task A_closed_transport_after_user_stop_does_not_turn_the_result_into_an_error()
+    {
+        using var stop = new CancellationTokenSource();
+        async IAsyncEnumerable<string> Abort(ModelRequest _, [EnumeratorCancellation] CancellationToken token)
+        {
+            yield return "partial";
+            await Task.Yield();
+            stop.Cancel();
+            throw new HttpRequestException("connection closed");
+        }
+
+        var run = new AgentRun(new StreamingModelAdapter(Abort));
+        await run.RunAsync(AgentActionKind.Summarise, [Make(1, "材料")], stop.Token);
+        Assert.Equal(TranslationState.Cancelled, run.State);
+        Assert.Equal("partial", run.Output);
+        Assert.Null(run.Error);
+    }
+
+    [Fact]
+    public async Task Cancellation_before_the_request_never_contacts_the_model()
+    {
+        using var stop = new CancellationTokenSource();
+        var model = new RecordingModel("answer");
+        stop.Cancel();
+        var run = new AgentRun(model);
+        await run.RunAsync(AgentActionKind.SuggestTags, [Make(1, "source")], stop.Token);
+        Assert.Empty(model.Requests);
+        Assert.Null(run.LastRequest);
+        Assert.Equal(TranslationState.Cancelled, run.State);
+    }
+
+    [Fact]
     public async Task An_unreachable_agent_reports_itself_without_taking_anything_down()
     {
         var run = new AgentRun(new RecordingModel { Fails = new TranslationFailedException("连不上") });

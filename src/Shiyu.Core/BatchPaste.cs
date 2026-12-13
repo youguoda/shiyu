@@ -7,13 +7,22 @@ namespace Shiyu.Core;
 public sealed class SelectionOrder
 {
     private readonly List<long> _order = [];
+    private readonly HashSet<long> _known = [];
+
+    /// <summary>重试失败条目时，原批次的送出顺序优先于列表控件的重排顺序。</summary>
+    public void Replace(IEnumerable<long> ids)
+    {
+        _order.Clear();
+        _known.Clear();
+        Add(ids);
+    }
 
     /// <summary>这几条刚被选上：没记过的按到来的次序排到末尾。</summary>
     public void Add(IEnumerable<long> ids)
     {
         foreach (var id in ids)
         {
-            if (!_order.Contains(id))
+            if (_known.Add(id))
             {
                 _order.Add(id);
             }
@@ -23,10 +32,9 @@ public sealed class SelectionOrder
     /// <summary>这几条被取消选中。</summary>
     public void Remove(IEnumerable<long> ids)
     {
-        foreach (var id in ids)
-        {
-            _order.Remove(id);
-        }
+        var count = _known.Count;
+        _known.ExceptWith(ids);
+        if (count != _known.Count) _order.RemoveAll(id => !_known.Contains(id));
     }
 
     /// <summary>
@@ -37,14 +45,18 @@ public sealed class SelectionOrder
     {
         var current = selected.ToHashSet();
         _order.RemoveAll(id => !current.Contains(id));
-        return [.. _order, .. selected.Where(id => !_order.Contains(id))];
+        _known.IntersectWith(current);
+        return [.. _order, .. selected.Where(id => !_known.Contains(id))];
     }
 }
 
 /// <param name="Text">要贴出去的整段；没有可贴的为空串。</param>
-/// <param name="Pasted">贴了几条。</param>
+/// <param name="IncludedIds">实际贡献文字的条目；跳过的图片和空行不计为已使用。</param>
 /// <param name="SkippedImages">跳过了几张图片：图片贴不成文字。</param>
-public sealed record BatchPasteText(string Text, int Pasted, int SkippedImages);
+public sealed record BatchPasteText(string Text, IReadOnlyList<long> IncludedIds, int SkippedImages)
+{
+    public int Pasted => IncludedIds.Count;
+}
 
 /// <summary>
 /// 「粘贴全部」贴出去的文字（评审 2026-10-16 F-12）：按给定次序，一条一行（多行的条目保持原样，
@@ -55,6 +67,7 @@ public static class BatchPaste
     public static BatchPasteText Join(IEnumerable<Entry> entries, string newline = "\r\n")
     {
         var parts = new List<string>();
+        var included = new List<long>();
         var skipped = 0;
         foreach (var entry in entries)
         {
@@ -72,9 +85,10 @@ public static class BatchPaste
             else if (part is { Length: > 0 })
             {
                 parts.Add(part);
+                included.Add(entry.Id);
             }
         }
 
-        return new BatchPasteText(string.Join(newline, parts), parts.Count, skipped);
+        return new BatchPasteText(string.Join(newline, parts), included, skipped);
     }
 }

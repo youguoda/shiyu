@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace Shiyu.Core;
 
 /// <summary>
@@ -73,6 +75,7 @@ public sealed record LanguageGuess(TextScript Script)
 
         foreach (var rune in text.EnumerateRunes())
         {
+            if (!Rune.IsLetter(rune)) continue;
             var value = rune.Value;
             if (value is >= 0x3040 and <= 0x30FF
                 or >= 0x31F0 and <= 0x31FF
@@ -86,9 +89,7 @@ public sealed record LanguageGuess(TextScript Script)
             {
                 hangul++;
             }
-            else if (value is >= 0x3400 and <= 0x4DBF
-                or >= 0x4E00 and <= 0x9FFF
-                or >= 0xF900 and <= 0xFAFF)
+            else if (TextBoundaries.IsHan(rune))
             {
                 han++;
             }
@@ -96,10 +97,7 @@ public sealed record LanguageGuess(TextScript Script)
             {
                 cyrillic++;
             }
-            else if (value is >= 0x41 and <= 0x5A
-                or >= 0x61 and <= 0x7A
-                or >= 0xC0 and <= 0x24F
-                or >= 0x1E00 and <= 0x1EFF)
+            else if (TextBoundaries.IsLatinLetter(rune))
             {
                 latin++;
             }

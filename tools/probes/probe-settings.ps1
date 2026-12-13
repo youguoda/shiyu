@@ -3,10 +3,8 @@
 # Opens the settings deep-linked to the theme item (SHIYU_PROBE_ITEM), so
 # the page carrying a segmented control with a CHECKED chip is on screen.
 #
-# Ticket 23 moved the theme item to the "general" page of the five-page
-# nav redesign and widened the window 560 -> 880 DIP; the deep link still
-# lands on the item by id, and the checked chip is still the page's one
-# solid accent block, so only the window-width locator changed.
+# Verify the selected control through UIA and measure its own WPF rendering.
+# PrintWindow sometimes returns a blank client with only the app icon.
 #
 # Checks:
 #   - defect: the checked segment's text contrast < 4.5:1 (review 3.9 P0 -
@@ -22,7 +20,11 @@ if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
 $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\settings'
-& (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir | Out-Null
+& (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
+$chipPath = Join-Path $dataDir 'settings-theme-chip.png'
+$pagePath = Join-Path $dataDir 'settings-theme.png'
+Remove-Item $chipPath,$pagePath -ErrorAction SilentlyContinue
+$shot = $null
 
 $p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'settings' -Item 'theme'
 try {
@@ -35,29 +37,32 @@ try {
     Move-WindowToProbeSpot $hwnd 2
     Start-Sleep -Milliseconds 1800   # deep-link pulse + settle
 
-    $rect = Get-WindowRectInfo $hwnd 880
-    $shot = Get-WindowShot $hwnd
-    if (-not $shot) {
-        Add-Check 'defect:settings-segment-contrast' 'FAIL' 'screenshot failed'
+    $themeLabels = @(
+        (New-Zh @(0x8DDF,0x968F,0x7CFB,0x7EDF)),
+        (New-Zh @(0x6D45,0x8272)),
+        (New-Zh @(0x6DF1,0x8272))
+    )
+    $navWin = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $navTree = Get-UiaTree $navWin
+    $checked = @($navTree | Where-Object {
+        $_.Name -in $themeLabels -and (Test-UiaToggled $_) -and -not $_.Element.Current.IsOffscreen
+    })
+    if ($checked.Count -ne 1 -or -not (Test-Path $chipPath)) {
+        Add-Check 'defect:settings-segment-contrast' 'FAIL' `
+            "checked theme control missing or not visible (visible checked controls: $($checked.Count))"
         return $script:Checks
     }
-    [void](Save-Shot $shot 'settings-theme')
-
-    # The checked chip is the window's one solid accent block. Its median
-    # colour is the "background"; the text is the ink core inside the chip's
-    # box (eroded 2px to drop the corner anti-aliasing against the page).
-    # In the defect state R1 forces dark Brush.Text over the accent; fixed,
-    # it is white TextOnAccent - both states measured by one contrast.
-    $accents = @($AccentLight + $AccentDark)
-    $blob = [Shiyu.Probe.Pixels]::AccentBlob($shot, $accents, 90)
-    if ($blob[0] -ne 1) {
+    Copy-Item $pagePath -Destination $script:ProbeResultRoot -Force
+    $shot = [System.Drawing.Bitmap]::new($chipPath)
+    $blob = [Shiyu.Probe.Pixels]::AccentBlob($shot, @($AccentLight + $AccentDark), 90)
+    if ($blob[0] -ne 1 -or $blob[5] -lt ($shot.Width * $shot.Height / 2)) {
         Add-Check 'defect:settings-segment-contrast' 'FAIL' `
-            'no solid accent chip found on the theme page (deep link failed?)'
+            'no solid accent fill on the selected theme control'
         return $script:Checks
     }
 
     $bg = @($blob[6], $blob[7], $blob[8])
-    $inset = [int][Math]::Ceiling(2 * $rect.Scale)
+    $inset = 3  # 2 DIP at RenderToPng's 1.5x scale
     $text = @([Shiyu.Probe.Pixels]::InkCoreColor($shot,
         $blob[1] + $inset, $blob[2] + $inset, $blob[3] - 2 * $inset, $blob[4] - 2 * $inset, $bg, 90))
     if ($text[0] -lt 0) {
@@ -65,8 +70,8 @@ try {
         return $script:Checks
     }
     $ratio = Get-ContrastRatio $text $bg
-    $detail = ("checked chip at {0},{1} {2}x{3}px; bg rgb={4}; text rgb={5}; contrast {6:N2}:1" -f `
-        $blob[1], $blob[2], $blob[3], $blob[4], ($bg -join ','), ($text -join ','), $ratio)
+    $detail = ("visible UIA control; WPF chip {0}x{1}px; bg rgb={2}; text rgb={3}; contrast {4:N2}:1" -f `
+        $blob[3], $blob[4], ($bg -join ','), ($text -join ','), $ratio)
     if ($ratio -lt 4.5) {
         Add-Check 'defect:settings-segment-contrast' 'FAIL' $detail
     } else {
@@ -78,13 +83,6 @@ try {
     # all carry names. Assert a few known ones, then sweep: every interactive
     # element on the page must be named - an unnamed control is one Narrator
     # reads as "button".
-    $navWin = $null
-    foreach ($w in (Get-UiaWindowsOfPid $p.Id)) {
-        $r = $w.Current.BoundingRectangle
-        if ([Math]::Abs($r.Width - 880 * $rect.Scale) -le 20) { $navWin = $w; break }
-    }
-    $navTree = if ($navWin) { Get-UiaTree $navWin } else { @() }
-
     $wanted = @(
         (New-Zh @(0x5E38,0x89C4)),              # nav: general
         (New-Zh @(0x5FEB,0x6377,0x952E)),       # nav: hotkeys
@@ -110,6 +108,7 @@ try {
         $(if ($unnamed.Count -eq 0) { 'PASS' } else { 'FAIL' }) `
         ("{0} interactive elements, {1} unnamed" -f $interactive.Count, $unnamed.Count)
 } finally {
+    if ($shot) { $shot.Dispose() }
     Stop-ProbeApp $p
 }
 

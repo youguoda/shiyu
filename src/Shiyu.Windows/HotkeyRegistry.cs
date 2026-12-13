@@ -1,3 +1,5 @@
+using Shiyu.Core;
+
 namespace Shiyu.Windows;
 
 [Flags]
@@ -62,28 +64,28 @@ public sealed class HotkeyRegistry(MessageWindow window) : IDisposable
     /// application is a normal thing to have happen, and it must not stop the
     /// rest of Shiyu from starting.
     ///
-    /// After <see cref="Dispose"/> the call throws: the registry is rebuilt on
-    /// every settings save (O-20), and a window still holding the retired one
-    /// must find out loudly instead of silently re-arming a hotkey whose owner
-    /// is gone (O-43).
+    /// After <see cref="Dispose"/> the call throws: a window still holding a
+    /// retired registry must not silently re-arm a hotkey (O-43).
     /// </summary>
     public HotkeyConflict? Register(Hotkey hotkey, Action onPressed)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        EnsureListening();
-
-        var id = _nextId++;
-        var modifiers = (uint)(hotkey.Modifiers | HotkeyModifiers.NoRepeat);
-
-        if (!_register(_window.Handle, id, modifiers, hotkey.Key))
-        {
-            return new HotkeyConflict(
+        => TryRegister(hotkey, onPressed) is null
+            ? new HotkeyConflict(
                 hotkey,
-                $"快捷键「{hotkey.Description}」已被其他软件占用，拾语的这项功能暂时无法使用。");
-        }
+                $"快捷键「{hotkey.Description}」注册失败，可能已被占用或由系统保留。")
+            : null;
 
-        _handlers[id] = onPressed;
-        return null;
+    /// <summary>常驻键也各持一份可释放的注册，改键不退役整张表或面板的 Esc。</summary>
+    public IDisposable? TryRegisterBinding(HotkeyBinding binding, Action onPressed)
+    {
+        var modifiers = binding.Spec.Modifiers;
+        var flags = HotkeyModifiers.None;
+        if (modifiers.HasFlag(HotkeyModifier.Control)) flags |= HotkeyModifiers.Control;
+        if (modifiers.HasFlag(HotkeyModifier.Shift)) flags |= HotkeyModifiers.Shift;
+        if (modifiers.HasFlag(HotkeyModifier.Alt)) flags |= HotkeyModifiers.Alt;
+        if (modifiers.HasFlag(HotkeyModifier.Windows)) flags |= HotkeyModifiers.Windows;
+
+        return TryRegisterScoped(
+            new Hotkey(flags, binding.Spec.Key, HotkeyPlan.ActionNames[binding.Action]), onPressed);
     }
 
     /// <summary>
@@ -96,20 +98,37 @@ public sealed class HotkeyRegistry(MessageWindow window) : IDisposable
     /// <see cref="Register"/>, retired registries refuse loudly (O-43).
     /// </summary>
     public IDisposable? TryRegisterScoped(Hotkey hotkey, Action onPressed)
+        => TryRegister(hotkey, onPressed) is { } id ? new Scope(this, id) : null;
+
+    private int? TryRegister(Hotkey hotkey, Action onPressed)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureListening();
 
-        var id = _nextId++;
-        var modifiers = (uint)(hotkey.Modifiers | HotkeyModifiers.NoRepeat);
+        // 注册表现在贯穿本次运行。反复挂卸 Esc 也不能跨进 Win32 为共享 DLL
+        // 保留的 0xC000 起的编号，回绕时跳过仍在使用的 id。
+        const int lastId = 0xBFFF;
+        if (_handlers.Count >= lastId)
+        {
+            return null;
+        }
 
+        int id;
+        do
+        {
+            id = _nextId;
+            _nextId = id == lastId ? 1 : id + 1;
+        }
+        while (_handlers.ContainsKey(id));
+
+        var modifiers = (uint)(hotkey.Modifiers | HotkeyModifiers.NoRepeat);
         if (!_register(_window.Handle, id, modifiers, hotkey.Key))
         {
             return null;
         }
 
         _handlers[id] = onPressed;
-        return new Scope(this, id);
+        return id;
     }
 
     private sealed class Scope(HotkeyRegistry registry, int id) : IDisposable

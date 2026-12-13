@@ -15,6 +15,7 @@ internal sealed class ItemState
     public string Text = string.Empty;
     public int Choice;
     public bool Toggle;
+    public bool Following;
 }
 
 /// <summary>
@@ -74,7 +75,7 @@ internal static class ItemEditors
     {
         state.Choice = initialChoice ?? SettingsBindings.ReadChoice(item.Id, current);
 
-        var host = new StackPanel { Orientation = Orientation.Horizontal };
+        var host = new WrapPanel();
         ToggleButton[] buttons = new ToggleButton[item.ChoiceList.Length];
 
         for (var index = 0; index < item.ChoiceList.Length; index++)
@@ -152,12 +153,14 @@ internal static class ItemEditors
         box.SetResourceReference(FrameworkElement.StyleProperty, "ToggleSwitch");
         box.Checked += (_, _) =>
         {
+            if (state.Following) return;
             state.Toggle = true;
             state.Text = "1";
             changed?.Invoke();
         };
         box.Unchecked += (_, _) =>
         {
+            if (state.Following) return;
             state.Toggle = false;
             state.Text = "0";
             changed?.Invoke();
@@ -241,6 +244,7 @@ internal static class ItemEditors
 
         picker.SelectionChanged += (_, _) =>
         {
+            if (state.Following) return;
             if (picker.SelectedItem is ComboBoxItem { Content: string display })
             {
                 state.Text = toValue(display);

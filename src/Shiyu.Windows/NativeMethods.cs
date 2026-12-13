@@ -18,6 +18,22 @@ internal delegate IntPtr LowLevelHookProc(int code, IntPtr wParam, IntPtr lParam
 /// </summary>
 internal static class NativeMethods
 {
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct FileInformation
+    {
+        public uint Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME Created, LastAccess, LastWrite;
+        public uint Volume, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    internal static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+        string path, uint access, uint sharing, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    internal static extern bool GetFileInformationByHandle(
+        Microsoft.Win32.SafeHandles.SafeFileHandle file, out FileInformation info);
+
     /// <summary>
     /// The hidden window is an ordinary top-level window that is simply never
     /// shown, rather than a message-only one — see MessageWindow for why.
@@ -371,6 +387,9 @@ internal static class NativeMethods
     [DllImport("kernel32.dll", SetLastError = true)]
     internal static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
 
+    [DllImport("kernel32.dll")]
+    internal static extern IntPtr GlobalFree(IntPtr handle);
+
     internal const uint GmemMoveable = 0x0002;
 
 
@@ -490,6 +509,11 @@ internal static class NativeMethods
         public Rect rcWork;
         public uint dwFlags;
     }
+
+    internal delegate bool MonitorVisitor(IntPtr monitor, IntPtr dc, IntPtr rect, IntPtr data);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern bool EnumDisplayMonitors(IntPtr dc, IntPtr clip, MonitorVisitor visit, IntPtr data);
 
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern IntPtr MonitorFromPoint(Point point, uint flags);

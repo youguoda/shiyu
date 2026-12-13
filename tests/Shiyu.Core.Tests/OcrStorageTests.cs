@@ -27,6 +27,41 @@ public class OcrStorageTests
     }
 
     [Fact]
+    public void Undo_keeps_short_and_full_text_search_even_after_the_original_was_swept()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var image = store.AppendImage("截图", [9], @"C:\images\undo.png", "Snip", Noon);
+        store.SetOcrText(image.Id, "项目验收清单");
+        store.ClearOriginal(image.Id);
+        var snapshot = store.Get(image.Id)!;
+        store.Delete(image.Id);
+
+        store.ImportEntry(snapshot, null);
+
+        var restored = Assert.Single(store.Find(new HistoryFilter { Query = "验收清单" }, 10));
+        Assert.Equal(snapshot.OcrText, restored.OcrText);
+        Assert.Null(restored.OriginalPath);
+        Assert.Equal(restored.Id, Assert.Single(store.Search("验收", 10)).Id);
+    }
+
+    [Fact]
+    public void Undo_keeps_an_empty_recognition_result_out_of_the_pending_queue()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var image = store.AppendImage("截图", [9], @"C:\images\empty.png", "Snip", Noon);
+        store.SetOcrText(image.Id, "");
+        var snapshot = store.Get(image.Id)!;
+        store.Delete(image.Id);
+
+        store.ImportEntry(snapshot, null);
+
+        Assert.Empty(store.ImagesAwaitingText(10));
+        Assert.Equal(string.Empty, Assert.Single(store.Recent(10)).OcrText);
+    }
+
+    [Fact]
     public void Text_entries_cannot_be_given_recognised_text()
     {
         using var database = new TempDatabase();

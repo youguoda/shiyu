@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Shiyu.Core;
@@ -86,17 +87,31 @@ public static partial class ContentClassifier
 
         // Unicode-aware on purpose: Chinese characters are letters. Testing for
         // A-Za-z here would classify every Chinese sentence as a bare number.
-        if (!trimmed.Any(char.IsLetter))
+        var letters = 0;
+        var punctuation = 0;
+        var cjk = 0;
+        var counted = 0;
+        foreach (var rune in trimmed.EnumerateRunes())
+        {
+            if (Rune.IsWhiteSpace(rune)) continue;
+            if (Rune.IsLetter(rune)) letters++;
+            else if (!IsProsePunctuation(rune.Value)) punctuation++;
+            if (Rune.IsPunctuation(rune)) continue;
+            counted++;
+            if (TextBoundaries.IsHan(rune) || rune.Value is >= '぀' and <= 'ヿ' or >= '가' and <= '힯')
+                cjk++;
+        }
+        if (letters == 0)
         {
             return ContentKind.Mechanical;
         }
 
-        if (CjkShare(trimmed) >= NativeScriptShare)
+        if ((double)cjk / counted >= NativeScriptShare)
         {
             return ContentKind.NativeLanguage;
         }
 
-        if (LooksLikeCode(trimmed))
+        if ((double)punctuation / (letters + punctuation) >= CodePunctuationShare || LooksLikeCode(trimmed))
         {
             return ContentKind.Code;
         }
@@ -112,64 +127,21 @@ public static partial class ContentClassifier
         }
 
         // A line ending in a brace or semicolon is a statement, not a sentence.
-        foreach (var line in text.Split('\n'))
+        foreach (var line in text.AsSpan().EnumerateLines())
         {
             var end = line.TrimEnd();
-            if (end.EndsWith(';') || end.EndsWith('{') || end.EndsWith('}'))
+            if (!end.IsEmpty && end[^1] is ';' or '{' or '}')
             {
                 return true;
             }
         }
 
-        var letters = 0;
-        var punctuation = 0;
-        foreach (var character in text)
-        {
-            if (char.IsLetter(character))
-            {
-                letters++;
-            }
-            else if (!char.IsWhiteSpace(character) && !IsProsePunctuation(character))
-            {
-                punctuation++;
-            }
-        }
-
-        var total = letters + punctuation;
-        return total > 0 && (double)punctuation / total >= CodePunctuationShare;
+        return false;
     }
 
     /// <summary>Punctuation that belongs in a sentence and says nothing about code.</summary>
-    private static bool IsProsePunctuation(char character)
+    private static bool IsProsePunctuation(int character)
         => character is '.' or ',' or '!' or '?' or '\'' or '"' or ';' or ':' or '-' or '—' or '…';
-
-    private static double CjkShare(string text)
-    {
-        var cjk = 0;
-        var counted = 0;
-
-        foreach (var character in text)
-        {
-            if (char.IsWhiteSpace(character) || char.IsPunctuation(character))
-            {
-                continue;
-            }
-
-            counted++;
-            if (IsCjk(character))
-            {
-                cjk++;
-            }
-        }
-
-        return counted == 0 ? 0 : (double)cjk / counted;
-    }
-
-    private static bool IsCjk(char character) => character
-        is >= '一' and <= '鿿'      // unified ideographs
-        or >= '㐀' and <= '䶿'      // extension A
-        or >= '぀' and <= 'ヿ'      // kana
-        or >= '가' and <= '힯';     // hangul
 
     /// <summary>
     /// Whether a badge should be offered. Only prose the user likely cannot

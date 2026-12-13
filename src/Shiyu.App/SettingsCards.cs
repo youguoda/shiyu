@@ -117,12 +117,14 @@ internal sealed class SettingsCardView
         Grid.SetColumn(words, 1);
         grid.Children.Add(words);
 
+        // A narrow card needs a real second row. Sharing column 1 alone
+        // would paint the editor on top of the label and its error message.
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         if (fullBleed)
         {
             // 高瘦编辑器（三层排除、动作清单）：占标签下方一整行，与标签
             // 左缘对齐；右列空着。
-            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             Grid.SetRowSpan(icon, 2);
             // words 只占第 0 行：Auto 行高由"独占该行的子元素"撑起——words
             // 若也跨两行，第 0 行没有任何独占子元素，高度塌成 0，标题整块
@@ -175,6 +177,9 @@ internal sealed class SettingsCardView
     /// </summary>
     public static SettingsCardView CreateSub(string label, FrameworkElement editor)
     {
+        if (string.IsNullOrEmpty(System.Windows.Automation.AutomationProperties.GetName(editor)))
+            System.Windows.Automation.AutomationProperties.SetName(editor, label);
+
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -197,9 +202,8 @@ internal sealed class SettingsCardView
         var stack = new StackPanel();
         stack.Children.Add(grid);
 
-        var errorRow = new StackPanel
+        var errorRow = new DockPanel
         {
-            Orientation = Orientation.Horizontal,
             Visibility = Visibility.Collapsed,
             Margin = new Thickness(0, 4, 0, 0),
         };
@@ -252,6 +256,8 @@ internal sealed class SettingsCardView
         }
 
         Grid.SetColumn(_editor, column);
+        Grid.SetRow(_editor, wide ? 0 : 1);
+        Grid.SetColumnSpan(_editor, wide ? 1 : 2);
         _editor.HorizontalAlignment = wide ? HorizontalAlignment.Right : HorizontalAlignment.Left;
         _editor.Margin = wide ? new Thickness(16, 0, 0, 0) : new Thickness(0, 8, 0, 0);
     }
@@ -281,9 +287,8 @@ internal sealed class SettingsCardView
             words.Children.Add(description);
         }
 
-        var errorRow = new StackPanel
+        var errorRow = new DockPanel
         {
-            Orientation = Orientation.Horizontal,
             Visibility = Visibility.Collapsed,
             Margin = new Thickness(0, 4, 0, 0),
         };

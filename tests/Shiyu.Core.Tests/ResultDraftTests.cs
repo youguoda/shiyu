@@ -44,4 +44,20 @@ public class ResultDraftTests
         Assert.Null(draft.Explanation(rules, "notepad"));
         Assert.Equal("private", draft.Target);
     }
+
+    [Fact]
+    public void Multi_source_explanations_recheck_every_known_app_without_sending_provenance()
+    {
+        var rules = ExclusionPolicy.WithPresets();
+        var draft = new ResultDraft("only this phrase", 5, 4);
+        string?[] sources = [null, "notes", "fixture"];
+        var request = draft.ExplanationFor(rules, sources);
+        Assert.Equal("this", request?.UserContent);
+        Assert.DoesNotContain("fixture", request!.SystemPrompt);
+        rules.Add(ExclusionRule.ForSourceApp("fixture"));
+        Assert.Null(draft.ExplanationFor(rules, sources));
+        Assert.Equal("this", draft.Target);
+        Assert.Null(draft.ExplanationFor(rules, ["notes", "KeePassXC"]));
+        Assert.Null(new ResultDraft("a  b", 1, 2).ExplanationFor(rules, []));
+    }
 }

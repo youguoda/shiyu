@@ -1,0 +1,132 @@
+name: Nightly performance
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 18 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shiyu-nightly-perf-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  perf:
+    # One sample includes an hour of idle time on a Windows runner. Opt in
+    # explicitly before paying for scheduled runs. Never run on pull requests.
+    if: github.event_name == 'workflow_dispatch' || vars.SHIYU_NIGHTLY_PERF == '1'
+    runs-on: windows-2025
+    timeout-minutes: 100
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build src/Shiyu.App/Shiyu.App.csproj -c Debug
+
+      - name: Identify the runner class and check for an interactive shell
+        id: desktop
+        shell: powershell
+        run: |
+          $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+          $shell = Get-Process explorer -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
+          if (!$session -or ![Environment]::UserInteractive -or !$shell) {
+            throw 'SKIP(no-interactive-desktop): cannot verify WPF on this runner'
+          }
+          Add-Type -AssemblyName System.Windows.Forms
+          [Windows.Forms.Application]::EnableVisualStyles()
+          $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $graphics = [Drawing.Graphics]::FromHwnd([IntPtr]::Zero)
+          try { $dpi = $graphics.DpiX } finally { $graphics.Dispose() }
+          $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+          $profile = "$env:ImageOS/$cpu/$env:NUMBER_OF_PROCESSORS/$screen/$dpi/$(dotnet --version)"
+          $hash = [Security.Cryptography.SHA256]::Create()
+          try { $key = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($profile))).Replace('-','') }
+          finally { $hash.Dispose() }
+          Write-Host $profile
+          "PERF_TAG=win2025-$($key.Substring(0,16))" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - uses: actions/cache/restore@v4
+        with:
+          path: perf/history
+          key: perf-v1-${{ env.PERF_TAG }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            perf-v1-${{ env.PERF_TAG }}-
+
+      - name: Measure serially with synthetic data and local input
+        id: measure
+        shell: powershell
+        run: |
+          $out = Join-Path $PWD "perf/history/$([DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss'))-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.metrics.jsonl"
+          $options = @{ MetricsFile = $out; EnvironmentTag = $env:PERF_TAG }
+          $errors = @()
+          foreach ($name in 'cold-summon','hot-summon','capture-to-panel','stream-jank','preview-zoom-perf','memory') {
+            try {
+              switch ($name) {
+                'cold-summon' { & ./tools/probes/measure-cold-summon.ps1 @options }
+                'hot-summon' { & ./tools/probes/measure-hot-summon.ps1 @options -LocalFocus }
+                'capture-to-panel' { & ./tools/probes/measure-capture-to-panel.ps1 @options }
+                'stream-jank' {
+                  $checks = @(& ./tools/probes/probe-stream-jank.ps1 @options)
+                  if ($checks.Count -ne 4 -or @($checks | Where-Object Status -ne PASS).Count) { throw 'stream checks failed' }
+                }
+                'preview-zoom-perf' {
+                  $checks = @(& ./tools/probes/probe-preview-zoom-perf.ps1 @options -LocalInput)
+                  if ($checks.Count -ne 19 -or @($checks | Where-Object Status -ne PASS).Count) { throw 'preview checks failed' }
+                }
+                'memory' { & ./tools/probes/measure-memory.ps1 @options -Minutes 60 }
+              }
+            } catch {
+              $errors += "${name}: $($_.Exception.Message)"
+              Write-Warning $errors[-1]
+            }
+          }
+          # Four cold endpoints, two hot modes, selection, six stream,
+          # sixteen wheel and one idle observation. Never reuse an old file.
+          if (!(Test-Path $out) -or @(Get-Content -LiteralPath $out).Count -ne 30) { throw 'incomplete performance series' }
+          if ($errors.Count) { throw ($errors -join '; ') }
+
+      - name: Plot and gate the last 30 observations per profile
+        id: trend
+        if: always() && (steps.measure.outcome == 'success' || steps.measure.outcome == 'failure')
+        shell: powershell
+        run: |
+          $history = @(Get-ChildItem perf/history -Filter '*.metrics.jsonl' -File | Sort-Object Name -Descending)
+          $history | Select-Object -Skip 30 | Remove-Item
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/benchmarks/trend.ps1 -Path perf/history -Html perf/trend.html
+          if ($LASTEXITCODE -in 0,1 -and (Test-Path perf/trend.html)) {
+            'valid=true' | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+          exit $LASTEXITCODE
+
+      # Keep observed regressions even when the budget gate fails.
+      - uses: actions/cache/save@v4
+        if: always() && steps.trend.outputs.valid == 'true'
+        with:
+          path: perf/history
+          key: perf-v1-${{ env.PERF_TAG }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/upload-artifact@v4
+        if: always() && (steps.measure.outcome == 'success' || steps.measure.outcome == 'failure')
+        with:
+          name: performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            perf/history/*.metrics.jsonl
+            perf/trend.html
+          if-no-files-found: error
+          retention-days: 90
+
+      # Separate from performance gates. No system hotkeys, external clipboard
+      # or process handoff. Only the final step boots disposable Debug copies.
+      - name: Shortcut consistency, local lookup, pinned previews and update cancellation
+        if: always() && !cancelled() && steps.desktop.outcome == 'success'
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/run-all.ps1 -SkipCoexistence -Strict -Name "shortcuts,expressions,update-flow,preview-workbench-local"
+      - name: Signed fixture, locked-file rollback and isolated process restart
+        if: always() && !cancelled() && steps.desktop.outcome == 'success'
+        run: dotnet run --file tools/installer/verify-handoff.cs

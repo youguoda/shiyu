@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace Shiyu.Core;
@@ -12,83 +13,76 @@ namespace Shiyu.Core;
 /// </summary>
 public static class ClipboardHtml
 {
-    private const string Prologue = """
-        Version:0.9
-        StartHTML:{0:0000000000}
-        EndHTML:{1:0000000000}
-        StartFragment:{2:0000000000}
-        EndFragment:{3:0000000000}
-
-        """;
+    private const string Prologue = "Version:0.9\r\nStartHTML:{0:D10}\r\nEndHTML:{1:D10}\r\n"
+        + "StartFragment:{2:D10}\r\nEndFragment:{3:D10}\r\n";
+    private const string Before = "<html><body>\r\n<!--StartFragment-->";
+    private const string After = "<!--EndFragment-->\r\n</body></html>";
+    private static readonly int HeaderBytes = string.Format(CultureInfo.InvariantCulture, Prologue, 0, 0, 0, 0).Length;
 
     /// <summary>
     /// The fragment inside a CF_HTML payload, or the whole payload when no
-    /// header names one. Offsets are byte offsets; the prologue is ASCII, so
-    /// Latin-1 math on the decoded string matches the bytes exactly.
+    /// header names one. Inspect only header lines, not offset-like strings
+    /// in the actual markup. A SourceURL can itself contain multibyte text.
     /// </summary>
     public static string ExtractFragment(byte[] payload)
     {
-        var latin = Encoding.Latin1.GetString(payload);
-
-        var startFragment = Offset(latin, "StartFragment:");
-        var endFragment = Offset(latin, "EndFragment:");
-
-        if (startFragment is { } start && endFragment is { } end && start < end && end <= payload.Length)
-        {
-            return Encoding.UTF8.GetString(payload, start, end - start);
-        }
-
-        // No honest fragment to take: UTF-8 decode the lot and let the caller
-        // treat it as the content.
-        return Encoding.UTF8.GetString(payload).TrimEnd('\0');
+        return TryRange(payload, out var start, out var end)
+            ? Encoding.UTF8.GetString(payload, start, end - start)
+            : Encoding.UTF8.GetString(payload).TrimEnd('\0');
     }
 
     /// <summary>Builds a CF_HTML payload around a fragment, offsets honest by construction.</summary>
     public static string WrapFragment(string fragment)
     {
-        // The markers must be inside the fragment range so consumers that
-        // honour them agree with consumers that honour the offsets.
-        var body = $"<html><body>\r\n<!--StartFragment-->{fragment}<!--EndFragment-->\r\n</body></html>";
-
-        var headerLength = Encoding.Latin1.GetByteCount(string.Format(
-            Prologue, 0, 0, 0, 0));
-
-        var startHtml = headerLength;
-        var endHtml = startHtml + Encoding.Latin1.GetByteCount(body);
-
-        // Fragment offsets land on byte positions within the UTF-8 encoding
-        // of the body; Latin-1 lengths for the ASCII markers, UTF-8 for the
-        // content between them.
-        var before = headerLength
-            + Encoding.UTF8.GetByteCount("<html><body>\r\n<!--StartFragment-->");
-        var after = headerLength + Encoding.UTF8.GetByteCount(
-            "<html><body>\r\n<!--StartFragment-->" + fragment);
-
-        var header = string.Format(
-            Prologue, startHtml, endHtml, before, after);
-
-        return header + body;
+        // The wrapper is ASCII; all four offsets count UTF-8 bytes, excluding
+        // the terminating NUL added by the platform writer.
+        var start = HeaderBytes + Before.Length;
+        var end = start + Encoding.UTF8.GetByteCount(fragment);
+        var header = string.Format(CultureInfo.InvariantCulture, Prologue, HeaderBytes, end + After.Length, start, end);
+        return string.Concat(header, Before, fragment, After);
     }
 
-    private static int? Offset(string latin, string marker)
+    private static bool TryRange(ReadOnlySpan<byte> bytes, out int start, out int end)
     {
-        var at = latin.IndexOf(marker, StringComparison.Ordinal);
-        if (at < 0)
+        start = end = -1;
+        var offset = bytes.StartsWith(Encoding.UTF8.Preamble) ? Encoding.UTF8.Preamble.Length : 0;
+        var html = -1;
+        while (offset < bytes.Length && (html < 0 || offset < html))
         {
-            return null;
-        }
-
-        var digits = new StringBuilder();
-        for (var i = at + marker.Length; i < latin.Length && digits.Length < 10; i++)
-        {
-            if (!char.IsDigit(latin[i]))
+            var rest = bytes[offset..];
+            var length = rest.IndexOfAny((byte)'\r', (byte)'\n');
+            if (length < 0) break;
+            var line = rest[..length];
+            var colon = line.IndexOf((byte)':');
+            if (colon <= 0) break;
+            var field = line[..colon];
+            var value = line[(colon + 1)..].Trim((byte)' ');
+            if (field.SequenceEqual("StartFragment"u8))
             {
-                break;
+                if (start >= 0 || !Offset(value, out start)) return false;
             }
-
-            digits.Append(latin[i]);
+            else if (field.SequenceEqual("EndFragment"u8))
+            {
+                if (end >= 0 || !Offset(value, out end)) return false;
+            }
+            else if (field.SequenceEqual("StartHTML"u8))
+            {
+                if (!value.SequenceEqual("-1"u8) && !Offset(value, out html)) return false;
+            }
+            else if (!field.SequenceEqual("Version"u8) && !field.SequenceEqual("EndHTML"u8)
+                && !field.SequenceEqual("SourceURL"u8) && !field.SequenceEqual("StartSelection"u8)
+                && !field.SequenceEqual("EndSelection"u8)) break;
+            offset += length + (rest[length..].StartsWith("\r\n"u8) ? 2 : 1);
         }
 
-        return digits.Length > 0 && int.TryParse(digits.ToString(), out var value) ? value : null;
+        return start >= Math.Max(offset, html) && end >= start && end <= bytes.Length
+            && Boundary(bytes, start) && Boundary(bytes, end);
     }
+
+    private static bool Offset(ReadOnlySpan<byte> value, out int offset)
+        => int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out offset)
+            && value.Length <= 10 && !value.ContainsAnyExceptInRange((byte)'0', (byte)'9');
+
+    private static bool Boundary(ReadOnlySpan<byte> bytes, int at)
+        => at == bytes.Length || (bytes[at] & 0xc0) != 0x80;
 }

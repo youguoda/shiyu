@@ -9,6 +9,40 @@ namespace Shiyu.Core.Tests;
 /// </summary>
 public class SettingsSearchTests
 {
+    [Theory]
+    [InlineData("重看教学", "about.onboarding")]
+    [InlineData("字太小", "look.content-size")]
+    [InlineData("历史存在哪", "store.directory")]
+    [InlineData("不记录截图", "record.images")]
+    [InlineData("排除某个应用", "exclusions")]
+    [InlineData("不自动复制", "translate.auto-copy")]
+    [InlineData("清空翻译记录", "translate.log-clear")]
+    [InlineData("翻译很慢", "service.preset")]
+    [InlineData("腾讯超时", "service.free-status")]
+    [InlineData("免费翻译失败", "service.free-status")]
+    [InlineData("免费引擎 限流", "service.free-status")]
+    [InlineData("译文不完整", "service.free-status")]
+    [InlineData("API Key", "service.api-key")]
+    [InlineData("换模型", "service.model")]
+    [InlineData("窄条不消失", "bar.pinned")]
+    [InlineData("拖到顶部", "bar.edge-dock")]
+    [InlineData("关闭提示音", "action.sound")]
+    [InlineData("Win+V", "winv.takeover")]
+    [InlineData("快捷键冲突", "hotkey.quickbar")]
+    [InlineData("翻译剪贴板", "hotkey.clipboard")]
+    [InlineData("反向输入", "hotkey.reverse")]
+    [InlineData("检查更新", "about.update-check")]
+    public void A_task_or_exact_label_wins_before_the_result_limit(string query, string expected)
+        => Assert.Equal(expected, SettingsSearch.Find(query).FirstOrDefault()?.Item.Id);
+
+    [Fact]
+    public void Exact_setting_names_beat_earlier_mentions_in_hints_and_keep_a_stable_order()
+    {
+        foreach (var item in SettingsSchema.Tree.SelectMany(p => p.Sections).SelectMany(s => s.Items))
+            Assert.Equal(item.Label, SettingsSearch.Find(item.Label).FirstOrDefault()?.Item.Label);
+        Assert.Equal(SettingsSearch.Find("翻译"), SettingsSearch.Find(" 翻译  翻译 "));
+    }
+
     [Fact]
     public void Searching_the_users_words_finds_the_retention_setting()
     {

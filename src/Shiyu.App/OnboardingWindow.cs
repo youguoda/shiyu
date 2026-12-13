@@ -10,39 +10,32 @@ using Shiyu.Core;
 namespace Shiyu.App;
 
 /// <summary>
-/// 首用引导（§5.3 五屏重做，票 25）：欢迎 → 记录与隐私 → 呼出 → 翻译 →
-/// 试一试。不再是"第一屏就问快捷键"的功能巡礼——先告诉用户这是什么、承诺
-/// 什么，再问只有用户知道答案的几件事，最后陪他真的呼出一次窄条。
-///
-/// 规则（§5.3）：每一步离开时即生效（store 单字段增量写，不是最后统一
-/// 落盘）；关闭和跳过都记 <see cref="AppSettings.OnboardingCompleted"/>；
-/// Enter 下一步、Alt+← 上一步、Esc 跳过；练习不是关卡，完成始终可点。
-/// 规格 560×自适应（上限 600），系统窗框 + Mica（票 19 spike 配方，与设置
-/// 窗同一副）。
+/// 首屏直接练习。首启时才可按需打开配置，显式保存后回到练习。
+/// 重看仅提供本地练习和离线示例，不创建配置表单或写入完成标记。
 /// </summary>
-internal sealed class OnboardingWindow : Window
+internal sealed partial class OnboardingWindow : Window
 {
     private readonly SettingsStore _store;
 
-    /// <summary>开窗时的设置基线：编辑器初值，也是「没改就不写」的对照。</summary>
-    private readonly AppSettings _baseline;
+    private AppSettings _baseline;
 
     /// <summary>真·首启（App 的入口）才用系统语言预选译文语言；重跑引导尊重已存的选择。</summary>
     private readonly bool _firstRun;
 
-    private readonly List<FrameworkElement> _steps = [];
-    private readonly List<Action> _stepCommits = [];
+    private enum Page { Practice, Privacy, Hotkeys, Service, Example }
+    private readonly PracticeView _practice;
     private readonly List<KeyCapRecorder> _recorders = [];
-    private int _step;
+    private Page _page;
+    private TextBlock _destination = null!;
     private bool _finished;
     private bool _completedMarked;
 
     private readonly ScrollViewer _body = new();
     private readonly TextBlock _stepLabel = new();
     private readonly TextBlock _saveError = new();
-    private readonly Button _back = new() { Content = "上一步", Padding = new Thickness(12, 4, 12, 4), Cursor = Cursors.Hand };
-    private readonly Button _next = new() { Content = "下一步", Padding = new Thickness(16, 5, 16, 5), Cursor = Cursors.Hand };
-    private readonly Button _skip = new() { Content = "跳过", Padding = new Thickness(10, 3, 10, 3), Cursor = Cursors.Hand };
+    private readonly Button _back = new() { Content = "返回练习", Padding = new Thickness(12, 4, 12, 4), Cursor = Cursors.Hand };
+    private readonly Button _next = new() { Padding = new Thickness(16, 5, 16, 5), Cursor = Cursors.Hand };
+    private readonly Button _example = new() { Content = "翻译示例", Padding = new Thickness(10, 3, 10, 3), Cursor = Cursors.Hand };
 
     // --- step editors' state ------------------------------------------------------
 
@@ -52,38 +45,33 @@ internal sealed class OnboardingWindow : Window
     private KeyCapRecorder? _quickRecorder;
     private KeyCapRecorder? _captureRecorder;
     private CheckBox? _winVSwitch;
+    private OnboardingHotkeys _summonBaseline;
     private ItemState? _presetState;
     private PasswordBox? _keyBox;
     private ItemState? _languageState;
 
-    // 翻译屏的两张可选卡（票 41、ADR-0013）：免费引擎与自备密钥。预选 ≠ 同意——
-    // 只有向前走完这一屏、或亲手点过免费引擎卡，才会写入 Free（见 OnboardingBackendChoice）。
+    // 预选不算同意，只有明确保存该页才会更改翻译方式。
     private Border? _freeCard;
     private Border? _ownCard;
     private TranslationBackendKind _backendChoice = TranslationBackendKind.OwnKey;
-    private bool _backendPicked;
-    private bool _leavingForward;
+    private bool _savedLanguage;
+    private readonly AppShell? _shell;
 
-    // --- the trial checklist (step 4) ----------------------------------------------
-
-    private FrameworkElement? _trial1;
-    private FrameworkElement? _trial2;
-    private FrameworkElement? _trial3;
-    private AppShell? _shell;
-
-    /// <param name="store">写设置的唯一入口（O-20）：每步离开时增量生效。</param>
-    /// <param name="firstRun">真首启：译文语言预选系统语言；重跑尊重已存值。</param>
-    /// <param name="shell">「试一试」的信号源（复制/呼出/粘贴）；重跑自设置窗时可空。</param>
     public OnboardingWindow(SettingsStore store, bool firstRun = true, AppShell? shell = null)
     {
         _store = store;
         _baseline = store.Current;
+        _summonBaseline = OnboardingHotkeys.From(_baseline);
         _firstRun = firstRun;
         _shell = shell;
+        _practice = new PracticeView(firstRun);
+        _practice.Privacy.Click += (_, _) => Navigate(Page.Privacy);
+        _practice.Hotkeys.Click += (_, _) => Navigate(Page.Hotkeys);
+        _practice.Service.Click += (_, _) => Navigate(Page.Service);
 
-        Title = "欢迎使用拾语";
-        Width = 560;
-        MaxHeight = 600;
+        Title = firstRun ? "欢迎使用拾语" : "拾语 · 重看教学";
+        Width = Math.Min(560, SystemParameters.WorkArea.Width);
+        MaxHeight = Math.Min(620, SystemParameters.WorkArea.Height);
         SizeToContent = SizeToContent.Height;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         ResizeMode = ResizeMode.NoResize;
@@ -101,7 +89,8 @@ internal sealed class OnboardingWindow : Window
             {
                 target.BackgroundColor = Colors.Transparent;
             }
-        };        Backdrop.Attach(this, () => BackdropKind.Mica, applied =>
+        };
+        Backdrop.Attach(this, () => BackdropKind.Mica, applied =>
         {
             if (!applied)
             {
@@ -109,21 +98,27 @@ internal sealed class OnboardingWindow : Window
             }
         });
 
-        BuildSteps();
         BuildChrome();
+        store.Changed += FollowSettings;
+        Closed += (_, _) =>
+        {
+            store.Changed -= FollowSettings;
+            _practice.Dispose();
+        };
 
         // 关闭（X）也是完成：引导绝不该因为它没跑完而再来一次（§5.3）。
         Closing += (_, _) => MarkCompleted();
         PreviewKeyDown += OnWindowKeyDown;
 
-        Show(0);
+        Navigate(Page.Practice);
+        Loaded += (_, _) => _practice.Query.Focus();
     }
 
     // --- chrome ----------------------------------------------------------------------
 
     private void BuildChrome()
     {
-        _body.VerticalScrollBarVisibility = ScrollBarVisibility.Visible;
+        _body.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
         _body.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
         _body.Margin = new Thickness(24, 18, 24, 0);
 
@@ -132,24 +127,25 @@ internal sealed class OnboardingWindow : Window
 
         _saveError.TextWrapping = TextWrapping.Wrap;
         _saveError.Visibility = Visibility.Collapsed;
-        _saveError.Margin = new Thickness(0, 6, 0, 0);
+        _saveError.Margin = new Thickness(24, 0, 24, 12);
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(_saveError, System.Windows.Automation.AutomationLiveSetting.Assertive);
         _saveError.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
         _saveError.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Danger");
 
-        _skip.SetResourceReference(StyleProperty, "FlyoutButton");
-        _skip.ToolTip = "用默认设置直接开始（Esc 同效）";
-        _skip.Click += (_, _) => Skip();
+        _example.SetResourceReference(StyleProperty, "FlyoutButton");
+        _example.ToolTip = "查看固定例句，不联网";
+        _example.Click += (_, _) => Navigate(Page.Example);
 
-        _back.Click += (_, _) => Show(_step - 1);
-        _next.Click += (_, _) => Next();
-        _next.SetResourceReference(Control.BackgroundProperty, "Brush.Accent");
+        _back.Click += (_, _) => Navigate(Page.Practice);
+        _next.Click += (_, _) => ApplyPage();
+        _next.SetResourceReference(Control.BackgroundProperty, "Brush.AccentFill");
         _next.SetResourceReference(Control.ForegroundProperty, "Brush.TextOnAccent");
         _next.BorderThickness = new Thickness(0);
 
         var footer = new DockPanel { Margin = new Thickness(24, 12, 24, 18), LastChildFill = true };
 
         var left = new StackPanel { Orientation = Orientation.Horizontal };
-        left.Children.Add(_skip);
+        left.Children.Add(_example);
         var stepHost = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(10, 0, 0, 0) };
         stepHost.Children.Add(_stepLabel);
         left.Children.Add(stepHost);
@@ -168,67 +164,83 @@ internal sealed class OnboardingWindow : Window
         footerRows.Children.Add(_saveError);
         DockPanel.SetDock(footerRows, Dock.Bottom);
 
-        var root = new DockPanel { LastChildFill = true };
+        var root = new DockPanel { LastChildFill = true, Background = Brushes.Transparent };
         root.Children.Add(footerRows);
         root.Children.Add(_body);
         Content = root;
     }
 
-    private void BuildSteps()
+    private void FollowSettings(AppSettings latest)
     {
-        _steps.Add(WelcomeStep()); _stepCommits.Add(() => { });
-        _steps.Add(PrivacyStep()); _stepCommits.Add(CommitPrivacy);
-        _steps.Add(SummonStep()); _stepCommits.Add(CommitSummon);
-        _steps.Add(TranslateStep()); _stepCommits.Add(CommitTranslate);
-        _steps.Add(TrialStep()); _stepCommits.Add(() => { });
+        _practice.ShowShortcut(_store);
+        if (_page == Page.Hotkeys) FollowHotkeys(latest);
+        if (_page == Page.Example) _destination.Text = OnboardingPractice.TranslationNotice(latest);
     }
 
-    private void Show(int index)
+    private void Navigate(Page page)
     {
-        if (index < 0 || index >= _steps.Count || index == _step && _body.Content is not null)
+        if (!_firstRun && page is not (Page.Practice or Page.Example)) return;
+        foreach (var recorder in _recorders.Where(r => r.IsListening)) recorder.SetValue(recorder.Value);
+        _recorders.Clear();
+        _excludedApps.Clear();
+        if (_page == Page.Service)
         {
-            return;
+            _keyBox?.Clear();
+            _keyBox = null;
+            _freeCard = _ownCard = null;
         }
-
-        // 离开即生效（§5.3）：上一步的答案此刻落盘，不是攒到最后。
-        if (_body.Content is not null)
+        _page = page;
+        _baseline = _store.Current;
+        _summonBaseline = OnboardingHotkeys.From(_baseline);
+        _saveError.Visibility = Visibility.Collapsed;
+        _stepLabel.Text = page switch
         {
-            // 翻译屏要分清"向前走完"与回退（票 41）：免费引擎的预选只在前者写入。
-            _leavingForward = index > _step;
-            _stepCommits[_step]();
-            _leavingForward = false;
+            Page.Privacy => "记录与隐私",
+            Page.Hotkeys => "快捷键",
+            Page.Service => "配置翻译",
+            _ => "",
+        };
+        _back.Visibility = page == Page.Practice ? Visibility.Collapsed : Visibility.Visible;
+        _example.Visibility = page == Page.Practice ? Visibility.Visible : Visibility.Collapsed;
+        _next.Content = page is Page.Practice or Page.Example ? (_firstRun ? "开始使用" : "关闭教学") : "保存并返回";
+        _body.Content = page switch
+        {
+            Page.Privacy => PrivacyStep(),
+            Page.Hotkeys => SummonStep(),
+            Page.Service => TranslateStep(),
+            Page.Example => TranslationExample(),
+            _ => _practice,
+        };
+        FollowSettings(_baseline);
+        _body.ScrollToTop();
+        if (IsLoaded)
+        {
+            if (page == Page.Practice) _practice.Query.Focus();
+            else _back.Focus();
         }
-
-        _step = index;
-        _body.Content = _steps[index];
-        _stepLabel.Text = $"第 {index + 1} 步，共 {_steps.Count} 步";
-        _back.Visibility = index == 0 ? Visibility.Collapsed : Visibility.Visible;
-        _next.Content = index == _steps.Count - 1 ? "完成" : "下一步";
-
-        // 欢迎屏自带「开始 / 跳过，用默认设置」两枚主按钮（§5.3）：脚注里
-        // 再挂一组下一步/跳过就是同一件事问两遍——只留步数标签（Enter 照常
-        // 前进）。
-        var footerButtons = index == 0 ? Visibility.Collapsed : Visibility.Visible;
-        _skip.Visibility = footerButtons;
-        _next.Visibility = footerButtons;
     }
 
-    private void Next()
+    private void ApplyPage()
     {
-        if (_step >= _steps.Count - 1)
+        if (_page is Page.Practice or Page.Example)
         {
             Finish();
             return;
         }
-
-        Show(_step + 1);
-    }
-
-    /// <summary>跳过（按钮或 Esc）：已答的照常生效，剩下的交给默认值。</summary>
-    private void Skip()
-    {
-        _stepCommits[_step]();
-        Finish();
+        if (!_firstRun) return;
+        var saved = _page switch
+        {
+            Page.Privacy => CommitPrivacy(),
+            Page.Hotkeys => CommitSummon(),
+            Page.Service => CommitTranslate(),
+            _ => false,
+        };
+        if (saved)
+        {
+            if (_page == Page.Service) _savedLanguage = true;
+            Navigate(Page.Practice);
+            _stepLabel.Text = "已保存";
+        }
     }
 
     private void Finish()
@@ -241,7 +253,7 @@ internal sealed class OnboardingWindow : Window
     /// <summary>记 OnboardingCompleted；关窗路径（X）也会走到。失败要说人话，不许安静。只试一次。</summary>
     private void MarkCompleted()
     {
-        if (_completedMarked || _baseline.OnboardingCompleted)
+        if (!_firstRun || _completedMarked || _store.Current.OnboardingCompleted)
         {
             return;
         }
@@ -260,24 +272,22 @@ internal sealed class OnboardingWindow : Window
                 ContentDialog.Show(
                     this,
                     "引导没有保存成功",
-                    failure.Message + " 可以关闭本窗继续使用，稍后从 设置 → 关于 重新运行引导即可重试。",
+                    failure.Message + " 本次可以继续使用，下次启动可能再次显示引导。",
                     new ContentDialogButton("知道了", ContentDialogButtonStyle.Accent, IsCancelFocus: true));
             }
             else
             {
-                // 还没到收尾（用户点了 X）：说在同一扇窗的脚注里，不打断关窗。
-                _saveError.Text = failure.Message + " 这次改动没有生效，可以重试。";
-                _saveError.Visibility = Visibility.Visible;
+                _shell?.TellUser(failure.Message + " 下次启动可能再次显示引导。");
             }
         }
     }
 
-    // --- keyboard（§5.3：Enter 下一步，Alt+← 上一步，Esc 跳过） ----------------------
-
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
         // 录制器在听时，Esc 是它的取消，不是跳过。
-        if (_recorders.Any(recorder => recorder.IsListening))
+        if (e.Handled || e.Key == Key.ImeProcessed || _practice.Composing
+            || _recorders.Any(recorder => recorder.IsListening)
+            || Keyboard.FocusedElement is ComboBox { IsDropDownOpen: true })
         {
             return;
         }
@@ -288,121 +298,53 @@ internal sealed class OnboardingWindow : Window
         if (key == Key.Escape)
         {
             e.Handled = true;
-            Skip();
+            if (e.IsRepeat) return;
+            if (_page != Page.Practice) Navigate(Page.Practice);
+            else if (_practice.Query.Text.Length > 0) _practice.Query.Clear();
+            else Finish();
             return;
         }
 
         if (key == Key.Left && (Keyboard.Modifiers & ModifierKeys.Alt) != 0)
         {
             e.Handled = true;
-            Show(_step - 1);
-            return;
+            if (_page != Page.Practice) Navigate(Page.Practice);
         }
-
-        if (key != Key.Enter)
-        {
-            return;
-        }
-
-        // Enter 落在编辑器（密码框、下拉）或按钮上时归它们：默认按钮语义
-        // 不能与"下一步"抢同一枚键。
-        if (FocusManager.GetFocusedElement(this)
-            is TextBox or PasswordBox or ComboBox or Button or CheckBox or ToggleButton)
-        {
-            return;
-        }
-
-        e.Handled = true;
-        Next();
     }
 
-    // --- step 0: 欢迎 ------------------------------------------------------------------
-
-    private FrameworkElement WelcomeStep()
+    private FrameworkElement TranslationExample()
     {
         var panel = new StackPanel();
-
-        // 品牌 48：与任务栏图标同一个标志（大号母版，矢量）。
-        var mark = new Image
-        {
-            Width = 48,
-            Height = 48,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            Margin = new Thickness(0, 4, 0, 12),
-        };
-        mark.SetResourceReference(Image.SourceProperty, "Brand.Mark.Large");
-        panel.Children.Add(mark);
-
-        var title = new TextBlock { Text = "拾语", Margin = new Thickness(0, 0, 0, 4) };
-        title.SetResourceReference(TextElement.FontSizeProperty, "Type.Title");
-        title.FontWeight = FontWeights.SemiBold;
+        var title = new TextBlock { Text = "翻译 · 离线示例", Margin = new Thickness(0, 0, 0, 12) };
+        title.SetResourceReference(TextElement.FontSizeProperty, "Type.Subtitle");
         panel.Children.Add(title);
-
-        var tagline = new TextBlock
+        panel.Children.Add(StepIntro("本页只展示预先写好的译文，不发送文字，不启用翻译服务。"));
+        _destination = StepIntro("");
+        panel.Children.Add(_destination);
+        var answer = new TextBlock
         {
-            Text = "剪贴板历史、划词翻译与悬停动作——一切只在这台电脑上。",
+            Text = "请在周五之前确认会议时间。",
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 0, 0, 14),
+            Margin = new Thickness(0, 8, 0, 0),
+            Visibility = Visibility.Collapsed,
         };
-        tagline.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
-        panel.Children.Add(tagline);
-
-        foreach (var promise in new[]
-                 {
-                     "复制过的内容只存在这台电脑，不上传、不联网。",
-                     "常见密码管理器默认不记录，还可以自己加排除。",
-                     "划词翻译开箱可用——免费引擎无需账号；自备密钥可得到更好的质量与 AI 动作。",
-                 })
+        answer.SetResourceReference(TextElement.FontSizeProperty, "Type.ContentCompact");
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(answer, System.Windows.Automation.AutomationLiveSetting.Polite);
+        var reveal = new Button
         {
-            // DockPanel\uFF0C\u4E0D\u662F\u6A2A\u5411 StackPanel\uFF1A\u540E\u8005\u7ED9\u5B50\u5143\u7D20\u65E0\u9650\u5BBD\uFF0CWrap \u6C38\u8FDC\u4E0D\u4F1A
-            // \u6362\u884C\u2014\u2014\u7B2C\u4E09\u6761\u52A0\u957F\u540E\uFF08\u7968 41\uFF09\u5C31\u5728\u7A97\u53E3\u8FB9\u4E0A\u88AB\u622A\u65AD\u4E86\u3002
-            var row = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
-            var glyph = new TextBlock
-            {
-                Text = "\uE73E",
-                Margin = new Thickness(0, 0, 8, 0),
-                VerticalAlignment = VerticalAlignment.Top,
-            };
-            glyph.SetResourceReference(TextElement.FontFamilyProperty, "Font.Icon");
-            glyph.SetResourceReference(TextElement.FontSizeProperty, "Size.IconS");
-            glyph.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Accent");
-            DockPanel.SetDock(glyph, Dock.Left);
-            row.Children.Add(glyph);
-            var text = new TextBlock { Text = promise, TextWrapping = TextWrapping.Wrap };
-            row.Children.Add(text);
-            panel.Children.Add(row);
-        }
-
-        var buttons = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Margin = new Thickness(0, 16, 0, 4),
+            Content = "查看示例译文", HorizontalAlignment = HorizontalAlignment.Left, Padding = new Thickness(12, 4, 12, 4),
         };
-        var start = new Button
+        reveal.Click += (_, _) =>
         {
-            Content = "开始",
-            Padding = new Thickness(20, 6, 20, 6),
-            Cursor = Cursors.Hand,
+            var show = answer.Visibility != Visibility.Visible;
+            answer.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+            reveal.Content = show ? "收起示例译文" : "查看示例译文";
         };
-        start.SetResourceReference(Control.BackgroundProperty, "Brush.Accent");
-        start.SetResourceReference(Control.ForegroundProperty, "Brush.TextOnAccent");
-        start.BorderThickness = new Thickness(0);
-        start.Click += (_, _) => Show(1);
-        buttons.Children.Add(start);
-
-        var skipDefaults = new Button
-        {
-            Content = "跳过，用默认设置",
-            Padding = new Thickness(12, 6, 12, 6),
-            Margin = new Thickness(10, 0, 0, 0),
-            Cursor = Cursors.Hand,
-            ToolTip = "默认设置已完全可用（Esc 同效）",
-        };
-        skipDefaults.SetResourceReference(StyleProperty, "FlyoutButton");
-        skipDefaults.Click += (_, _) => Skip();
-        buttons.Children.Add(skipDefaults);
-        panel.Children.Add(buttons);
-
+        var demo = new StackPanel();
+        demo.Children.Add(reveal);
+        demo.Children.Add(answer);
+        panel.Children.Add(Card("原文", "Please confirm the meeting time before Friday.", demo));
+        panel.Children.Add(StepIntro("日常使用：复制文字，右键拾语托盘图标，选择「翻译剪贴板」。如需更改翻译方式，请前往设置。"));
         return panel;
     }
 
@@ -411,10 +353,10 @@ internal sealed class OnboardingWindow : Window
     private FrameworkElement PrivacyStep()
     {
         var panel = new StackPanel();
-        panel.Children.Add(StepIntro("记录什么由你定。文本是拾语成立的前提，始终记录；其余两样是开关。"));
+        panel.Children.Add(StepIntro("记录保存在本机。暂停记录或命中排除规则时，不会新增剪贴板历史。"));
 
         // 只读行：文本 · 始终记录（§5.3——不再把"不记录什么"排在前面）。
-        var readOnly = new TextBlock { Text = "始终记录", VerticalAlignment = VerticalAlignment.Center };
+        var readOnly = new TextBlock { Text = "默认记录", VerticalAlignment = VerticalAlignment.Center };
         readOnly.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
         panel.Children.Add(Row("文本", readOnly));
 
@@ -456,11 +398,11 @@ internal sealed class OnboardingWindow : Window
         panel.Children.Add(presetHost);
 
         // 只列检测到的正在运行候选（§5.3）——不猜用户装了什么。
-        var candidates = RunningCandidates(presets);
+        var candidates = _shell?.IsProbe == true ? [] : RunningCandidates(presets);
         var pickHost = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
         if (candidates.Count == 0)
         {
-            var none = new TextBlock { Text = "没有检测到正在运行的密码管理器——需要的话手动添加。" };
+            var none = new TextBlock { Text = "如有其他应用需要排除，可手动添加。", TextWrapping = TextWrapping.Wrap };
             none.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
             none.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
             pickHost.Children.Add(none);
@@ -492,6 +434,7 @@ internal sealed class OnboardingWindow : Window
         var add = new Button { Content = "＋ 添加应用…", Padding = new Thickness(10, 3, 10, 3), Cursor = Cursors.Hand };
         add.SetResourceReference(StyleProperty, "FlyoutButton");
         var manual = new TextBox { Width = 180, Visibility = Visibility.Collapsed, Padding = new Thickness(6, 3, 6, 3) };
+        System.Windows.Automation.AutomationProperties.SetName(manual, "排除的应用名称");
         manual.SetResourceReference(TextBox.BackgroundProperty, "Brush.SurfaceInput");
         var join = new Button { Content = "加入", Padding = new Thickness(10, 3, 10, 3), Margin = new Thickness(6, 0, 0, 0), Visibility = Visibility.Collapsed, Cursor = Cursors.Hand };
         join.SetResourceReference(StyleProperty, "FlyoutButton");
@@ -507,7 +450,7 @@ internal sealed class OnboardingWindow : Window
             var name = manual.Text.Trim();
             if (name.Length > 0)
             {
-                _excludedApps.Add(name);
+                if (_excludedApps.Add(name)) pickHost.Children.Add(Chip(name));
                 manual.Clear();
             }
         }
@@ -531,6 +474,7 @@ internal sealed class OnboardingWindow : Window
         var footnote = new TextBlock
         {
             Text = "勾选与手填的名字都写进排除规则，随时在 设置 → 记录与隐私 修改。",
+            TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 10, 0, 0),
         };
         footnote.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
@@ -539,13 +483,15 @@ internal sealed class OnboardingWindow : Window
         return panel;
     }
 
-    private void CommitPrivacy()
+    private bool CommitPrivacy()
     {
-        // 单字段增量写（O-20）：在最新设置上只动这一步真正改过的东西。
-        TryUpdate(latest => latest with
+        var images = _recordImages?.IsChecked == true;
+        var files = _recordFiles?.IsChecked == true;
+        if (images == _baseline.RecordImages && files == _baseline.RecordFiles && _excludedApps.Count == 0) return true;
+        return TryUpdate(latest => latest with
         {
-            RecordImages = _recordImages?.IsChecked == true,
-            RecordFiles = _recordFiles?.IsChecked == true,
+            RecordImages = images == _baseline.RecordImages ? latest.RecordImages : images,
+            RecordFiles = files == _baseline.RecordFiles ? latest.RecordFiles : files,
             ExclusionRules = MergeExclusions(latest),
         });
     }
@@ -577,15 +523,12 @@ internal sealed class OnboardingWindow : Window
         // 报这种冲突。先说清楚，录到常见冲突时再就地点名。
         panel.Children.Add(StepIntro("这些组合键在拾语运行期间归拾语所有，会盖掉其他应用里的同名快捷键；录到常见冲突时会在下面提醒。"));
 
-        // 窄条示意图：静态占位（§5.3）。
-        panel.Children.Add(BarSketch());
-
         // 主卡：快速粘贴 + 也用 Win+V（用户需求 2026-10-10 起窄条唯一的入口，
         // 常驻窄条的键撤掉了）。
         var quickConflict = SettingsWindow.ConflictLine();
         _quickRecorder = NewRecorder(HotkeyAction.QuickBar, _baseline.QuickBarHotkey, quickConflict);
         var quickBody = new StackPanel();
-        quickBody.Children.Add(_quickRecorder.Build());
+        quickBody.Children.Add(_quickRecorder.Build("快速粘贴"));
         quickBody.Children.Add(quickConflict);
         _winVSwitch = new CheckBox { Content = "也用 Win+V 呼出", Cursor = Cursors.Hand, Margin = new Thickness(0, 8, 0, 0) };
         _winVSwitch.SetResourceReference(FrameworkElement.StyleProperty, "ToggleSwitch");
@@ -607,7 +550,7 @@ internal sealed class OnboardingWindow : Window
         var captureConflict = SettingsWindow.ConflictLine();
         _captureRecorder = NewRecorder(HotkeyAction.CaptureSelection, _baseline.CaptureHotkey, captureConflict);
         var captureBody = new StackPanel();
-        captureBody.Children.Add(_captureRecorder.Build());
+        captureBody.Children.Add(_captureRecorder.Build("划词翻译"));
         captureBody.Children.Add(captureConflict);
         panel.Children.Add(Card("划词翻译", "抓取当前选中的文字并翻译", captureBody));
 
@@ -627,7 +570,10 @@ internal sealed class OnboardingWindow : Window
             value => SettingsWindow.ShowConflict(conflict, value),
             combination =>
             {
-                var candidate = HotkeyCandidate(action, combination);
+                var answer = action == HotkeyAction.QuickBar
+                    ? SummonAnswer with { QuickBar = combination }
+                    : SummonAnswer with { Capture = combination };
+                var candidate = answer.ApplyTo(_store.Current, _summonBaseline);
                 var problems = HotkeyPlan.Build(candidate).Problems;
                 return problems.Count == 0 ? null : string.Join(" ", problems);
             });
@@ -635,36 +581,49 @@ internal sealed class OnboardingWindow : Window
         return recorder;
     }
 
-    /// <summary>当前两个录制器的值 + 未编辑的键取现设置，组合出一份可判定的候选方案。</summary>
-    private AppSettings HotkeyCandidate(HotkeyAction action, string combination)
-        => ApplyKey(
-            _store.Current with
-            {
-                QuickBarHotkey = _quickRecorder?.Value ?? string.Empty,
-                CaptureHotkey = _captureRecorder?.Value ?? string.Empty,
-            },
-            action,
-            combination);
+    private OnboardingHotkeys SummonAnswer => new(
+        _quickRecorder?.Value, _captureRecorder?.Value, _winVSwitch?.IsChecked == true);
 
-    private static AppSettings ApplyKey(AppSettings settings, HotkeyAction action, string combination)
-        => action switch
-        {
-            HotkeyAction.QuickBar => settings with { QuickBarHotkey = combination },
-            HotkeyAction.CaptureSelection => settings with { CaptureHotkey = combination },
-            HotkeyAction.ClipboardTranslate => settings with { ClipboardTranslateHotkey = combination },
-            HotkeyAction.Library => settings with { LibraryHotkey = combination },
-            _ => settings,
-        };
-
-    private void CommitSummon()
+    private void FollowHotkeys(AppSettings latest)
     {
-        // 录制时已即时校验过互撞；这里照单落盘，含 Win+V 接管开关。
-        TryUpdate(latest => latest with
+        var baseline = OnboardingHotkeys.From(latest);
+        if (baseline != _summonBaseline)
         {
-            QuickBarHotkey = _quickRecorder?.Value ?? string.Empty,
-            CaptureHotkey = _captureRecorder?.Value ?? string.Empty,
-            TakeOverWinV = _winVSwitch?.IsChecked == true,
-        });
+            var merged = SummonAnswer.ApplyTo(latest, _summonBaseline);
+            _summonBaseline = baseline;
+            ShowSummonAnswer(OnboardingHotkeys.From(merged));
+        }
+    }
+
+    private void ShowSummonAnswer(OnboardingHotkeys answer)
+    {
+        _quickRecorder!.SetValue(answer.QuickBar);
+        _captureRecorder!.SetValue(answer.Capture);
+        _winVSwitch!.IsChecked = answer.TakeOverWinV;
+    }
+
+    private bool CommitSummon()
+    {
+        var answer = SummonAnswer;
+        _saveError.Visibility = Visibility.Collapsed;
+        if (answer == _summonBaseline)
+        {
+            return true;
+        }
+
+        try
+        {
+            _store.Update(latest => answer.ApplyTo(latest, _summonBaseline), AppPaths.SettingsFile);
+            return true;
+        }
+        catch (SettingsSaveException failure)
+        {
+            _summonBaseline = OnboardingHotkeys.From(_store.Current);
+            ShowSummonAnswer(_summonBaseline);
+            _saveError.Text = failure.Message + " 这一步的改动未保存。";
+            _saveError.Visibility = Visibility.Visible;
+            return false;
+        }
     }
 
     // --- step 3: 翻译 ----------------------------------------------------------------
@@ -672,10 +631,11 @@ internal sealed class OnboardingWindow : Window
     private FrameworkElement TranslateStep()
     {
         var panel = new StackPanel();
-        panel.Children.Add(StepIntro("翻译怎么走。免费引擎无需账号和密钥，装好就能翻译；更好的质量与 AI 动作需要自备密钥。"));
+        panel.Children.Add(StepIntro("选择实际翻译的服务，点下方保存按钮后生效。测试连接和测速会发起真实请求。"));
 
         // 译文语言：默认取系统显示语言（§5.3；仅真首启预选，重跑尊重已存值）。
-        var initialLanguage = _firstRun && LanguageOptions.FromSystemUi() is { } system
+        var initialLanguage = !_savedLanguage && _baseline.TargetLanguage == new AppSettings().TargetLanguage
+            && !_baseline.IsTranslationConfigured && LanguageOptions.FromSystemUi() is { } system
             ? system
             : _baseline.TargetLanguage;
 
@@ -715,7 +675,7 @@ internal sealed class OnboardingWindow : Window
                     preset?.DefaultModel ?? _baseline.BackendModel,
                     _keyBox?.Password ?? string.Empty);
             },
-            applyPreset: _ => { });
+            applyPreset: _ => ChooseBackend(TranslationBackendKind.OwnKey));
 
         ownBody.Children.Add(presetRow.Element);
 
@@ -748,7 +708,7 @@ internal sealed class OnboardingWindow : Window
 
         var privacy = new TextBlock
         {
-            Text = "只有被翻译的文本会离开这台电脑；剪贴板历史始终只在本机。",
+            Text = "实际翻译和 AI 操作会将你指定的内容发给相应服务。翻译示例始终只在本地展示。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 10, 0, 0),
         };
@@ -778,28 +738,26 @@ internal sealed class OnboardingWindow : Window
             card.Focusable = true;
             System.Windows.Automation.AutomationProperties.SetName(card, name);
             card.Cursor = Cursors.Hand;
-            card.PreviewMouseLeftButtonDown += (_, _) => ChooseBackend(kind, picked: true);
+            card.PreviewMouseLeftButtonDown += (_, _) => ChooseBackend(kind);
             card.KeyDown += (_, e) =>
             {
-                // 卡本身有焦点时，空格就是"选它"（Enter 留给「下一步」）。
-                if (e.Key == Key.Space && ReferenceEquals(e.OriginalSource, card))
+                if (e.Key is Key.Space or Key.Enter && ReferenceEquals(e.OriginalSource, card))
                 {
-                    ChooseBackend(kind, picked: true);
+                    ChooseBackend(kind);
                     e.Handled = true;
                 }
             };
         }
 
-        _keyBox!.PasswordChanged += (_, _) => ChooseBackend(TranslationBackendKind.OwnKey, picked: true);
+        _keyBox!.PasswordChanged += (_, _) => ChooseBackend(TranslationBackendKind.OwnKey);
 
-        ChooseBackend(OnboardingBackendChoice.Preselect(_baseline, _firstRun), picked: false);
+        ChooseBackend(OnboardingBackendChoice.Preselect(_baseline, _firstRun));
     }
 
-    /// <summary><paramref name="picked"/> 为 false 是预选（打开屏幕时），不算用户同意。</summary>
-    private void ChooseBackend(TranslationBackendKind kind, bool picked)
+    private void ChooseBackend(TranslationBackendKind kind)
     {
         _backendChoice = kind;
-        _backendPicked |= picked;
+        _next.Content = kind == TranslationBackendKind.Free ? "保存免费引擎" : "保存自备密钥设置";
 
         if (_freeCard is not null && _ownCard is not null)
         {
@@ -808,23 +766,24 @@ internal sealed class OnboardingWindow : Window
         }
     }
 
-    private void CommitTranslate()
+    private bool CommitTranslate()
     {
-        // 票 41：选中的是免费引擎卡——用户没在自备密钥那张卡里作答，那一组（预设、地址、模型、
-        // 密钥）原样不动，只落译文语言；翻译方式只在"向前走完这一屏"或"亲手点了它"时写入
-        // Free，跳过与回退时预选不算同意（ADR-0013 决策 4：选「跳过，用默认设置」的仍是自备密钥）。
+        // The app can update settings while the guide is open. Do not apply a
+        // form to a different provider or silently undo a language change.
+        if (!OnboardingBackendChoice.CanApply(_baseline, _store.Current))
+        {
+            _saveError.Text = "翻译配置已在别处更改。请返回练习后重新打开配置。";
+            _saveError.Visibility = Visibility.Visible;
+            return false;
+        }
         if (_backendChoice == TranslationBackendKind.Free)
         {
             var freeLanguage = _languageState?.Text ?? _baseline.TargetLanguage;
-            var kind = OnboardingBackendChoice.KindToWrite(
-                _backendChoice, _backendPicked, completedScreen: _leavingForward);
-
-            TryUpdate(latest => latest with
+            return TryUpdate(latest => latest with
             {
                 TargetLanguage = freeLanguage,
-                TranslationBackend = kind ?? latest.TranslationBackend,
+                TranslationBackend = TranslationBackendKind.Free,
             });
-            return;
         }
 
         var presetId = _presetState?.Text ?? _baseline.BackendPresetId;
@@ -832,7 +791,7 @@ internal sealed class OnboardingWindow : Window
         var typedKey = _keyBox?.Password is { Length: > 0 } key ? key : null;
         var language = _languageState?.Text ?? _baseline.TargetLanguage;
 
-        TryUpdate(latest =>
+        return TryUpdate(latest =>
         {
             var updated = latest with
             {
@@ -847,119 +806,6 @@ internal sealed class OnboardingWindow : Window
             // 不是旧地址。没填就不动已存的那一对：换了服务商，它自然不再被带上。
             return typedKey is null ? updated : updated.WithApiKey(typedKey);
         });
-    }
-
-    // --- step 4: 试一试 ---------------------------------------------------------------
-
-    private FrameworkElement TrialStep()
-    {
-        var panel = new StackPanel();
-        panel.Children.Add(StepIntro("三十秒，把窄条真的用一次——检测到就打勾；练习不是关卡，完成随时可点。"));
-
-        _trial1 = TrialRow("复制任意一段文字");
-        _trial2 = TrialKeyRow("呼出窄条", HotkeyAction.QuickBar);
-        _trial3 = TrialRow("按 Enter 粘贴回来");
-        panel.Children.Add(_trial1);
-        panel.Children.Add(_trial2);
-        panel.Children.Add(_trial3);
-
-        var signals = _shell;
-        if (signals is null)
-        {
-            var note = new TextBlock
-            {
-                Text = "（从设置重跑的引导收不到实时检测——三项请自行确认。）",
-                Margin = new Thickness(0, 8, 0, 0),
-            };
-            note.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
-            note.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextTertiary");
-            panel.Children.Add(note);
-            return panel;
-        }
-
-        // 三个信号（§5.3「检测到即勾」）：复制→库里有新内容；呼出→快速粘贴
-        // 呼出了窄条；粘贴→窄条 Enter/编号键落进原窗口。
-        signals.Store.Changed += OnTrialSignal1;
-        signals.BarSummoned += OnTrialSignal2;
-        signals.BarPasted += OnTrialSignal3;
-        Closed += (_, _) =>
-        {
-            signals.Store.Changed -= OnTrialSignal1;
-            signals.BarSummoned -= OnTrialSignal2;
-            signals.BarPasted -= OnTrialSignal3;
-        };
-
-        return panel;
-    }
-
-    private void OnTrialSignal1() => Tick(_trial1);
-    private void OnTrialSignal2() => Tick(_trial2);
-    private void OnTrialSignal3() => Tick(_trial3);
-
-    /// <summary>打勾要在 UI 线程画（信号可能来自剪贴板线程）。</summary>
-    private void Tick(FrameworkElement? row)
-        => Dispatcher.Invoke(() => PaintTrial(row, done: true));
-
-    private FrameworkElement TrialRow(string text)
-        => TrialHost(new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap });
-
-    /// <summary>带键帽的任务行：② 的组合键从现设置渲染（第 2 步刚录的）。</summary>
-    private FrameworkElement TrialKeyRow(string text, HotkeyAction action)
-    {
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
-        var label = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center };
-        row.Children.Add(label);
-        foreach (var chip in KeyMap.Chips(KeyMap.Combination(action, _store.Current)))
-        {
-            var cap = new ContentControl { Content = chip, VerticalAlignment = VerticalAlignment.Center };
-            cap.SetResourceReference(StyleProperty, "KeyCap");
-            cap.Margin = new Thickness(4, 0, 0, 0);
-            row.Children.Add(cap);
-        }
-
-        return TrialHost(row);
-    }
-
-    /// <summary>一行任务：勾选圈（Tag 记着它，打勾只换这一个）+ 文本。</summary>
-    private static FrameworkElement TrialHost(FrameworkElement content)
-    {
-        var glyph = new TextBlock
-        {
-            Text = "○",
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(0, 0, 8, 0),
-        };
-        glyph.SetResourceReference(TextElement.FontSizeProperty, "Type.Body");
-        glyph.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextTertiary");
-
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 8) };
-        row.Children.Add(glyph);
-        row.Children.Add(content);
-        row.Tag = glyph;
-        return row;
-    }
-
-    private static void PaintTrial(FrameworkElement? row, bool done)
-    {
-        if (row?.Tag is not TextBlock glyph)
-        {
-            return;
-        }
-
-        if (done)
-        {
-            glyph.Text = "\uE73E";
-            glyph.SetResourceReference(TextElement.FontFamilyProperty, "Font.Icon");
-            glyph.SetResourceReference(TextElement.FontSizeProperty, "Size.IconS");
-            glyph.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Accent");
-        }
-        else
-        {
-            glyph.Text = "○";
-            glyph.SetResourceReference(TextElement.FontFamilyProperty, "Font.Ui");
-            glyph.SetResourceReference(TextElement.FontSizeProperty, "Type.Body");
-            glyph.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextTertiary");
-        }
     }
 
     // --- small builders ---------------------------------------------------------------
@@ -1001,6 +847,7 @@ internal sealed class OnboardingWindow : Window
         var box = new CheckBox { IsChecked = initial, Cursor = Cursors.Hand, HorizontalAlignment = HorizontalAlignment.Left };
         box.SetResourceReference(FrameworkElement.StyleProperty, "ToggleSwitch");
         box.ToolTip = hint;
+        System.Windows.Automation.AutomationProperties.SetName(box, hint);
         return box;
     }
 
@@ -1060,56 +907,6 @@ internal sealed class OnboardingWindow : Window
     private static void MarkSelected(Border card, bool selected)
         => card.SetResourceReference(Border.BorderBrushProperty, selected ? "Brush.Accent" : "Brush.Border");
 
-    /// <summary>窄条示意图（§5.3 静态占位）：头部 + 搜索条 + 三张灰卡，一眼认出"就是这个东西"。</summary>
-    private static FrameworkElement BarSketch()
-    {
-        var sketch = new StackPanel { Width = 240 };
-
-        var head = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, 6) };
-        var dot = new Border { Width = 12, Height = 12 };
-        dot.SetResourceReference(BackgroundProperty, "Brush.Accent");
-        dot.SetResourceReference(Border.CornerRadiusProperty, "Radius.Control");
-        head.Children.Add(dot);
-        head.Children.Add(new Border
-        {
-            Height = 12,
-            Width = 120,
-            Margin = new Thickness(8, 0, 0, 0),
-        });
-
-        sketch.Children.Add(head);
-
-        var search = new Border { Height = 18, Margin = new Thickness(0, 0, 0, 6) };
-        search.SetResourceReference(BackgroundProperty, "Brush.SurfaceInput");
-        search.SetResourceReference(Border.BorderBrushProperty, "Brush.Border");
-        search.BorderThickness = new Thickness(1);
-        search.SetResourceReference(Border.CornerRadiusProperty, "Radius.Control");
-        sketch.Children.Add(search);
-
-        foreach (var height in new[] { 34, 26, 30 })
-        {
-            var cardBar = new Border { Height = height, Margin = new Thickness(0, 0, 0, 6) };
-            cardBar.SetResourceReference(BackgroundProperty, "Brush.Surface");
-            cardBar.SetResourceReference(Border.BorderBrushProperty, "Brush.Border");
-            cardBar.BorderThickness = new Thickness(1);
-            cardBar.SetResourceReference(Border.CornerRadiusProperty, "Radius.Control");
-            sketch.Children.Add(cardBar);
-        }
-
-        var host = new Border
-        {
-            Child = sketch,
-            Padding = new Thickness(12),
-            Margin = new Thickness(0, 0, 0, 12),
-            HorizontalAlignment = HorizontalAlignment.Left,
-        };
-        host.SetResourceReference(BackgroundProperty, "Brush.Background");
-        host.SetResourceReference(Border.BorderBrushProperty, "Brush.Divider");
-        host.BorderThickness = new Thickness(1);
-        host.SetResourceReference(Border.CornerRadiusProperty, "Radius.Control");
-        return host;
-    }
-
     /// <summary>正在运行的密码管理器候选：内置清单已有的不算（已覆盖），其余按名字认。</summary>
     private static List<string> RunningCandidates(IReadOnlyCollection<string> presetNames)
     {
@@ -1117,7 +914,10 @@ internal sealed class OnboardingWindow : Window
         var found = new List<string>();
         foreach (var process in Process.GetProcesses())
         {
-            var name = process.ProcessName;
+            using var candidate = process;
+            string name;
+            try { name = candidate.ProcessName; }
+            catch (InvalidOperationException) { continue; } // A process can exit between enumeration and lookup.
             if (name.Length == 0
                 || known.Contains(name)
                 || found.Contains(name, StringComparer.OrdinalIgnoreCase))
@@ -1136,17 +936,18 @@ internal sealed class OnboardingWindow : Window
         return found;
     }
 
-    /// <summary>每步离开时的增量写：失败说在脚注，不抛出 UI 处理器（O-24）。</summary>
-    private void TryUpdate(Func<AppSettings, AppSettings> mutate)
+    private bool TryUpdate(Func<AppSettings, AppSettings> mutate)
     {
         try
         {
             _store.Update(mutate, AppPaths.SettingsFile);
+            return true;
         }
         catch (SettingsSaveException failure)
         {
-            _saveError.Text = failure.Message + " 这一步的改动没有生效，回到这一步改完再走即可。";
+            _saveError.Text = failure.Message + " 这次改动没有生效，可以重试。";
             _saveError.Visibility = Visibility.Visible;
+            return false;
         }
     }
 }

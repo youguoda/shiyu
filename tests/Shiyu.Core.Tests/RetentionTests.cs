@@ -139,6 +139,35 @@ public class RetentionTests
     }
 
     [Fact]
+    public void A_full_page_of_locked_originals_does_not_hide_later_expired_images()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+        var at = Noon.AddDays(-40);
+        var locked = archive.Save([1], at);
+        // Reuse the locked file to exercise a whole page without opening
+        // hundreds of handles. The next sweep can clear all references.
+        store.RunInTransaction(() =>
+        {
+            for (var i = 0; i < 200; i++) store.AppendImage("locked", [9], locked, "test", at);
+        });
+        var next = SaveImage(store, archive, at.AddMinutes(1));
+        var service = new RetentionService(store, archive, new TestClock(Noon));
+        using (new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var result = service.Sweep(TimeSpan.FromDays(30));
+            Assert.Equal(1, result.Removed);
+            Assert.Null(store.Get(next.Id)!.OriginalPath);
+            Assert.Equal(200, store.ImagesWithOriginals().Count);
+        }
+
+        Assert.Equal(200, service.Sweep(TimeSpan.FromDays(30)).Total);
+        Assert.Empty(store.ImagesWithOriginals());
+    }
+
+    [Fact]
     public void An_interrupted_sweep_leaves_no_entry_pointing_at_a_missing_file()
     {
         using var database = new TempDatabase();

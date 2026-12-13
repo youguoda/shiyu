@@ -6,7 +6,8 @@
 # first - it synthesizes and plays at volume 0, so nothing is heard on the machine - then
 # opens the panel on an English sentence and clicks "read aloud". The fake backend answers
 # "[EN] " + the original, which the panel takes for an echo and turns around: the text read
-# aloud is English. The log names the language that was actually read.
+# aloud is English. A second muted window reads a selected Chinese phrase.
+# Both are checked separately, including missing-voice skips.
 #
 # Checks:
 #   - flow:speech-winrt-voice   the voice came from WinRT ("winrt:<name>"), not SAPI - when this
@@ -29,7 +30,7 @@ $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\panel-speech'
 $log = Join-Path $dataDir 'panel-speech.log'
 Remove-Item $log -ErrorAction SilentlyContinue
 
-$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'panel-speech' -ExtraEnv @{ SHIYU_FAKE_BACKEND = '1' }
+$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'panel-speech' -ExtraEnv @{ SHIYU_FAKE_BACKEND = '1'; SHIYU_PROBE_CLIPBOARD = '0' }
 try {
     $deadline = (Get-Date).AddSeconds(60)
     while (-not (Test-Path $log) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
@@ -42,11 +43,12 @@ if (-not (Test-Path $log)) {
     return $script:Checks
 }
 
-$speech = $null
+$runs = @{}
 foreach ($line in Get-Content $log -Encoding UTF8) {
-    if ($line -match '^speech\|(.*)$') {
+    if ($line -match '^(speech|selected)\|(.*)$') {
         $speech = @{}
-        foreach ($pair in $Matches[1].Split('|')) {
+        $runs[$Matches[1]] = $speech
+        foreach ($pair in $Matches[2].Split('|')) {
             $kv = $pair.Split('=', 2)
             if ($kv.Count -eq 2) { $speech[$kv[0]] = $kv[1] }
         }
@@ -63,23 +65,27 @@ try {
     $winRtLanguages = @()
 }
 
-if (-not $speech) {
-    Add-Check 'flow:speech-winrt-voice' 'FAIL' 'no speech line'
-} else {
+foreach ($label in 'speech','selected') {
+    $speech = $runs[$label]
+    $suffix = if ($label -eq 'speech') { '' } else { '-selected' }
+    $expected = if ($label -eq 'speech') { 'English' } else { 'Chinese' }
+    if (-not $speech -or $speech.target -ne $expected) {
+        Add-Check "flow:speech-winrt-voice$suffix" 'FAIL' "missing $label or unexpected target"
+        continue
+    }
     $target = $speech['target']
     $prefix = $prefixes[$target]
     $detail = "voice used: {0} (language read: {1}; WinRT voices here: {2})" -f $speech['voice'], $target, ($winRtLanguages -join ',')
     if ($speech['voice'] -like 'winrt:*') {
-        Add-Check 'flow:speech-winrt-voice' 'PASS' $detail
-    } elseif ($prefix -and $winRtLanguages -notcontains $prefix) {
-        Add-Check 'flow:speech-winrt-voice' 'SKIP' ("no WinRT voice for {0} on this machine - SAPI is the designed fallback; {1}" -f $target, $detail)
+        Add-Check "flow:speech-winrt-voice$suffix" 'PASS' $detail
+    } elseif ($speech['voice'] -like 'sapi:*' -and $prefix -and $winRtLanguages -notcontains $prefix) {
+        Add-Check "flow:speech-winrt-voice$suffix" 'SKIP' ("no WinRT voice for {0} on this machine - SAPI is the designed fallback; {1}" -f $target, $detail)
     } else {
-        Add-Check 'flow:speech-winrt-voice' 'FAIL' $detail
+        Add-Check "flow:speech-winrt-voice$suffix" 'FAIL' $detail
     }
+    $ok = $speech['stopShown'] -eq 'True' -and $speech['backAfter'] -eq 'True'
+    $detail = "button showed stop while speaking {0}, back to read-aloud after {1}" -f $speech['stopShown'], $speech['backAfter']
+    Add-Check "flow:speech-button-stop$suffix" $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 }
-
-$ok = $speech -and $speech['stopShown'] -eq 'True' -and $speech['backAfter'] -eq 'True'
-$detail = if ($speech) { "button showed stop while speaking {0}, back to read-aloud after {1}" -f $speech['stopShown'], $speech['backAfter'] } else { 'no speech line' }
-Add-Check 'flow:speech-button-stop' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
 return $script:Checks

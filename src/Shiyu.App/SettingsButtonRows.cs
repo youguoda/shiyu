@@ -95,14 +95,13 @@ internal static class SettingsButtonRows
     {
         var run = new Button
         {
-            Content = "重新运行引导",
+            Content = "重看教学",
             Padding = new Thickness(10, 3, 10, 3),
             Cursor = Cursors.Hand,
         };
         run.Click += (_, _) =>
         {
-            // 重跑引导（§5.3）：不是首启——译文语言尊重已存值，试一试的
-            // 实时检测经壳接上（shell 为空时引导自己说明退化）。
+            // 重看只练习，不改配置，也不补写首次启动标记。
             var wizard = new OnboardingWindow(store, firstRun: false, shell())
             {
                 Owner = owner,

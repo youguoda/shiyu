@@ -2,7 +2,10 @@
 using System.IO;
 using System.Text;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Threading;
 using Shiyu.Core;
 
@@ -13,6 +16,19 @@ public partial class SettingsWindow
 {
     /// <summary>设置窗此刻停在哪一页（探针 bar-pin：窄条头部的齿轮该落到「窄条」页）。</summary>
     internal static string ProbeCurrentPage => _lastPage;
+
+    // PrintWindow can return only the native title bar. Measure the actual
+    // selected WPF control, not an accent-coloured patch elsewhere in the frame.
+    internal async void ProbeTheme(string directory)
+    {
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        if (!IsVisible || !_rows.TryGetValue("theme", out var row)) return;
+        var chips = Descendants(row).OfType<System.Windows.Controls.Primitives.ToggleButton>()
+            .Where(button => button.IsVisible && button.IsChecked == true).ToArray();
+        if (chips.Length != 1 || Content is not FrameworkElement root) return;
+        App.RenderToPng(root, Path.Combine(directory, "settings-theme.png"));
+        App.RenderToPng(chips[0], Path.Combine(directory, "settings-theme-chip.png"));
+    }
 
     /// <summary>
     /// 探针命令 credentials（用户需求 2026-10-10：记得保存凭据、可以显示、配过哪些服务商、方便切换）。
@@ -149,7 +165,143 @@ public partial class SettingsWindow
             App.RenderToPng(openRoot, openPicture);
         }
 
-        return FormattableString.Invariant($"more|common={common}|folded={folded}|unfolded={unfolded}{Environment.NewLine}");
+        var log = new StringBuilder();
+        log.AppendLine($"more|common={common}|folded={folded}|unfolded={unfolded}");
+        try
+        {
+            var settings = File.ReadAllBytes(AppPaths.SettingsFile);
+            var previous = _store.Current;
+            void Press(Key key) => _searchBox.RaiseEvent(new KeyEventArgs(Keyboard.PrimaryDevice,
+                PresentationSource.FromVisual(this)!, Environment.TickCount, key)
+                { RoutedEvent = Keyboard.PreviewKeyDownEvent });
+            Width = 660;
+            Height = 480;
+            await Settle();
+            var openSearch = Descendants(NavPane).OfType<Button>()
+                .Single(b => b.IsVisible && AutomationProperties.GetName(b) == "搜索设置");
+            // The button is collapsed once the full input is shown. Measure
+            // it before invoking it, and the replacement input afterwards.
+            var canOpen = openSearch.IsEnabled && openSearch.ActualWidth > 0 && openSearch.ActualHeight > 0
+                && openSearch.InputHitTest(new Point(openSearch.ActualWidth / 2, openSearch.ActualHeight / 2)) is not null;
+            openSearch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Settle();
+            var compact = canOpen && !openSearch.IsVisible && _searchBox.IsVisible && _searchBox.ActualWidth > 100;
+            _searchBox.Text = "翻译";
+            await Settle();
+            Width = 648;
+            await Settle();
+            var resized = _searchBox.IsVisible && ResultsHost.IsVisible;
+            void Compose(RoutedEvent kind) => _searchBox.RaiseEvent(new TextCompositionEventArgs(Keyboard.PrimaryDevice,
+                new TextComposition(InputManager.Current, _searchBox, "test")) { RoutedEvent = kind });
+            Compose(TextCompositionManager.PreviewTextInputStartEvent);
+            Press(Key.Enter);
+            Press(Key.Escape);
+            var ime = ResultsHost.IsVisible && _searchBox.Text == "翻译" && _lastPage == "bar";
+            Compose(TextCompositionManager.PreviewTextInputEvent);
+            for (var i = 1; i < _resultRows.Count; i++) Press(Key.Down);
+            await Settle();
+            var last = _resultRows.Last();
+            var top = last.TranslatePoint(default, ResultsHost).Y;
+            var visible = _searchCursor == _resultRows.Count - 1 && _resultRows.Count >= 8
+                && top >= 0 && top + last.ActualHeight <= ResultsHost.ActualHeight;
+            var named = _resultRows.All(row => !string.IsNullOrWhiteSpace(AutomationProperties.GetName(row)));
+            Press(Key.Escape);
+            await Settle();
+            var escape = _searchBox.Text.Length == 0 && !ResultsHost.IsVisible && !_searchBox.IsVisible && openSearch.IsVisible;
+            openSearch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Settle();
+            _searchBox.Text = "missing-setting";
+            Press(Key.Enter);
+            var none = ResultsHost.IsVisible && _resultRows.Count == 0 && _lastPage == "bar";
+            _searchBox.Text = "关闭提示音";
+            await Settle();
+            var exact = _searchHits.FirstOrDefault()?.Item.Id == "action.sound";
+            Press(Key.Enter);
+            await Settle();
+            var sound = _rows["action.sound"];
+            var y = sound.TranslatePoint(default, PageScroller).Y;
+            var opened = sound.IsVisible && !ResultsHost.IsVisible && y >= -1 && y < PageScroller.ActualHeight;
+            openSearch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Settle();
+            _searchBox.Text = "贴边隐藏";
+            await Settle();
+            var parent = !_store.Current.BarPinned && AutomationProperties.GetName(_resultRows.First()).Contains("常驻钉住");
+            Press(Key.Enter);
+            await Settle();
+            parent = parent && _rows["bar.pinned"].IsVisible && !_rows["bar.edge-dock"].IsVisible;
+            var quiet = ReferenceEquals(previous, _store.Current) && settings.SequenceEqual(File.ReadAllBytes(AppPaths.SettingsFile));
+            log.AppendLine($"search|compact={compact}|resized={resized}|ime={ime}|visible={visible}|named={named}|escape={escape}|none={none}|exact={exact}|opened={opened}|parent={parent}|quiet={quiet}");
+        }
+        catch (Exception failure)
+        {
+            // expected: keep unrelated checks running, without writing settings or query text.
+            log.AppendLine($"search|error={failure.GetType().Name}");
+        }
+        try
+        {
+            JumpToItem("exclusions");
+            await Settle();
+            var row = _rows["exclusions"];
+            T Control<T>(string id) where T : FrameworkElement => Descendants(row).OfType<T>()
+                .Single(c => AutomationProperties.GetAutomationId(c) == id);
+            var toggle = Control<ToggleButton>("ExclusionTrial");
+            toggle.IsChecked = true;
+            await Settle();
+            var app = Control<TextBox>("TrialApp");
+            var sample = Control<TextBox>("TrialText");
+            var result = Control<TextBlock>("TrialResult");
+            var run = Control<Button>("TrialCheck");
+            var clear = Control<Button>("TrialClear");
+            var named = new FrameworkElement[] { app, sample, run, clear }
+                .All(c => c.IsVisible && !string.IsNullOrEmpty(AutomationProperties.GetName(c)));
+            // Render before entering any sample. Diagnostics must never persist trial text.
+            App.RenderToPng(row, Path.Combine(DebugOverrides.ProbeDirectory!, "exclusions-empty.png"));
+            var settings = File.ReadAllBytes(AppPaths.SettingsFile);
+            var entries = Shell!.Store.Count();
+            var previous = _store.Current;
+            async Task<bool> Check(string expected)
+            {
+                run.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                for (var i = 0; i < 100 && !run.IsEnabled; i++) await Task.Delay(20);
+                return result.Text.Contains(expected) && !result.Text.Contains("sample-value");
+            }
+
+            app.Text = "KeePassXC";
+            sample.Text = "sample-value";
+            var preset = await Check("内置");
+            app.Text = "editor";
+            var reset = result.Text.Length == 0;
+            var ordinary = await Check("未命中");
+            sample.Text = "fixture-sample-value";
+            var pattern = await Check("第 1 条");
+            clear.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            var cleared = app.Text.Length == 0 && sample.Text.Length == 0 && result.Text.Length == 0
+                && !app.CanUndo && !sample.CanUndo;
+            sample.Text = "fixture-sample-value";
+            run.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            toggle.IsChecked = false;
+            await Settle();
+            var foldedEmpty = sample.Text.Length == 0 && result.Text.Length == 0;
+            toggle.IsChecked = true;
+            app.Text = "sample-value";
+            SelectPage("general");
+            await Settle();
+            var quiet = ReferenceEquals(previous, _store.Current) && Shell.Store.Count() == entries
+                && File.ReadAllBytes(AppPaths.SettingsFile).SequenceEqual(settings);
+            log.AppendLine($"trial|named={named}|preset={preset}|reset={reset}|ordinary={ordinary}|pattern={pattern}|cleared={cleared}|folded={foldedEmpty}|left={app.Text.Length == 0}|quiet={quiet}");
+        }
+        catch (Exception failure)
+        {
+            // expected: preserve the other checks without exposing sample text or settings.
+            log.AppendLine($"trial|error={failure.GetType().Name}");
+        }
+        try { await ProbeSettingsFollow(log); }
+        catch (Exception failure)
+        {
+            // expected: diagnostics never include rule values or user-facing exception text.
+            log.AppendLine($"follow|error={failure.GetType().Name}");
+        }
+        return log.ToString();
     }
 
     /// <summary>「显示 / 收起」钮此刻的字，写成 ASCII 给探针脚本（脚本只认 ASCII）。</summary>

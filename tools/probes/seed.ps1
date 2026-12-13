@@ -33,8 +33,12 @@ foreach ($name in @('Shiyu.Core.dll', 'Microsoft.Data.Sqlite.dll',
     }
 }
 $nativeSqlite = Join-Path $AppBin 'runtimes\win-x64\native\e_sqlite3.dll'
-if (-not (Test-Path $nativeSqlite)) {
-    throw "missing $nativeSqlite"
+if (!(Test-Path -LiteralPath $nativeSqlite -PathType Leaf)) {
+    # RID-specific win-x64 publish puts the native library next to the app.
+    $nativeSqlite = Join-Path $AppBin 'e_sqlite3.dll'
+    if (!(Test-Path -LiteralPath $nativeSqlite -PathType Leaf)) {
+        throw "missing e_sqlite3.dll in win-x64 build or publish layout under $AppBin"
+    }
 }
 
 $target = Get-ShiyuFramework Core

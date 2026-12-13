@@ -35,7 +35,7 @@ public partial class SettingsWindow : Window
     private readonly Action<Window>? _checkForUpdate;
 
     /// <summary>
-    /// 「重新运行引导」要用它接试一试的信号；没有就退化为自查（票 25）。
+    /// 设置页动作运行时使用的应用入口。
     /// 构造后的内部注入——构造器是 public 的，而壳是 internal 的。
     /// </summary>
     internal AppShell? Shell { private get; set; }
@@ -46,7 +46,6 @@ public partial class SettingsWindow : Window
     private readonly Dictionary<string, ItemState> _edited = [];
     private readonly Dictionary<string, FrameworkElement> _rows = [];
     private readonly Dictionary<string, SettingsCardView> _cards = [];
-    private readonly Dictionary<string, TextBox> _numberBoxes = [];
     private readonly Dictionary<string, StackPanel> _pageBodies = [];
     private readonly List<(string PageId, ToggleButton Button, TextBlock Label, TextBlock Glyph)> _nav = [];
 
@@ -60,12 +59,12 @@ public partial class SettingsWindow : Window
 
     /// <summary>每个全局键录制框下面的冲突提示行（评审 2026-10-16 F-04）。</summary>
     private readonly Dictionary<string, TextBlock> _hotkeyConflicts = [];
+    private readonly Dictionary<string, TextBlock> _hotkeyStatus = [];
+    private Action? _cancelHotkeyCapture;
     private readonly Dictionary<string, CheckBox> _toggles = [];
     private readonly Dictionary<string, ToggleButton[]> _segmented = [];
     private readonly Dictionary<string, ComboBox> _choices = [];
 
-    private TextBox? _directoryBox;
-    private TextBlock? _directoryWarning;
     private PasswordBox? _secretBox;
     private CredentialEditor? _credential;
     private SavedProvidersCard? _savedProviders;
@@ -76,6 +75,9 @@ public partial class SettingsWindow : Window
     private TextBlock? _linkValue;
 
     private TextBox _searchBox = new();
+    private readonly Button _compactSearch = new() { ToolTip = "搜索设置（Ctrl+F）", Visibility = Visibility.Collapsed };
+    private bool _searchExpanded;
+    private bool _composingSearch;
     private int _searchCursor;
     private List<SettingsHit> _searchHits = [];
     private readonly List<Button> _resultRows = [];
@@ -132,7 +134,11 @@ public partial class SettingsWindow : Window
         SizeChanged += (_, _) => ReflowNav();
 
         // 按住 Ctrl 时窗口失焦，KeyUp 不会再来：帽在这里收走，否则永远亮着。
-        Deactivated += (_, _) => SetNavKeyHints(false);
+        Deactivated += (_, _) =>
+        {
+            _cancelHotkeyCapture?.Invoke();
+            SetNavKeyHints(false);
+        };
         LostKeyboardFocus += (_, _) => SetNavKeyHints(false);
 
         SelectPage(SettingsSchema.ResolvePage(_lastPage)?.Id ?? "general");
@@ -153,6 +159,11 @@ public partial class SettingsWindow : Window
         System.Windows.Automation.AutomationProperties.SetName(_searchBox, "搜索设置");
         _searchBox.TextChanged += OnSearchChanged;
         _searchBox.PreviewKeyDown += OnSearchKeyDown;
+        TextCompositionManager.AddPreviewTextInputStartHandler(_searchBox, (_, _) => _composingSearch = true);
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(_searchBox, (_, e) =>
+            _composingSearch = e.TextComposition.CompositionText.Length != 0 || e.TextComposition.Text.Length != 0);
+        TextCompositionManager.AddPreviewTextInputHandler(_searchBox, (_, _) => _composingSearch = false);
+        _searchBox.LostKeyboardFocus += (_, _) => _composingSearch = false;
 
         // Ctrl+F 键帽浮在搜索框右缘（§6.3：搜索框带键帽）。
         var hint = new ContentControl
@@ -170,6 +181,18 @@ public partial class SettingsWindow : Window
         searchWrap.Children.Add(hint);
         DockPanel.SetDock(searchWrap, Dock.Top);
         pane.Children.Add(searchWrap);
+
+        var searchIcon = new TextBlock { Text = "\uE721" };
+        searchIcon.SetResourceReference(TextElement.FontFamilyProperty, "Font.Icon");
+        searchIcon.SetResourceReference(TextElement.FontSizeProperty, "Size.IconS");
+        _compactSearch.Content = searchIcon;
+        _compactSearch.SetResourceReference(StyleProperty, "FlyoutButton");
+        _compactSearch.Padding = new Thickness(0);
+        _compactSearch.Margin = searchWrap.Margin;
+        System.Windows.Automation.AutomationProperties.SetName(_compactSearch, "搜索设置");
+        _compactSearch.Click += (_, _) => FocusSearch();
+        DockPanel.SetDock(_compactSearch, Dock.Top);
+        pane.Children.Add(_compactSearch);
 
         var items = new StackPanel();
         foreach (var page in SettingsSchema.Tree.Where(page => page.Id != "about"))
@@ -295,6 +318,7 @@ public partial class SettingsWindow : Window
 
     private void SelectPage(string pageId)
     {
+        if (_searchExpanded || ResultsHost.IsVisible) CloseResults();
         foreach (var (id, button, _, _) in _nav)
         {
             button.IsChecked = id == pageId;
@@ -330,7 +354,7 @@ public partial class SettingsWindow : Window
     /// <summary>宽 &lt; 760 时导航收成 48 宽的图标条：藏文字、留图标与 tooltip。</summary>
     private void ReflowNav()
     {
-        var collapsed = ActualWidth < NavCollapseWidth;
+        var collapsed = ActualWidth < NavCollapseWidth && !_searchExpanded && !ResultsHost.IsVisible;
         NavColumn.Width = new GridLength(collapsed ? NavIcons : NavWide);
 
         foreach (var (_, button, label, glyph) in _nav)
@@ -349,6 +373,7 @@ public partial class SettingsWindow : Window
         {
             wrap.Visibility = collapsed && ActualWidth > 0 ? Visibility.Collapsed : Visibility.Visible;
         }
+        _compactSearch.Visibility = collapsed && ActualWidth > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     // --- building: pages ----------------------------------------------------------
@@ -555,10 +580,43 @@ public partial class SettingsWindow : Window
             },
             choiceEnabled: null);
 
-        _segmented[item.Id] = editor is StackPanel panel
+        _segmented[item.Id] = editor is Panel panel
             ? panel.Children.OfType<ToggleButton>().ToArray()
             : [];
-        return editor;
+        return item.Id == "look.content-size" ? WithContentSample(editor) : editor;
+    }
+
+    private static FrameworkElement WithContentSample(FrameworkElement choices)
+    {
+        static FrameworkElement Line(string id, string label, string text, string token)
+        {
+            var row = new DockPanel { Margin = new Thickness(0, 5, 0, 0) };
+            var caption = new TextBlock { Text = label, Width = 82, VerticalAlignment = VerticalAlignment.Center };
+            caption.SetResourceReference(TextBlock.FontSizeProperty, "Type.Caption");
+            caption.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
+            row.Children.Add(caption);
+            var content = new TextBlock
+            {
+                Text = text, TextWrapping = TextWrapping.Wrap, LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+            };
+            content.SetResourceReference(TextBlock.FontSizeProperty, "Type." + token);
+            content.SetResourceReference(TextBlock.LineHeightProperty, "Line." + token);
+            System.Windows.Automation.AutomationProperties.SetAutomationId(content, id);
+            System.Windows.Automation.AutomationProperties.SetName(content, $"{label}示例：{text}");
+            row.Children.Add(content);
+            return row;
+        }
+
+        // Live resource bindings are shared with the actual reading surfaces.
+        return new StackPanel
+        {
+            Children =
+            {
+                choices,
+                Line("ContentSample", "窄条与译文", "周五 10:30 开会。", "Content"),
+                Line("CompactSample", "反向输入", "Meeting at 10:30 on Friday.", "ContentCompact"),
+            },
+        };
     }
 
     private FrameworkElement ToggleFor(SettingsItem item, ItemState state)
@@ -602,22 +660,26 @@ public partial class SettingsWindow : Window
         };
         state.Text = box.Text;
         _textBoxes[item.Id] = box;
-        _numberBoxes[item.Id] = box;
 
-        box.Committed += (_, _) =>
+        // Keep the draft distinct from the last stored value so a broadcast
+        // from another window cannot replace an edit in progress.
+        box.TextChanged += (_, _) => state.Text = box.Text;
+        box.Submitted += () =>
         {
-            if (!int.TryParse(box.Text.Trim(), out var value)
-                || value < item.Min
-                || value > item.Max)
+            if (state.Following) return;
+            var saved = SettingsBindings.ReadText(item.Id, _store.Current) ?? "";
+            if (!item.TryReadNumber(box.Text, out var value))
             {
+                box.Text = saved;
                 CardOf(item)?.ShowError(
-                    $"{item.Label}需要是 {(int)item.Min} 到 {(int)item.Max} 之间的整数。");
+                    $"{item.Label}需要是 {(int)item.Min} 到 {(int)item.Max} 之间的整数。已恢复上次保存的值。");
                 return;
             }
 
-            CardOf(item)?.ClearError();
-            state.Text = value.ToString();
-            Commit(item, state);
+            var text = value.ToString();
+            if (box.Text != text) box.Text = text;
+            if (text == saved) CardOf(item)?.ClearError();
+            else Commit(item, state);
         };
 
         return box;
@@ -674,7 +736,7 @@ public partial class SettingsWindow : Window
             IsReadOnly = true,
             Cursor = Cursors.Hand,
             VerticalContentAlignment = VerticalAlignment.Center,
-            Focusable = false,
+            Focusable = true,
         };
         InputProps.SetPlaceholder(box, "未设置");
         box.SetResourceReference(BackgroundProperty, "Brush.SurfaceInput");
@@ -706,22 +768,54 @@ public partial class SettingsWindow : Window
         box.PreviewMouseDown += (_, e) =>
         {
             e.Handled = true;
-            CaptureNextCombination(item, state, box);
+            box.Focus();
+            CaptureNextCombination(item, box);
         };
-
-        clear.Click += (_, _) =>
+        box.PreviewKeyDown += (_, e) =>
         {
-            state.Text = string.Empty;
-            box.Text = string.Empty;
-            ShowConflict(conflict, string.Empty);
-            ApplyParentVisibility();
-            Commit(item, state);
+            if (e.Key is not (Key.Enter or Key.Space) || e.IsRepeat || Keyboard.Modifiers != ModifierKeys.None) return;
+            e.Handled = true;
+            CaptureNextCombination(item, box);
         };
+        box.LostKeyboardFocus += (_, _) => _cancelHotkeyCapture?.Invoke();
+        box.ToolTip = "点击或按 Enter 录制组合键，Esc 取消";
+
+        clear.Click += (_, _) => CommitHotkey(item, string.Empty);
 
         var editor = new StackPanel();
         editor.Children.Add(row);
+        var status = ConflictLine();
+        System.Windows.Automation.AutomationProperties.SetLiveSetting(status, System.Windows.Automation.AutomationLiveSetting.Polite);
+        _hotkeyStatus[item.Id] = status;
+        RefreshHotkeyStatus(item.Id);
+        editor.Children.Add(status);
         editor.Children.Add(conflict);
         return editor;
+    }
+
+    private void RefreshHotkeyStatus(string id)
+    {
+        var action = id switch
+        {
+            "hotkey.capture" => HotkeyAction.CaptureSelection,
+            "hotkey.clipboard" => HotkeyAction.ClipboardTranslate,
+            "hotkey.quickbar" => HotkeyAction.QuickBar,
+            "hotkey.library" => HotkeyAction.Library,
+            "hotkey.reverse" => HotkeyAction.ReverseInput,
+            _ => throw new ArgumentOutOfRangeException(nameof(id)),
+        };
+        var status = _store.HotkeyStatusFor(action);
+        var line = _hotkeyStatus[id];
+        line.Text = status switch
+        {
+            HotkeyStatus.Active => "已注册",
+            HotkeyStatus.Unavailable => "未能注册，请更换组合键",
+            HotkeyStatus.Unset => "未设置",
+            _ => "未验证注册状态",
+        };
+        line.SetResourceReference(TextBlock.ForegroundProperty,
+            status == HotkeyStatus.Unavailable ? "Brush.Danger" : "Brush.TextSecondary");
+        line.Visibility = Visibility.Visible;
     }
 
     /// <summary>全局键录制框下面那一行：这个组合在常见应用里另有什么用处。</summary>
@@ -746,36 +840,50 @@ public partial class SettingsWindow : Window
         line.Visibility = warning is null ? Visibility.Collapsed : Visibility.Visible;
     }
 
-    private void CaptureNextCombination(SettingsItem item, ItemState state, TextBox box)
+    private void CommitHotkey(SettingsItem item, string combination)
     {
-        var listening = true;
+        // 录制框、冲突提醒和子项只跟随提交成功的广播。注册或写盘失败时，
+        // 不能留下一个“已编辑”的假值，阻止后续的引导、重置、备份导入刷新它。
+        CardOf(item)?.ClearError();
+        Commit(item, new ItemState { Text = combination });
+    }
+
+    private void CaptureNextCombination(SettingsItem item, TextBox box)
+    {
+        _cancelHotkeyCapture?.Invoke();
+        _cancelHotkeyCapture = Cancel;
         box.SetResourceReference(BorderBrushProperty, "Brush.Accent");
         InputProps.SetPlaceholder(box, "按下组合键…");
+        _hotkeyStatus[item.Id].Text = "请按组合键，Esc 取消";
 
-        // 键盘钩子在窗口层面接一次：焦点不用真给输入框（它是只读的），
-        // 组合键直接落在窗口消息上。
         PreviewKeyDown += OnKey;
+
+        void Cancel()
+        {
+            _cancelHotkeyCapture = null;
+            PreviewKeyDown -= OnKey;
+            box.SetResourceReference(BorderBrushProperty, "Brush.Border");
+            InputProps.SetPlaceholder(box, "未设置");
+            RefreshHotkeyStatus(item.Id);
+        }
 
         void OnKey(object sender, KeyEventArgs e)
         {
-            if (!listening)
+            var key = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (key == Key.Tab)
             {
+                Cancel();
                 return;
             }
-
-            var key = e.Key == Key.System ? e.SystemKey : e.Key;
             if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift
                 or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin or Key.System
-                or Key.Tab)
+                || e.IsRepeat)
             {
                 e.Handled = true;
                 return;
             }
 
-            listening = false;
-            PreviewKeyDown -= OnKey;
-            box.SetResourceReference(BorderBrushProperty, "Brush.Border");
-            InputProps.SetPlaceholder(box, "未设置");
+            Cancel();
             e.Handled = true;
 
             if (key == Key.Escape)
@@ -822,16 +930,7 @@ public partial class SettingsWindow : Window
                 return;
             }
 
-            CardOf(item)?.ClearError();
-            state.Text = combination;
-            box.Text = combination;
-            if (_hotkeyConflicts.TryGetValue(item.Id, out var conflict))
-            {
-                ShowConflict(conflict, combination);
-            }
-
-            ApplyParentVisibility();
-            Commit(item, state);
+            CommitHotkey(item, combination);
         }
     }
 
@@ -944,108 +1043,24 @@ public partial class SettingsWindow : Window
         }
     }
 
-    private FrameworkElement DirectoryFor(SettingsItem item, ItemState state)
+    private TextBlock? _recordingNotice;
+
+    internal void FollowRecording(RecordingDisplay display)
     {
-        var box = new TextBox
-        {
-            Text = SettingsBindings.ReadText(item.Id, _baseline) ?? string.Empty,
-            MinWidth = 200,
-            VerticalContentAlignment = VerticalAlignment.Center,
-        };
-        box.SetResourceReference(BackgroundProperty, "Brush.SurfaceInput");
-        state.Text = box.Text;
-        _textBoxes[item.Id] = box;
-        box.TextChanged += (_, _) =>
-        {
-            state.Text = box.Text;
-            UpdateSyncWarning();
-        };
-
-        var browse = new Button
-        {
-            Content = "浏览…",
-            Padding = new Thickness(10, 3, 10, 3),
-            Cursor = Cursors.Hand,
-        };
-        browse.Click += (_, _) =>
-        {
-            var dialog = new Microsoft.Win32.OpenFolderDialog
-            {
-                Title = "选择拾语存放数据的位置",
-                InitialDirectory = Directory.Exists(box.Text) ? box.Text : AppPaths.DataDirectory,
-            };
-            if (dialog.ShowDialog(this) == true)
-            {
-                box.Text = dialog.FolderName;
-            }
-        };
-
-        // 数据位置保留显式操作（ADR-0012 §15）：这是一次搬迁，不是一次
-        // 输入——点「应用」才走确认与落盘。
-        var apply = new Button
-        {
-            Content = "应用",
-            Padding = new Thickness(12, 3, 12, 3),
-            Margin = new Thickness(6, 0, 0, 0),
-            Cursor = Cursors.Hand,
-        };
-        apply.Click += (_, _) => ApplyDirectory(item, state, box);
-
-        var row = new StackPanel { Orientation = Orientation.Horizontal };
-        row.Children.Add(box);
-        row.Children.Add(browse);
-        row.Children.Add(apply);
-
-        _directoryBox = box;
-        _directoryWarning = new TextBlock
-        {
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 4, 0, 0),
-            FontSize = (double)FindResource("Type.Caption"),
-            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
-            Visibility = Visibility.Collapsed,
-        };
-        _directoryWarning.SetResourceReference(TextBlock.LineHeightProperty, "Line.CaptionMulti");
-        _directoryWarning.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Danger");
-
-        var stack = new StackPanel();
-        stack.Children.Add(row);
-        stack.Children.Add(_directoryWarning);
-        UpdateSyncWarning();
-
-        return stack;
-    }
-
-    /// <summary>应用数据位置：云同步目录先过 ContentDialog（§6.5 可逆但影响大）。</summary>
-    private void ApplyDirectory(SettingsItem item, ItemState state, TextBox box)
-    {
-        var directory = box.Text.Trim();
-        if (CloudSyncedPaths.DetectSyncFolder(directory) is { } synced)
-        {
-            var answer = ContentDialog.Show(
-                this,
-                "更改数据位置",
-                $"「{synced}」会被同步到云端，而历史记录并未加密——放在这里等于把明文的剪贴板内容交给同步服务。",
-                new ContentDialogButton("取消", ContentDialogButtonStyle.Standard, IsCancelFocus: true),
-                new ContentDialogButton("仍然放在这里", ContentDialogButtonStyle.Accent));
-
-            if (answer != 1)
-            {
-                return;
-            }
-        }
-
-        state.Text = directory;
-        Commit(item, state);
-        UpdateSyncWarning();
+        if (_recordingNotice is { } notice)
+            display.Bind(this, notice, activeLabel: SettingsBindings.ReadText("record.text", _store.Current));
     }
 
     private FrameworkElement ReadOnlyFor(SettingsItem item)
-        => new TextBlock
+    {
+        var label = new TextBlock
         {
             Text = SettingsBindings.ReadText(item.Id, _baseline) ?? string.Empty,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        if (item.Id == "record.text") _recordingNotice = label;
+        return label;
+    }
 
     /// <summary>引用卡（§5.1）：只读 + 跳转——同一设置只有一个编辑处。</summary>
     private FrameworkElement LinkFor(SettingsItem item)
@@ -1092,24 +1107,19 @@ public partial class SettingsWindow : Window
         "hotkeys.cheatsheet" => KeyMapCard.Build(),
         "service.preset" => PresetRow(state),
         "service.saved-providers" => SavedProvidersRow(),
-        "service.free-status" => FreeEngineStatusRow.Build(),
+        "service.free-status" => new FreeEngineStatusRow(),
         "store.auto-backup-target" => AutoBackupRow.Build(this, _store, () => Shell, ErrorOn(item)),
-        "exclusions" => ExclusionsRow(item, state),
+        "exclusions" => ExclusionsRow(item),
         "translate.templates" => TemplatesRow(item),
         "translate.log-clear" => TranslationLogRow.Build(this, () => Shell, ErrorOn(item)),
-        "bar.actions" => ActionsListRow(item, state),
+        "bar.actions" => ActionsListRow(item),
         _ => new TextBlock(),
     };
 
-    private FrameworkElement ExclusionsRow(SettingsItem item, ItemState state)
+    private FrameworkElement ExclusionsRow(SettingsItem item)
     {
-        _exclusions = new ExclusionRulesCard(
-            _baseline,
-            text =>
-            {
-                state.Text = text;
-                Commit(item, state);
-            });
+        _exclusions = new ExclusionRulesCard(_baseline, () => _store.Current.BuildExclusionPolicy(),
+            change => CommitCard(item, change));
         return _exclusions.Element;
     }
 
@@ -1122,32 +1132,15 @@ public partial class SettingsWindow : Window
         _templates = new PromptTemplatesCard(
             _baseline,
             () => _store.Current,
-            change =>
-            {
-                try
-                {
-                    _store.Update(change, AppPaths.SettingsFile);
-                    CardOf(item)?.ClearError();
-                    return true;
-                }
-                catch (SettingsSaveException failure)
-                {
-                    CardOf(item)?.ShowError(failure.Message + " 本次改动没有生效，可以重试。");
-                    return false;
-                }
-            });
+            change => CommitCard(item, change));
         return _templates.Element;
     }
 
-    private FrameworkElement ActionsListRow(SettingsItem item, ItemState state)
+    private FrameworkElement ActionsListRow(SettingsItem item)
     {
         _actionsList = new ActionsListCard(
             _baseline,
-            text =>
-            {
-                state.Text = text;
-                Commit(item, state);
-            });
+            ids => CommitCard(item, latest => latest with { BarActions = ids }));
         return _actionsList.Element;
     }
 
@@ -1248,7 +1241,7 @@ public partial class SettingsWindow : Window
             {
                 // 恢复的是现在的默认（评审 2026-10-16 F-04 起是 Win+Alt 组），不是装机时的那一组。
                 var defaults = new AppSettings();
-                var latest = _store.Update(
+                _store.Update(
                     current => current with
                     {
                         CaptureHotkey = defaults.CaptureHotkey,
@@ -1258,11 +1251,7 @@ public partial class SettingsWindow : Window
                         ReverseInputHotkey = defaults.ReverseInputHotkey,
                     },
                     AppPaths.SettingsFile);
-                _baseline = latest;
-                foreach (var (itemId, line) in _hotkeyConflicts)
-                {
-                    ShowConflict(line, SettingsBindings.ReadText(itemId, latest));
-                }
+                CardOf(SettingsSchema.Find("hotkeys.reset")!)?.ClearError();
             }
             catch (SettingsSaveException failure)
             {
@@ -1271,21 +1260,6 @@ public partial class SettingsWindow : Window
             }
         };
         return reset;
-    }
-
-    private void UpdateSyncWarning()
-    {
-        if (_directoryBox is null || _directoryWarning is null)
-        {
-            return;
-        }
-
-        var folder = CloudSyncedPaths.DetectSyncFolder(_directoryBox.Text);
-        _directoryWarning.Visibility = folder is null ? Visibility.Collapsed : Visibility.Visible;
-        _directoryWarning.Text = folder is null
-            ? string.Empty
-            : $"⚠ 这个位置在「{folder}」里，会被同步到云端。历史记录并未加密，"
-              + "放在这里等于把明文的剪贴板内容交给同步服务。";
     }
 
     // --- instant apply (ADR-0012 §15) ---------------------------------------------
@@ -1302,41 +1276,41 @@ public partial class SettingsWindow : Window
     /// </summary>
     private void Commit(SettingsItem item, ItemState state)
     {
+        if (!CommitCard(item, latest => SettingsBindings.Apply(item.Id, latest, state.Text, state.Choice))
+            && item.Control is SettingsControl.Segmented or SettingsControl.Toggle or SettingsControl.Choice)
+            PushValue(item, state, _store.Current);
+    }
+
+    private bool CommitCard(SettingsItem item, Func<AppSettings, AppSettings> change)
+    {
         try
         {
-            _store.Update(
-                latest => SettingsBindings.Apply(item.Id, latest, state.Text, state.Choice),
-                AppPaths.SettingsFile);
+            _store.Update(change, AppPaths.SettingsFile);
+            CardOf(item)?.ClearError();
+            return true;
         }
         catch (SettingsSaveException failure)
         {
             CardOf(item)?.ShowError(failure.Message + " 本次改动没有生效，可以重试。");
+            return false;
         }
     }
 
     private void CommitStartup(ItemState state)
     {
         var wanted = state.Toggle;
-        var ok = StartupRegistration.Set(wanted, Environment.ProcessPath ?? string.Empty);
-        var actual = StartupRegistration.IsEnabled();
+        var ok = StartupPreference.Reconcile(wanted, Environment.ProcessPath, StartupRegistration.IsEnabled(),
+            StartupRegistration.PointsAt, StartupRegistration.Set);
 
-        // Windows 的现状是唯一事实：文件与开关都对齐它；注册失败要说一句。
-        state.Toggle = actual;
-        state.Text = actual ? "1" : "0";
-        if (_toggles.TryGetValue("store.start-with-windows", out var box) && box.IsChecked != actual)
+        // Read the actual state back with events suppressed. A refused
+        // registration must not recursively submit the opposite preference.
+        var item = SettingsSchema.Find("store.start-with-windows")!;
+        PushValue(item, state, _store.Current);
+        if (_store.Current.StartWithWindows != state.Toggle) Commit(item, state);
+        else CardOf(item)?.ClearError();
+        if (!ok || state.Toggle != wanted)
         {
-            box.IsChecked = actual;
-        }
-
-        if (_store.Current.StartWithWindows != actual)
-        {
-            Commit(SettingsSchema.Find("store.start-with-windows")!, state);
-        }
-
-        if (!ok)
-        {
-            CardOf(SettingsSchema.Find("store.start-with-windows")!)
-                ?.ShowError("开机自启没能写入系统，请检查是否有安全软件拦截。");
+            CardOf(item)?.ShowError("开机自启没能写入系统，请检查是否有安全软件拦截。");
         }
     }
 
@@ -1377,6 +1351,7 @@ public partial class SettingsWindow : Window
 
     private void OnWindowKeyDown(object sender, KeyEventArgs e)
     {
+        if (_cancelHotkeyCapture is not null || _composingSearch || e.Key == Key.ImeProcessed) return;
         // 按住 Ctrl：导航项浮出页号键帽（§5.2 L1）。不吞事件——Ctrl 单按
         // 不属于任何动作。
         if (e.Key is Key.LeftCtrl or Key.RightCtrl)
@@ -1388,9 +1363,7 @@ public partial class SettingsWindow : Window
         // Ctrl+F 聚焦搜索（§5.2：搜索的键位跨窗一致）；直接打字也进搜索。
         if (e.Key == Key.F && Keyboard.Modifiers == ModifierKeys.Control)
         {
-            ExpandNav();
-            _searchBox.Focus();
-            _searchBox.SelectAll();
+            FocusSearch();
             e.Handled = true;
             return;
         }
@@ -1420,9 +1393,11 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        if (e.Key == Key.Escape && ResultsHost.Visibility == Visibility.Visible)
+        if (e.Key == Key.Escape && (ResultsHost.Visibility == Visibility.Visible
+            || (_searchExpanded && ActualWidth < NavCollapseWidth && e.OriginalSource == _searchBox)))
         {
             CloseResults();
+            if (_compactSearch.IsVisible) _compactSearch.Focus();
             e.Handled = true;
             return;
         }
@@ -1442,30 +1417,22 @@ public partial class SettingsWindow : Window
     private static bool IsSearchableLetter(Key key)
         => key is >= Key.A and <= Key.Z or >= Key.D0 and <= Key.D9 or >= Key.NumPad0 and <= Key.NumPad9;
 
+    private void FocusSearch()
+    {
+        ExpandNav();
+        _searchBox.Focus();
+        _searchBox.SelectAll();
+    }
+
     private void ExpandNav()
     {
-        if (ActualWidth >= NavCollapseWidth)
-        {
-            return;
-        }
-
-        NavColumn.Width = new GridLength(NavWide);
-        foreach (var (_, _, label, glyph) in _nav)
-        {
-            label.Visibility = Visibility.Visible;
-            glyph.Margin = new Thickness(12, 0, 12, 0);
-            glyph.HorizontalAlignment = HorizontalAlignment.Stretch;
-        }
-
-        if (_searchBox.Parent is FrameworkElement wrap)
-        {
-            wrap.Visibility = Visibility.Visible;
-        }
+        _searchExpanded = true;
+        ReflowNav();
     }
 
     private void OnSearchKeyDown(object sender, KeyEventArgs e)
     {
-        if (ResultsHost.Visibility != Visibility.Visible)
+        if (_composingSearch || ResultsHost.Visibility != Visibility.Visible)
         {
             return;
         }
@@ -1485,15 +1452,14 @@ public partial class SettingsWindow : Window
             case Key.Enter:
                 if (_searchHits.Count > 0)
                 {
-                    var hit = _searchHits[Math.Clamp(_searchCursor, 0, _searchHits.Count - 1)];
-                    JumpTo(hit.Item.Id, SettingsSchema.FindPageOf(hit.Item.Id)!.Id);
+                    var hit = _searchHits[_searchCursor];
+                    JumpTo(hit.Item.Id, hit.PageId);
                     e.Handled = true;
                 }
 
                 break;
 
             case Key.Escape:
-                _searchBox.Clear();
                 CloseResults();
                 e.Handled = true;
                 break;
@@ -1509,6 +1475,7 @@ public partial class SettingsWindow : Window
 
         _searchCursor = Math.Clamp(_searchCursor + delta, 0, _resultRows.Count - 1);
         PaintSearchCursor();
+        _resultRows[_searchCursor].BringIntoView();
     }
 
     private void PaintSearchCursor()
@@ -1527,6 +1494,7 @@ public partial class SettingsWindow : Window
         _resultRows.Clear();
         _searchHits = [];
         _searchCursor = 0;
+        ResultsScroller.ScrollToTop();
 
         if (_searchBox.Text.Trim().Length == 0)
         {
@@ -1534,8 +1502,7 @@ public partial class SettingsWindow : Window
             return;
         }
 
-        // 最多展示 8 行（§6.3）：再多是淹没，不是搜索。
-        _searchHits = SettingsSearch.Find(_searchBox.Text).Take(8).ToList();
+        _searchHits = SettingsSearch.Find(_searchBox.Text).ToList();
         ResultsHost.Visibility = Visibility.Visible;
 
         if (_searchHits.Count == 0)
@@ -1553,11 +1520,16 @@ public partial class SettingsWindow : Window
         foreach (var hit in _searchHits)
         {
             var captured = hit;
+            var location = $"{hit.PageTitle} · {hit.SectionTitle}";
+            if (hit.Item.Parent is { } parentId && SettingsSchema.Find(parentId) is { } parent
+                && _edited.TryGetValue(parentId, out var state) && !ParentOn(parent, state, hit.Item.Id))
+                location += $" · 先设置「{parent.Label}」";
 
             // 面包屑与主标签分层靠令牌色，不乘透明度（票 18/R6）。
             var breadcrumb = new TextBlock
             {
-                Text = $"{hit.PageTitle} · {hit.SectionTitle}",
+                Text = location,
+                TextWrapping = TextWrapping.Wrap,
             };
             breadcrumb.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
             breadcrumb.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
@@ -1577,6 +1549,7 @@ public partial class SettingsWindow : Window
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 Cursor = Cursors.Hand,
             };
+            System.Windows.Automation.AutomationProperties.SetName(button, $"{hit.Item.Label}，{location}");
             button.SetResourceReference(BackgroundProperty, "Brush.Surface");
             button.Click += (_, _) => JumpTo(captured.Item.Id, captured.PageId);
             ResultsList.Children.Add(button);
@@ -1607,7 +1580,10 @@ public partial class SettingsWindow : Window
 
     private void CloseResults()
     {
+        _searchExpanded = false;
+        _searchBox.Clear();
         ResultsHost.Visibility = Visibility.Collapsed;
+        if (ActualWidth > 0 && ActualWidth < NavCollapseWidth) ReflowNav();
     }
 
     /// <summary>
@@ -1637,7 +1613,6 @@ public partial class SettingsWindow : Window
 
     private void JumpTo(string itemId, string pageId)
     {
-        _searchBox.Clear();
         CloseResults();
 
         if (!_rows.TryGetValue(itemId, out var row))
@@ -1677,9 +1652,12 @@ public partial class SettingsWindow : Window
         // The page has to lay out before there is anything to scroll.
         Dispatcher.BeginInvoke(() =>
         {
+            if (!target.IsVisible || _lastPage != pageId) return;
             var top = target.TranslatePoint(new Point(0, 0), (UIElement)PageScroller.Content).Y;
-            var centre = top + target.ActualHeight / 2 - PageScroller.ViewportHeight / 2;
-            PageScroller.ScrollToVerticalOffset(Math.Max(0, centre));
+            // A card taller than the viewport must start at its heading;
+            // centring it hides the shortcut selector above the fold.
+            var inset = Math.Max(0, (PageScroller.ViewportHeight - target.ActualHeight) / 2);
+            PageScroller.ScrollToVerticalOffset(Math.Max(0, top - inset));
 
             Pulse(target);
         }, System.Windows.Threading.DispatcherPriority.Render);
@@ -1708,20 +1686,21 @@ public partial class SettingsWindow : Window
 
         var wash = new Border
         {
-            Background = (Brush)row.FindResource("Brush.Accent"),
             Opacity = 0,
             IsHitTestVisible = false,
         };
+        wash.SetResourceReference(Border.BackgroundProperty, "Brush.Accent");
         // 脉冲底块的圆角跟随行卡片的 Radius.Control（4）。
         wash.SetResourceReference(Border.CornerRadiusProperty, "Radius.Control");
         grid.Children.Add(wash);
 
         void Remove()
         {
+            Motion.Cancel(wash);
             grid.Children.Remove(wash);
         }
 
-        if (!UiAnimation.Allowed())
+        if (!Motion.Allowed)
         {
             wash.Opacity = 0.16;
             var timer = new System.Windows.Threading.DispatcherTimer
@@ -1747,6 +1726,11 @@ public partial class SettingsWindow : Window
             pulse.KeyFrames.Add(new EasingDoubleKeyFrame(peak, KeyTime.FromTimeSpan(TimeSpan.FromSeconds(at))));
         }
 
+        Motion.Track(wash, () =>
+        {
+            wash.BeginAnimation(OpacityProperty, null);
+            Remove();
+        });
         pulse.Completed += (_, _) => Remove();
         wash.BeginAnimation(OpacityProperty, pulse);
     }
@@ -1760,29 +1744,49 @@ public partial class SettingsWindow : Window
     /// </summary>
     private void OnSettingsChanged(AppSettings updated)
     {
+        if (!_baseline.ExclusionRules.SequenceEqual(updated.ExclusionRules)) _exclusions?.Follow(updated);
+        if (!_baseline.BarActions.SequenceEqual(updated.BarActions)) _actionsList?.Follow(updated);
         // 提示词模板卡自己按设置现算（Custom 控件没有通用的跟随）。
         _templates?.Refresh(updated);
 
         foreach (var item in AllItems())
         {
             if (_edited.TryGetValue(item.Id, out var state)
-                && SettingsBindings.IsUnchanged(item.Id, _baseline, state))
+                && (item.Control is SettingsControl.Hotkey or SettingsControl.Link
+                    || SettingsBindings.IsUnchanged(item.Id, _baseline, state)))
             {
                 PushValue(item, state, updated);
             }
         }
 
-        _baseline = updated;
-
         // 凭据可能刚被存下、删掉、导入换掉，服务商也可能刚在「已保存的服务商」里切过（用户需求
         // 2026-10-10）：预设下拉的选中与「✓ 已保存」标记、凭据卡、已保存列表与提示都按新的基线重判。
-        _presetRow?.Follow(updated);
-        _credential?.Refresh();
-        _savedProviders?.Refresh(updated);
+        // 无关的广播（窄条移动、译文语言等）不应中断已确认的测速。
+        var previous = _baseline;
+        _baseline = updated;
+        if (previous.DataDirectoryOverride != updated.DataDirectoryOverride) RefreshDirectory();
+        if (previous.TranslationBackend != updated.TranslationBackend
+            || previous.BackendPresetId != updated.BackendPresetId
+            || previous.Backend != updated.Backend
+            || !previous.SavedProviders.SequenceEqual(updated.SavedProviders))
+        {
+            _presetRow?.Follow(updated);
+            _credential?.Refresh();
+            _savedProviders?.Refresh(updated);
+        }
     }
 
     /// <summary>把一项的最新值推进编辑器状态与控件。凭据除外：它永不回显。</summary>
     private void PushValue(SettingsItem item, ItemState state, AppSettings updated)
+    {
+        // Setting IsChecked or SelectedItem raises the same events as a
+        // user gesture. A store notification or rollback must not save again.
+        state.Following = true;
+        try { PaintStoredValue(item, state, updated); }
+        finally { state.Following = false; }
+    }
+
+    private void PaintStoredValue(SettingsItem item, ItemState state, AppSettings updated)
     {
         switch (item.Control)
         {
@@ -1826,10 +1830,12 @@ public partial class SettingsWindow : Window
                     var display = LanguageOptions.ToDisplay(text);
                     var match = picker.Items.OfType<ComboBoxItem>()
                         .FirstOrDefault(option => (string)option.Content == display);
-                    if (match is not null)
+                    if (match is null)
                     {
-                        picker.SelectedItem = match;
+                        match = new ComboBoxItem { Content = display };
+                        picker.Items.Add(match);
                     }
+                    picker.SelectedItem = match;
                 }
 
                 break;
@@ -1845,9 +1851,11 @@ public partial class SettingsWindow : Window
                 {
                     box.Text = text;
 
-                    if (item.Control == SettingsControl.Directory)
+                    if (item.Control == SettingsControl.Hotkey)
                     {
-                        UpdateSyncWarning();
+                        RefreshHotkeyStatus(item.Id);
+                        ShowConflict(_hotkeyConflicts[item.Id], text);
+                        CardOf(item)?.ClearError();
                     }
                 }
 

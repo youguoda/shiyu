@@ -32,14 +32,18 @@ public static class UpdateStaging
 
     public static string PendingPath(string dataDirectory) => Path.Combine(Root(dataDirectory), "pending.json");
 
-    /// <summary>Clears every leftover before a fresh download. Throws when something still holds a file.</summary>
+    /// <summary>Only remove download artifacts. The library may have been
+    /// moved to a shared folder; a rollback backup is not a failed download.</summary>
     public static void Reset(string dataDirectory)
     {
         var root = Root(dataDirectory);
-        if (Directory.Exists(root))
-        {
-            Directory.Delete(root, recursive: true);
-        }
+        if (!Directory.Exists(root)) return;
+        File.Delete(PendingPath(dataDirectory));
+        File.Delete(InstallerPath(dataDirectory) + ".partial");
+        File.Delete(InstallerPath(dataDirectory));
+        var staged = StagedDirectory(dataDirectory);
+        if (Directory.Exists(staged)) Directory.Delete(staged, recursive: true);
+        if (!Directory.EnumerateFileSystemEntries(root).Any()) Directory.Delete(root);
     }
 
     /// <summary>
@@ -47,7 +51,14 @@ public static class UpdateStaging
     /// caller is already on its way to telling the user why, and a leftover that
     /// is still held is cleared by the next <see cref="Reset"/>.
     /// </summary>
-    public static void TryReset(string dataDirectory) => TryDelete(Root(dataDirectory));
+    public static void TryReset(string dataDirectory)
+    {
+        try { Reset(dataDirectory); }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        {
+            // expected: a locked file will be retried before the next download.
+        }
+    }
 
     /// <summary>
     /// Removes everything the finalizer can remove — everything except the
@@ -141,9 +152,10 @@ public static class UpdateStaging
             return (false, $"安装包大小不符（下载到 {size} 字节，发布页为 {expectedSize} 字节）。");
         }
 
-        if (expectedSha256Hex is { Length: > 0 } expected)
+        if (expectedSha256Hex is { } expected)
         {
-            var actual = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(zipPath))).ToLowerInvariant();
+            using var installer = File.OpenRead(zipPath);
+            var actual = Convert.ToHexString(SHA256.HashData(installer)).ToLowerInvariant();
             if (actual != expected.Trim().ToLowerInvariant().Split(' ', '\t')[0])
             {
                 return (false, "安装包校验失败（SHA256 不一致），已丢弃。");
@@ -153,7 +165,7 @@ public static class UpdateStaging
         try
         {
             using var zip = ZipFile.OpenRead(zipPath);
-            if (!zip.Entries.Any(entry => entry.Name.Equals("Shiyu.App.exe", StringComparison.OrdinalIgnoreCase)))
+            if (!zip.Entries.Any(entry => entry.Length > 0 && entry.FullName.Equals("Shiyu.App.exe", StringComparison.OrdinalIgnoreCase)))
             {
                 return (false, "安装包里没有 Shiyu.App.exe，可能下错了文件。");
             }

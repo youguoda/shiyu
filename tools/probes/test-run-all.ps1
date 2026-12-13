@@ -57,8 +57,12 @@ $name = [IO.Path]::GetFileNameWithoutExtension($PSCommandPath).Substring(6)
     }
     Set-FakeProbe 'result-editor' "[pscustomobject]@{ Check='defect:known-red'; Status='FAIL'; Detail='regression' }"
     Test-Run 'default includes result-editor and gates defects' 1 `
-        -Expect 'defect:known-red', 'FAIL 1 / SKIP 0', 'fake:preview-churn' `
+        -Expect 'defect:known-red', 'FAIL 1 / SKIP 0', 'fake:preview-churn', 'fake:shortcuts' `
         -Absent 'fake:free-engines', 'fake:capture-restore', 'fake:reverse ', 'fake:image-paste', 'fake:batch-paste'
+
+    Test-Run 'nightly local windows' 0 -Options '-Strict', '-Name', 'shortcuts,expressions,update-flow,preview-workbench-local' `
+        -Expect 'PASS 4 / FAIL 0 / SKIP 0', 'fake:shortcuts', 'fake:expressions', 'fake:update-flow', 'fake:preview-workbench-local' `
+        -Absent 'fake:panel', 'defect:known-red', 'fake:preview-workbench '
 
     Set-FakeProbe 'result-editor' @'
 [pscustomobject]@{ Check='flow:editor'; Status='PASS'; Detail=(('x' * 250) + 'end-of-detail' + [char]0x4e2d) }

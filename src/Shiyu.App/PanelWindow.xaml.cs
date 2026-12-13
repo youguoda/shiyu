@@ -1,3 +1,5 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Automation;
@@ -130,16 +132,15 @@ public partial class PanelWindow : Window
     private const double MaxShellHeight = 560;
 
     /// <summary>
-    /// 当前热键注册表的取用口，而非一次性捕获（O-43）：注册表随每次设置
-    /// 保存整体重建（O-20），攥着退役实例的窗口再按 Esc 只会悄悄失灵。
+    /// 按需取得当前热键注册表。常驻热键的增量切换不影响本窗口的 Esc。
     /// </summary>
     private readonly Func<HotkeyRegistry> _hotkeys;
-    private readonly WindowsClipboardWriter _clipboard;
+    private readonly IHistoryClipboard _clipboard;
     private readonly Func<ITranslationBackend> _backend;
-    private readonly Action<string, string>? _saveTranslation;
+    private readonly Func<string, string, TranslationSave>? _saveTranslation;
 
-    /// <summary>不出声地存一条译文（「自动复制译文」用）：返回是否真的写了新条目。</summary>
-    private readonly Func<string, string, bool>? _keepTranslation;
+    /// <summary>自动复制译文时静默保存；保留结果区分新增、已有与排除。</summary>
+    private readonly Func<string, string, TranslationSave>? _keepTranslation;
 
     /// <summary>记一条翻译记录（原文、结果、模板名）；开关与排除名单由接收方把关。</summary>
     private readonly Action<string, string, string>? _logTranslation;
@@ -162,14 +163,14 @@ public partial class PanelWindow : Window
     private readonly Func<bool>? _enableFreeEngine;
 
     /// <summary>
-    /// 面板上屏期间持有的作用域 Esc。每次写设置热键注册表都会整体重建，旧注册表带着它
-    /// 一起被注销，所以它是一个可重挂的持有（<see cref="ReclaimEscape"/>），而不是一次性的句柄。
+    /// 面板只在前台允许时临时借用 Esc，其他窗口或输入框接手时释放。
     /// </summary>
     private readonly ScopedHold _escape;
     private bool _escapeEligible;
     private CancellationTokenSource? _inFlight;
     private TranslationSession? _session;
     private bool _stopRequested;
+    private bool _saved;
     private bool Stopped => _stopRequested || _session?.State == TranslationState.Cancelled;
     private long _generationStart;
 
@@ -183,6 +184,8 @@ public partial class PanelWindow : Window
     private bool _pointerOnPanel;
 
     private string _original = string.Empty;
+    private string? _sourceApp;
+    internal ExpressionBook? Expressions { get; init; }
 
     /// <summary>星标（评审 2026-10-16 F-09）：没接上就不露面；接上了，卡到了才露面。</summary>
     private readonly PanelVocabulary? _vocabulary;
@@ -196,11 +199,8 @@ public partial class PanelWindow : Window
     private AppSettings _settings;
 
     /// <summary>
-    /// 面板当下选着的提示词模板（票 42）。只活在进程里，不写设置：面板在场时
-    /// 写设置有三个副作用——① 广播 SettingsChanged 会让 HotkeyModule 整体重建热键
-    /// 注册表，面板持有的作用域 Esc 跟着旧注册表一起被注销，点一下模板按钮 Esc 就
-    /// 失灵；② ApplySettings 会把 _source/_target 打回设置值，用户先换向、再换模板，
-    /// 方向会被打回去；③ 有热键冲突的用户每点一次都会再弹一次冲突气泡。
+    /// 面板当下选着的提示词模板（票 42）。只活在进程里，不写设置，
+    /// 以免一次临时切换改写默认值，或重置用户刚选好的方向。
     /// 面板是复用的实例，下次弹出时仍是这个模板；启动时取默认模板。
     /// </summary>
     private PromptTemplate _template;
@@ -223,14 +223,11 @@ public partial class PanelWindow : Window
     /// </summary>
     private bool _wordMode;
 
-    /// <summary>词典卡换代号：新一次翻译自增，迟到的卡据此知道自己过时了。</summary>
-    private int _cardRun;
+    /// <summary>显示回调可能重入，回到调用点时只允许原来的那次展示继续。</summary>
+    private int _presentation;
 
-    /// <summary>
-    /// 这段原文的词典卡发查过没有。改写类模板下的单词不查：卡不上屏，查了白花一次模型调用
-    /// （中文词与免费词典查不到的英文词走 LLM 词典化）；切回翻译类模板时补查（<see cref="RequestCard"/>）。
-    /// </summary>
-    private bool _cardRequested;
+    /// <summary>词典属于这个词，不属于某一轮翻译。换向、重试、翻译类模板之间切换都能复用。</summary>
+    private DictionaryCardSession? _cardSession;
 
     private IReadOnlyList<SenseGroupView> _senseGroups = [];
 
@@ -243,20 +240,22 @@ public partial class PanelWindow : Window
 
     public PanelWindow(
         Func<HotkeyRegistry> hotkeys,
-        WindowsClipboardWriter clipboard,
+        IHistoryClipboard clipboard,
         Func<ITranslationBackend> backend,
         AppSettings settings,
-        Action<string, string>? saveTranslation = null,
+        Func<string, string, TranslationSave>? saveTranslation = null,
         Func<string, IDictionaryApi?>? dictionary = null,
         SpeechSynthesis? speech = null,
         Func<bool>? backendReady = null,
         Action? openSettings = null,
         Func<bool>? enableFreeEngine = null,
-        Func<string, string, bool>? keepTranslation = null,
+        Func<string, string, TranslationSave>? keepTranslation = null,
         Action<string, string, string>? logTranslation = null,
         PanelVocabulary? vocabulary = null)
     {
         InitializeComponent();
+        AutomationProperties.SetItemStatus(PinButton, "未钉住");
+        SentencePairs.PreviewMouseLeftButtonDown += (_, _) => _sentenceRangeLost = false;
 
         _vocabulary = vocabulary;
 
@@ -279,7 +278,6 @@ public partial class PanelWindow : Window
         _openSettings = openSettings;
         _enableFreeEngine = enableFreeEngine;
 
-        // 取的是"当下"的注册表（_hotkeys 每次现取）：重挂时它已是重建之后的新注册表。
         _escape = new ScopedHold(() =>
         {
 #if DEBUG
@@ -300,13 +298,13 @@ public partial class PanelWindow : Window
         };
 
         // 拖动（用户需求 2026-10-09）：按在面板的文字、留白、头尾栏上就拖。只管这一次——换模板、
-        // 重试都在原地，下一段文字才回到光标旁（MoveBesideCursor）；长高时仍钳进它此刻所在的屏幕。
+        // 重试都在原地，下一段文字才回到光标旁；长高时仍钳进它此刻所在的屏幕。
         Shell.PreviewMouseLeftButtonDown += (_, e) =>
         {
             if (DragGrip.IsGrip(e.OriginalSource, Shell, TemplateList))
             {
                 e.Handled = true;
-                DragGrip.Run(this, e);
+                DragGrip.Run(this, e, FinishPanelDrag);
             }
         };
 
@@ -324,6 +322,7 @@ public partial class PanelWindow : Window
             resizing: (_, height) => FitScrollTo(height),
             committed: (width, height) =>
             {
+                _preferredWidth = width;
                 _userShellHeight = height;
                 FitScrollTo(height);
                 SizeWanted?.Invoke(width, height);
@@ -338,13 +337,16 @@ public partial class PanelWindow : Window
 
     /// <summary>用户拖出来的外壳高度上限；null = 没拖过，照旧用 <see cref="MaxShellHeight"/>。</summary>
     private double? _userShellHeight;
+    private double _preferredWidth;
+    private MonitorLayout? _monitor;
 
     /// <summary>拖完了：宽、高上限（DIP），由拥有者写进设置。</summary>
     public event Action<double, double>? SizeWanted;
 
     private void ApplySize(AppSettings settings)
     {
-        Width = Math.Max(MinPanelWidth, settings.PanelWidth ?? DefaultPanelWidth);
+        _preferredWidth = Math.Max(MinPanelWidth, settings.PanelWidth ?? DefaultPanelWidth);
+        Width = _monitor?.FitWidth(_preferredWidth) ?? _preferredWidth;
         _userShellHeight = settings.PanelMaxHeight is { } height ? Math.Max(MinPanelHeight, height) : null;
     }
 
@@ -379,7 +381,13 @@ public partial class PanelWindow : Window
 
         // 整套布局而不只是头部：模板生不生效会改单词的摆法（引导卡上点「用免费引擎」就是
         // 这样——改写模板不再作数，单词回到词典布局，随后补的卡才有地方上屏）。
+        var wasWordLayout = _templateState.WordLayout;
         ApplyLayoutMode();
+        if (!wasWordLayout && _templateState.WordLayout && IsVisible && _session is not null && !Stopped && TranslationReady)
+        {
+            _ = RequestCard();
+            RenderCurrentCard();
+        }
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -395,34 +403,34 @@ public partial class PanelWindow : Window
     /// (after placement, before the stream starts) — 划词路径靠它钉住"剪贴板
     /// 还原放在翻译面板显示之后"的次序（票 37 的 Glossy 细节）。
     /// </summary>
-    public async Task TranslateAsync(string text, Action? onDisplayed = null)
+    public async Task TranslateAsync(string text, Action? onDisplayed = null, string? sourceApp = null)
     {
         // 不激活的面板显示后，触发翻译的应用本来就仍是前台。
         _triggerForeground = ExternalForeground();
         ReleaseEscape();
         AbandonTranslation();
         CloseTemplateList();
+        if (_cardSession is not null && !string.Equals(_original.Trim(), text.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            DiscardCardSession();
+        }
         _original = text;
-        var cardRun = ++_cardRun;
-        _cardRequested = false;
+        _sourceApp = sourceApp;
+        var presentation = ++_presentation;
         _lastError = null;
         CollapseError();
 
-        // 新的选中文本作废旧卡：卡还在路上的话，到岸后发现换代号变了就不上屏。
+        // 清掉上一轮的显示；同词已有的卡仍然在会话里，译文到达后再显示。
         DictionaryArea.Visibility = Visibility.Collapsed;
         _senseGroups = [];
         CardSenses.ItemsSource = null;
         CardPhonetic.Text = string.Empty;
         CardMeta.Text = string.Empty;
         CardMeta.Visibility = Visibility.Collapsed;
-        _cardLater = null;
         _card = null;
         WordStarButton.Visibility = Visibility.Collapsed;
         SetupCard.Visibility = Visibility.Collapsed;
         ContentScroll.Visibility = Visibility.Visible;
-        SaveLabel.Text = "存入历史";
-        ResetCopyLabel();
-
         // 单词态本地可判（与词典端口同一个纯词形规则），头部立刻进入单词
         // 层级，不等词典卡到岸。
         _wordMode = _dictionary is not null
@@ -460,30 +468,16 @@ public partial class PanelWindow : Window
         BeginAnimation(OpacityProperty, null);
         Opacity = 1;
         UpdateLayout();
-        MoveBesideCursor();
+        MoveBeside(ScreenGeometry.CursorPosition());
 
         // 面板已显示：此刻之后的剪贴板写不再挡在用户和首帧之间。
         onDisplayed?.Invoke();
-        if (!IsVisible || cardRun != _cardRun) return;
+        if (!IsVisible || presentation != _presentation) return;
 
         RefreshEscape(ExternalForeground());
         UpdateFooterState();
 
-        // 未配置翻译服务：给一张引导卡而不是异常文本（票 08 的验收线——
-        // 任何路径都不出现异常英文）。词典卡也不发：没有自己的密钥，
-        // LLM 词典路本来就缺席。
-        if (!TranslationReady)
-        {
-            ShowSetupCard();
-            return;
-        }
-
-        // 两阶段词典（票 35）：阶段一翻译照常跑完上屏；阶段二在它之后补卡。
-        // 查询与翻译并行发出（省一轮往返），但渲染严格排在翻译之后——
-        // 用户先看到译文，再看到词典细节，顺序即"两阶段"的含义。
-        var cardTask = RequestCard();
         await RunTranslation();
-        await RenderCardWhenCurrent(cardTask, cardRun);
     }
 
     /// <summary>引导卡：告诉用户去哪，而不是报一个错。</summary>
@@ -510,9 +504,6 @@ public partial class PanelWindow : Window
     /// 引导卡上的「用免费引擎」（票 41）：把翻译方式写成免费引擎，然后就地重译这段文本。
     /// 点击就是同意——文本发往哪里已在这张卡上写明，没有任何静默切换；写设置失败时
     /// 托盘已经说了人话、翻译方式没变，卡就留着。
-    ///
-    /// 写设置会广播 SettingsChanged、让热键注册表重建——面板的 Esc 随之在新注册表上
-    /// 重挂（<see cref="ReclaimEscape"/>），所以点完按钮后 Esc 仍能关面板。
     /// </summary>
     private async void OnUseFreeEngine(object sender, RoutedEventArgs e)
     {
@@ -527,11 +518,7 @@ public partial class PanelWindow : Window
             SetupCard.Visibility = Visibility.Collapsed;
             ContentScroll.Visibility = Visibility.Visible;
 
-            // 与 TranslateAsync 的主路径同一个次序：词典查询与翻译并行发出，卡排在译文之后渲染。
-            var cardRun = _cardRun;
-            var cardTask = RequestCard();
             await RunTranslation();
-            await RenderCardWhenCurrent(cardTask, cardRun);
         }
         catch (Exception failure)
         {
@@ -543,6 +530,7 @@ public partial class PanelWindow : Window
     // 只撤销归属。令牌源由创建它的那一轮在后台读取结束后释放，避免迟到回调碰到已释放的源。
     private void AbandonTranslation()
     {
+        CancelSentenceRefresh();
         var previous = _inFlight;
         _inFlight = null;
         _session = _streaming = null;
@@ -554,24 +542,43 @@ public partial class PanelWindow : Window
     private async Task RunTranslation()
     {
         if (_session is not null) AbandonTranslation();
+        // 换向、重试、切模板和新原文都属于新的结果，不能继承旧错误或保存状态。
+        _lastError = null;
+        CollapseError();
+        ResetCopyLabel();
+        ResetSaveLabel();
         // 换方向与重试也会走到这里：未配置的结局同样是引导卡，不是异常文本。
         if (!TranslationReady)
         {
+            DiscardCardSession();
             ShowSetupCard();
             return;
         }
 
+        // 先让译文进入流式态，再并行取卡。快卡等译文落定，慢卡和例句由 Updated 各自补上。
+        var translation = TranslateText();
+        var card = RequestCard();
+        await translation;
+        RenderCurrentCard();
+        await card;
+    }
+
+    private async Task TranslateText()
+    {
         var session = new TranslationSession(_backend());
         // 提示词模板（票 42）：模板不生效（免费引擎）时一律按标准构建，这样免费引擎下
         // 回声换向照常工作。单词态也照当前模板走（用户需求 2026-10-13）。
         var template = PanelTemplateState.For(_template, _templatesApply, _wordMode).Template;
         var request = new TranslationRequest(_original, _target) { SourceLanguage = _source, Template = template };
+        uint? copySequence = template.Kind == PromptTemplateKind.Translate && _settings.AutoCopyTranslation
+            ? _clipboard.SequenceNumber() : null;
         using var cancellation = _inFlight = new CancellationTokenSource();
         var token = cancellation.Token;
         _session = _streaming = session;
         try
         {
             _generationStart = Environment.TickCount64;
+            ClearOutputSelection();
             TranslatedText.Visibility = Visibility.Collapsed;
             SentencePairs.ItemsSource = null;
             UpdateFooterState();
@@ -598,6 +605,7 @@ public partial class PanelWindow : Window
         if (!ReferenceEquals(_session, session)) return;
 
         // 部分译文也保留。用户点击停止时，后台可能刚好已结束、还没回到 UI 线程。
+        UpdateDirectionLabel(session.CurrentRequest);
         RenderTranslation(session);
         if (SentenceView) RenderSentencePairs(session.Text);
         if (!Stopped && session.State == TranslationState.Failed)
@@ -613,9 +621,10 @@ public partial class PanelWindow : Window
         }
 
         // 自动复制只管翻译，记录也收改写；两者都不接取消或过期的结果。
-        if (template.Kind == PromptTemplateKind.Translate && _settings.AutoCopyTranslation)
+        if (copySequence is { } expected && _settings.AutoCopyTranslation)
         {
-            AutoKeep(session.Text);
+            CopyTranslation(expectedSequence: expected);
+            if (_keepTranslation is not null) ShowSaveResult(_keepTranslation(_original, session.Text));
         }
 
         if (ReferenceEquals(_session, session))
@@ -624,162 +633,42 @@ public partial class PanelWindow : Window
         }
     }
 
-    /// <summary>
-    /// 译完即复制并存入历史，按钮的样子与手动点过一样：复制钮短暂说「已复制」，存入钮
-    /// 变成「已存入」——再点也不会存第二条（翻译模块也会挡掉与最新一条相同的重复）。
-    /// </summary>
-    private void AutoKeep(string translated)
+    private Task RequestCard()
     {
-        if (translated.Trim().Length == 0)
+        if (!_templateState.WordLayout || _dictionary is null || !IsVisible) return Task.CompletedTask;
+        if (_cardSession is null)
         {
-            return;
+            _cardSession = new DictionaryCardSession(_original, _dictionary);
+            _cardSession.Updated += RenderCurrentCard;
         }
 
-        CopyTranslation();
-        _keepTranslation?.Invoke(_original, translated);
-        MarkSaved();
+        return _cardSession.RequestAsync();
     }
 
-    /// <summary>
-    /// 该查卡时发查：摆着词典布局、这段原文还没查过。否则交回一张不会来的卡——
-    /// 改写类模板下不查，查过的不重查（换方向、重试都还是这个词）。
-    /// </summary>
-    private Task<DictionaryCard?> RequestCard()
+    private void DiscardCardSession()
     {
-        if (!_templateState.WordLayout || _cardRequested)
-        {
-            return Task.FromResult<DictionaryCard?>(null);
-        }
-
-        _cardRequested = true;
-        return FetchDictionaryCard(_original, _cardRun);
+        if (_cardSession is not { } old) return;
+        _cardSession = null;
+        old.Updated -= RenderCurrentCard;
+        old.Cancel();
     }
 
-    /// <summary>
-    /// 阶段二的取卡：单词判定通过才发查。慢路（LLM 词典化）与快路（600ms
-    /// 预算的免费词典）都由 <see cref="_dictionary"/> 决定；任何失败都只是
-    /// 没有卡。只取不渲染——渲染时机归 <see cref="RenderCardWhenCurrent"/>。
-    /// </summary>
-    private async Task<DictionaryCard?> FetchDictionaryCard(string text, int run)
+    /// <summary>在界面线程只读当前会话。译文失败也补卡；流式中、停止、改写或已关窗则不上屏。</summary>
+    private void RenderCurrentCard()
     {
-        if (_dictionary is null)
-        {
-            return null;
-        }
-
-        var word = text.Trim();
-        IDictionaryApi? api;
-        try
-        {
-            api = _dictionary(word);
-        }
-        catch (Exception)
-        {
-            // expected: 组装端口失败与查词失败同类：静默没有卡。
-            return null;
-        }
-
-        if (api is null)
-        {
-            return null;
-        }
-
-        try
-        {
-            var card = await api.LookupAsync(DictionaryWord.LookupKey(word), CancellationToken.None);
-            if (run != _cardRun) return null;
-
-            // 本地词典的卡先上屏，例句随后补（评审 2026-10-16 F-08）：补的那一趟自己管连接，
-            // 这里放掉查卡的端口不碍它。
-            _cardLater = card is not null && api is IDictionaryEnricher enricher
-                ? enricher.EnrichAsync(card, CancellationToken.None)
-                : null;
-            return card;
-        }
-        catch (Exception)
-        {
-            // expected: 端口契约本不该抛；抛了也一样是"没有卡"。
-            return null;
-        }
-        finally
-        {
-            (api as IDisposable)?.Dispose();
-        }
-    }
-
-    /// <summary>这一张卡后补的样子（例句），没有为 null。只在查卡那一刻设，渲染时取走。</summary>
-    private Task<DictionaryCard?>? _cardLater;
-
-    /// <summary>
-    /// 翻译之后补卡：迟到的换代检查保证只有最新一次翻译的卡会上屏——
-    /// 翻译失败也补（卡只关于原文的那个词，与译文成败无关）。
-    /// </summary>
-    private async Task RenderCardWhenCurrent(Task<DictionaryCard?> fetch, int run)
-    {
-        DictionaryCard? card;
-        try
-        {
-            card = await fetch;
-        }
-        catch (Exception)
-        {
-            // expected: 换代竞态或取卡失败——没有卡上屏，翻译不受影响。
-            card = null;
-        }
-
-        if (card is null || run != _cardRun)
-        {
-            return;
-        }
-
-        var later = _cardLater;
-        _cardLater = null;
-        RenderIfCurrent(card, run);
-        if (later is null)
-        {
-            return;
-        }
-
-        DictionaryCard? richer;
-        try
-        {
-            richer = await later;
-        }
-        catch (Exception)
-        {
-            // expected: 补例句与查卡同一个契约——补不上就是没有例句。
-            richer = null;
-        }
-
-        if (richer is not null)
-        {
-            RenderIfCurrent(richer, run);
-        }
-    }
-
-    private void RenderIfCurrent(DictionaryCard card, int run)
-    {
-        if (run != _cardRun)
+        if (!IsVisible || !_templateState.WordLayout || _session is null || _streaming is not null || Stopped
+            || _cardSession?.Card is not { } card || ReferenceEquals(_card, card))
         {
             return;
         }
 
         try
         {
-            Dispatcher.Invoke(() =>
-            {
-                if (run != _cardRun)
-                {
-                    return;
-                }
-
-                RenderCard(card);
-            });
+            RenderCard(card);
         }
         catch (Exception)
         {
-            // expected: 应用关停的竞态里 Invoke 会抛——一张迟到的卡
-            // 不值得带崩进程。
+            // expected: 应用关停时一张迟到的卡不能影响翻译。
         }
     }
 
@@ -809,7 +698,6 @@ public partial class PanelWindow : Window
         }).ToList();
         CardSenses.ItemsSource = _senseGroups;
 
-        // 卡在路上时用户可能已换到改写类模板：数据先放着，切回翻译类时由 ApplyLayoutMode 亮出来。
         DictionaryArea.Visibility = _templateState.WordLayout ? Visibility.Visible : Visibility.Collapsed;
         UpdateLayout();
     }
@@ -947,7 +835,6 @@ public partial class PanelWindow : Window
         // async void 逃出去的异常是进程级崩溃（O-05）：与换向同一条纪律。
         try
         {
-            CollapseError();
             await RunTranslation();
         }
         catch (Exception failure)
@@ -974,6 +861,7 @@ public partial class PanelWindow : Window
         // 词典布局跟着模板走（用户需求 2026-10-13：单词也能换模板）：改写类收起词头与卡，
         // 切回翻译类，已经到了的卡原样回来。
         var wordLayout = _templateState.WordLayout;
+        if (!wordLayout) _cardSession?.Cancel();
         WordHeader.Visibility = wordLayout ? Visibility.Visible : Visibility.Collapsed;
         DictionaryArea.Visibility = wordLayout && CardSenses.ItemsSource is not null
             ? Visibility.Visible
@@ -1092,14 +980,7 @@ public partial class PanelWindow : Window
 
             // 改写类固定整段、单词收起词典布局；切回翻译类恢复用户原来的选择与词典布局。
             ApplyLayoutMode();
-            ResetCopyLabel();
-            ResetSaveLabel();
-
-            // 单词从改写类切回翻译类：这个词的卡还没查过就此刻补查，与主路径同一个次序。
-            var cardRun = _cardRun;
-            var cardTask = RequestCard();
             await RunTranslation();
-            await RenderCardWhenCurrent(cardTask, cardRun);
         }
         catch (Exception failure)
         {
@@ -1149,15 +1030,22 @@ public partial class PanelWindow : Window
 
             if (SentenceView)
             {
+                TranslatedText.ResetSelection();
                 TranslatedText.Visibility = Visibility.Collapsed;
                 SentencePairs.Visibility = Visibility.Visible;
                 RenderSentencePairs(_session?.Text ?? string.Empty);
             }
             else
             {
+                CancelSentenceRefresh();
                 SentencePairs.Visibility = Visibility.Collapsed;
                 SentencePairs.ItemsSource = null;
-                TranslatedText.Visibility = _session is { Text.Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
+                _selectedSentence = null;
+                _sentenceRangeLost = false;
+                // The hidden Markdown document is deliberately not updated
+                // while streaming in paired mode. Rebuild from this session.
+                if (_session is { } current) RenderTranslation(current);
+                else TranslatedText.Visibility = Visibility.Collapsed;
             }
         }
         finally
@@ -1166,8 +1054,147 @@ public partial class PanelWindow : Window
         }
     }
 
+    private TextBox? _selectedSentence;
+    private bool _sentenceRangeLost;
+
+    private void OnSentenceSelection(object sender, RoutedEventArgs e)
+    {
+        if (sender is not TextBox box || !box.IsVisible) return;
+        if (box.SelectionLength == 0)
+        {
+            if (ReferenceEquals(box, _selectedSentence)) _selectedSentence = null;
+            return;
+        }
+        var old = _selectedSentence;
+        _sentenceRangeLost = false;
+        _selectedSentence = box;
+        if (old is not null && old != box) old.Select(0, 0);
+    }
+
+    private void ClearOutputSelection()
+    {
+        _selectedSentence = null;
+        _sentenceRangeLost = false;
+        TranslatedText.ResetSelection();
+    }
+
+    private string? SelectedOutput
+    {
+        get
+        {
+            if (!SentenceView) return TranslatedText.IsVisible ? TranslatedText.SelectedContent : null;
+            if (_sentenceRangeLost) return "";
+            return _selectedSentence is { IsVisible: true, SelectionLength: > 0 } box ? box.SelectedText : null;
+        }
+    }
+
+    // Re-pairing can change most rows at once. Keep the item identity and its
+    // TextBox; rebinding the whole container also invalidates its selection.
+    private sealed class SentenceRow(SentencePair pair) : INotifyPropertyChanged
+    {
+        internal SentencePair Pair { get; private set; } = pair;
+        public string Original => Pair.Original;
+        public string Translated => Pair.Translated;
+        public event PropertyChangedEventHandler? PropertyChanged;
+
+        internal void Update(SentencePair next)
+        {
+            var old = Pair;
+            Pair = next;
+            if (old.Original != next.Original)
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Original)));
+            if (old.Translated != next.Translated)
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Translated)));
+        }
+    }
+
+    private DispatcherOperation? _pendingPairs;
+
+    private void CancelSentenceRefresh()
+    {
+        _pendingPairs?.Abort();
+        _pendingPairs = null;
+    }
+
     private void RenderSentencePairs(string translated)
-        => SentencePairs.ItemsSource = SentenceAlign.Pair(_original, translated);
+    {
+        // A newer snapshot supersedes the unrendered tail. Comparing stable
+        // row values below makes replaying from index zero inexpensive.
+        CancelSentenceRefresh();
+        var pairs = SentenceAlign.Pair(_original, translated);
+        NoteStreamPhase("align");
+        if (SentencePairs.ItemsSource is not ObservableCollection<SentenceRow> rows)
+        {
+            _selectedSentence = null;
+            _sentenceRangeLost = false;
+            rows = [];
+            SentencePairs.ItemsSource = rows;
+        }
+
+        // Yield after a slow TextBox update. Also cap cheap changes: WPF
+        // defers template creation and layout until after this callback.
+        int index = 0;
+        void ApplySlice()
+        {
+            var continuation = _pendingPairs is not null;
+            _pendingPairs = null;
+            if (SentencePairs.ItemsSource != rows || !SentenceView || !IsVisible) return;
+            var slice = Stopwatch.GetTimestamp();
+            var follow = continuation && StreamScroll.ShouldFollow(ContentScroll, SelectedOutput is not null);
+            int changes = 0;
+            NoteStreamPhase("slice");
+            while (rows.Count > pairs.Count || index < pairs.Count)
+            {
+                if (rows.Count > pairs.Count)
+                {
+                    if (ReferenceEquals(_selectedSentence?.DataContext, rows[^1]))
+                    {
+                        _selectedSentence = null;
+                        _sentenceRangeLost = true;
+                    }
+                    rows.RemoveAt(rows.Count - 1);
+                }
+                else
+                {
+                    int i = index++;
+                    if (i == rows.Count) rows.Add(new SentenceRow(pairs[i]));
+                    else if (rows[i].Pair != pairs[i]) UpdateSentenceRow(rows[i], pairs[i]);
+                    else continue;
+                    NotePairUpdate(i, pairs[i].Translated.Length);
+                }
+                if (++changes >= 16 || Stopwatch.GetElapsedTime(slice).TotalMilliseconds >= 8) break;
+            }
+            if (rows.Count > pairs.Count || index < pairs.Count)
+                _pendingPairs = Dispatcher.InvokeAsync(ApplySlice, DispatcherPriority.Background);
+            if (follow) ContentScroll.ScrollToEnd();
+        }
+        ApplySlice();
+        NoteStreamPhase("rows");
+    }
+
+    private void UpdateSentenceRow(SentenceRow row, SentencePair pair)
+    {
+        // Selection may change while an earlier slice yields. Read it at
+        // the point this row changes, never from an earlier dispatcher turn.
+        var box = _selectedSentence;
+        if (box is null || !ReferenceEquals(box.DataContext, row) || row.Translated == pair.Translated)
+        {
+            row.Update(pair);
+            return;
+        }
+        var start = box.SelectionStart;
+        var text = box.SelectedText;
+        _selectedSentence = null;
+        _sentenceRangeLost = true;
+        box.Select(0, 0);
+        row.Update(pair);
+        if (_sentenceRangeLost && box.IsVisible && text.Length > 0 && box.Text == pair.Translated
+            && start <= box.Text.Length && box.Text.AsSpan(start).StartsWith(text, StringComparison.Ordinal))
+            box.Select(start, text.Length);
+    }
+
+    partial void NoteStreamPhase(string phase);
+    partial void NotePairUpdate(int index, int length);
 
     /// <summary>
     /// 按节拍刷新一回流式的译文（UI 线程，后台优先级；见 <see cref="StreamRefresh"/>）。读的是此刻
@@ -1181,6 +1208,7 @@ public partial class PanelWindow : Window
             return;
         }
 
+        NoteStreamPhase("start");
         // 首字到达（或失败/取消）：骨架再也没必要出现。
         if (session.Text.Length > 0 || session.State != TranslationState.Streaming)
         {
@@ -1188,9 +1216,10 @@ public partial class PanelWindow : Window
         }
 
         // 要不要跟到底，按内容长高之前的位置判断。
-        var follow = ShouldFollowStream();
+        var follow = StreamScroll.ShouldFollow(ContentScroll, SelectedOutput is not null);
 
         RenderTranslation(session);
+        NoteStreamPhase("text");
         if (SentenceView)
         {
             RenderSentencePairs(session.Text);
@@ -1200,6 +1229,7 @@ public partial class PanelWindow : Window
         // retry swaps the direction under the user, and the label must
         // not keep claiming the direction that just failed.
         UpdateDirectionLabel(session.CurrentRequest);
+        NoteStreamPhase("direction");
 
         if (follow)
         {
@@ -1208,16 +1238,8 @@ public partial class PanelWindow : Window
 
         UpdateFooterState();
         UpdateHint();
+        NoteStreamPhase("finish");
     }
-
-    /// <summary>
-    /// 流式像对话：跟随最新一行，除非用户滚上去重读——或者正按着滚动条拖（用户实录 2026-10-15：
-    /// 出字时拖滚动条发涩，滑块刚拖到底附近，下一片字一到又被拽回最底下）。
-    /// </summary>
-    private bool ShouldFollowStream()
-        => ContentScroll.ScrollableHeight > 0
-            && ContentScroll.VerticalOffset >= ContentScroll.ScrollableHeight - 24
-            && !(Mouse.Captured is DependencyObject held && ContentScroll.IsAncestorOf(held));
 
     // === footer ==============================================================
 
@@ -1231,10 +1253,13 @@ public partial class PanelWindow : Window
         RestartGeneration.Visibility = stopped ? Visibility.Visible : Visibility.Collapsed;
         SaveButton.Visibility = busy || stopped ? Visibility.Collapsed : Visibility.Visible;
         var hasText = _session?.Text.Trim().Length > 0;
+        KeepExpression.Visibility = Expressions is not null && hasText && !busy && !stopped
+            && _session is { State: TranslationState.Finished, CurrentRequest.Template.Kind: PromptTemplateKind.Translate }
+            ? Visibility.Visible : Visibility.Collapsed;
         CopyButton.IsEnabled = hasText;
         EditOutput.IsEnabled = hasText;
         SpeakButton.IsEnabled = hasText && _speech is not null;
-        SaveButton.IsEnabled = !busy && !stopped && _saveTranslation is not null
+        SaveButton.IsEnabled = !busy && !stopped && !_saved && _saveTranslation is not null
             && _session is { State: TranslationState.Finished }
             && hasText;
     }
@@ -1247,6 +1272,7 @@ public partial class PanelWindow : Window
         }
 
         _stopRequested = true;
+        _cardSession?.Cancel();
         _inFlight.Cancel();
         UpdateFooterState();
         UpdateHint();
@@ -1273,12 +1299,17 @@ public partial class PanelWindow : Window
         };
     }
 
+    private string SpeechTarget => SelectedOutput ?? MarkdownText.Plain(_session?.Text ?? "");
+
     private void OnSpeak(object sender, RoutedEventArgs e)
     {
-        if (_speech is null || _session?.Text.Trim() is not { Length: > 0 } text)
+        if (_speech is null) return;
+        if (_speech.IsSpeaking)
         {
+            _speech.Stop();
             return;
         }
+        if (_session is null || SpeechTarget.Trim() is not { Length: > 0 } text) return;
 
         // 读的是当前屏上的译文，用的语言也随它——回声换向后读的应该是
         // 换向后的那段，方向标签看到的是哪个，耳朵听到的就是哪个。
@@ -1297,7 +1328,7 @@ public partial class PanelWindow : Window
         SpeakGlyph.Text = glyph;
         WordSpeakGlyph.Text = glyph;
         SpeakLabel.Text = speaking ? "停止" : "朗读";
-        SpeakButton.ToolTip = speaking ? "停止朗读" : "朗读译文；朗读中再点一次即停";
+        SpeakButton.ToolTip = speaking ? "停止朗读" : "朗读选中文字，未选中时朗读译文";
         WordSpeakButton.ToolTip = speaking ? "停止朗读" : "朗读这个词";
         System.Windows.Automation.AutomationProperties.SetName(SpeakButton, speaking ? "停止朗读" : "朗读");
         System.Windows.Automation.AutomationProperties.SetName(WordSpeakButton, speaking ? "停止朗读" : "朗读这个词");
@@ -1363,22 +1394,43 @@ public partial class PanelWindow : Window
     /// </summary>
     private void OnSaveToHistory(object sender, RoutedEventArgs e)
     {
-        if (_saveTranslation is null || _session?.Text.Trim() is not { Length: > 0 } translated)
+        if (!IsVisible || _saved || Stopped || _streaming is not null || _saveTranslation is null
+            || _session is not { State: TranslationState.Finished } session
+            || session.Text.Trim() is not { Length: > 0 } translated)
         {
             return;
         }
 
-        _saveTranslation(_original, translated);
-        MarkSaved();
+        ShowSaveResult(_saveTranslation(_original, translated));
     }
 
-    /// <summary>存入钮落定为「已存入」：手动点与自动复制译文共用。</summary>
-    private void MarkSaved()
+    private void OnKeepExpression(object sender, RoutedEventArgs e)
     {
-        SaveButton.IsEnabled = false;
-        SaveLabel.Text = "已存入";
+        if (Expressions is null || !KeepExpression.IsVisible || !KeepExpression.IsEnabled || Stopped || _streaming is not null
+            || _session is not { State: TranslationState.Finished, CurrentRequest.Template.Kind: PromptTemplateKind.Translate } session)
+            return;
+        var result = ExpressionUi.Save(Expressions, _original, session.Text, _sourceApp, KeepExpression, HintText);
+        if (result is ExpressionSave.Saved or ExpressionSave.Existing)
+        {
+            ExpressionGlyph.Text = "\uE735";
+            ExpressionLabel.Text = "已保存";
+            ShowSaveResult(result == ExpressionSave.Saved ? TranslationSave.Saved : TranslationSave.AlreadyPresent);
+        }
+    }
+
+    private void ShowSaveResult(TranslationSave result)
+    {
+        _saved = result is TranslationSave.Saved or TranslationSave.AlreadyPresent;
+        SaveButton.IsEnabled = !_saved && _saveTranslation is not null;
+        SaveLabel.Text = result switch
+        {
+            TranslationSave.Saved => "已存入",
+            TranslationSave.AlreadyPresent => "已存在",
+            TranslationSave.Excluded => "已排除",
+            _ => "未存入",
+        };
         // 票 27：轻反馈让屏幕阅读器也听见（Polite——不打断）。
-        AutomationProperties.SetName(SaveButton, "已存入");
+        AutomationProperties.SetName(SaveButton, SaveLabel.Text);
         AutomationProperties.SetLiveSetting(SaveButton, AutomationLiveSetting.Polite);
     }
 
@@ -1393,15 +1445,19 @@ public partial class PanelWindow : Window
     private void OnEditOutput(object sender, RoutedEventArgs e)
     {
         if (_session is not { Text.Length: > 0 } session) return;
-        var text = TranslatedText.IsVisible && !TranslatedText.Selection.IsEmpty
-            ? TranslatedText.EditableText : session.Text;
+        var text = SelectedOutput ?? session.Text;
+        if (text.Length == 0)
+        {
+            HintText.Text = "译文已更新，请重新选择文字";
+            return;
+        }
         ReleaseEscape();
         UpdateHint();
-        App.EditResult(text);
+        App.EditResult(text, _sourceApp);
     }
 
     /// <summary>复制当前译文并让复制钮说一会儿真话：手动点与自动复制译文共用。</summary>
-    private void CopyTranslation(bool plain = false, bool useSelection = false)
+    private void CopyTranslation(bool plain = false, bool useSelection = false, uint? expectedSequence = null)
     {
         if (_session is null || _session.Text.Length == 0)
         {
@@ -1409,15 +1465,21 @@ public partial class PanelWindow : Window
         }
 
         // 自动复制始终取完整结果，不能因为用户正在拖选就丢掉其余正文。
-        var text = useSelection && TranslatedText.IsVisible && !TranslatedText.Selection.IsEmpty
-            ? TranslatedText.Selection.Text
+        var text = useSelection && SelectedOutput is { } selected
+            ? selected
             : plain ? MarkdownText.PasteText(_session.Text) : _session.Text;
-        var copied = text.Length > 0 && _clipboard.SetText(text);
-        CopyLabel.Text = copied ? (plain ? "已复制纯文本" : "已复制") : "复制失败";
+        if (useSelection && text.Length == 0)
+        {
+            HintText.Text = "译文已更新，请重新选择文字";
+            return;
+        }
+        var copied = text.Length > 0 && _clipboard.SetText(text, expectedSequence);
+        var keptNewer = !copied && expectedSequence.HasValue && _clipboard.SequenceNumber() != expectedSequence;
+        CopyLabel.Text = copied ? (plain ? "已复制纯文本" : "已复制") : keptNewer ? "未覆盖" : "复制失败";
 
         // 票 27 / U-29：状态变化同步给屏幕阅读器——名字跟着按钮走（内容是
         // 面板，UIA 派生不出名字），轻反馈 Polite、失败 Assertive。
-        AutomationProperties.SetName(CopyButton, CopyLabel.Text);
+        AutomationProperties.SetName(CopyButton, keptNewer ? "已保留新复制的内容，未自动复制译文" : CopyLabel.Text);
         AutomationProperties.SetLiveSetting(
             CopyButton,
             copied ? AutomationLiveSetting.Polite : AutomationLiveSetting.Assertive);
@@ -1447,30 +1509,46 @@ public partial class PanelWindow : Window
     /// </summary>
     private void ResetSaveLabel()
     {
+        _saved = false;
+        KeepExpression.IsEnabled = true;
+        ExpressionGlyph.Text = "\uE734";
+        ExpressionLabel.Text = "收藏表达";
+        AutomationProperties.SetName(KeepExpression, "收藏表达");
         SaveLabel.Text = "存入历史";
         AutomationProperties.SetName(SaveButton, "存入历史");
     }
 
     // === 定位与夹回 ==========================================================
 
-    private void MoveBesideCursor()
+    private void MoveBeside(ScreenPoint cursor)
     {
-        var cursor = ScreenGeometry.CursorPosition();
-        var workArea = ScreenGeometry.WorkAreaAt(cursor);
-
-        var source = PresentationSource.FromVisual(this);
-        var scaleX = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
-        var scaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
-
+        var monitor = ScreenGeometry.LayoutAt(cursor);
+        FitToMonitor(monitor);
         var placed = BadgePlacement.Place(
             cursor,
-            (int)Math.Ceiling(ActualWidth * scaleX),
-            (int)Math.Ceiling(ActualHeight * scaleY),
-            workArea);
+            monitor.PixelsX(ActualWidth),
+            monitor.PixelsY(ActualHeight),
+            monitor.Work);
 
         // A global surface: the translation panel belongs to the copy, not to
         // the bar, and keeps the topmost band wherever the bar sits.
         TransientWindow.MoveTo(new WindowInteropHelper(this).Handle, placed, ZBand.Topmost);
+        ClampIntoWorkArea();
+    }
+
+    private void FinishPanelDrag(bool moved)
+    {
+        if (!moved || !IsVisible || !WindowRects.TryGet(new WindowInteropHelper(this).Handle, out var rect)) return;
+        FitToMonitor(ScreenGeometry.LayoutAround(rect));
+        ClampIntoWorkArea();
+    }
+
+    private void FitToMonitor(MonitorLayout monitor)
+    {
+        _monitor = monitor;
+        Width = monitor.FitWidth(_preferredWidth);
+        CapScrollToWorkArea(monitor);
+        UpdateLayout();
     }
 
     /// <summary>
@@ -1486,68 +1564,36 @@ public partial class PanelWindow : Window
         }
 
         // 窄窗保留生成阶段和「编辑 / 解释」文字，朗读和存入改用带提示的图标。
-        var labels = ActualWidth < 410 ? Visibility.Collapsed : Visibility.Visible;
+        var labels = ActualWidth < (Expressions is null ? 410 : 490) ? Visibility.Collapsed : Visibility.Visible;
+        ExpressionLabel.Visibility = ActualWidth >= 400 ? Visibility.Visible : Visibility.Collapsed;
         SpeakLabel.Visibility = labels;
         SaveLabel.Visibility = labels;
 
-        var scale = DeviceScale();
-        if (scale <= 0)
-        {
-            return;
-        }
-
-        CapScrollToWorkArea(scale);
-        ClampIntoWorkArea(scale);
+        if (_monitor is not { } monitor || IsMouseCaptured) return;
+        CapScrollToWorkArea(monitor);
+        ClampIntoWorkArea();
     }
 
-    private double DeviceScale()
-        => PresentationSource.FromVisual(this)?.CompositionTarget?.TransformToDevice.M11 ?? 0;
-
     /// <summary>
-    /// 中间滚动区的上限 = min(560, 工作区高 − 16) − 头尾固定高。只收不放。拖过右下角（用户需求 2026-10-28）
-    /// 就用拖出来的高度代替 560，收放都跟它走。
+    /// 头尾换行时重算正文空间，至少留一个可读且可滚动的视口。回到短标题时恢复原来可用的高度。
     /// </summary>
-    private void CapScrollToWorkArea(double scale)
+    private void CapScrollToWorkArea(MonitorLayout monitor)
     {
-        var work = WorkAreaAroundWindow(scale);
-        var maxShell = Math.Min(_userShellHeight ?? MaxShellHeight, work.Height / scale - 16);
         var fixedChrome = ActualHeight - ContentScroll.ActualHeight;
-        var cap = maxShell - fixedChrome;
-        if (cap > 0 && (_userShellHeight is not null || ContentScroll.MaxHeight > cap))
-        {
-            ContentScroll.MaxHeight = Math.Floor(cap);
-        }
+        var available = monitor.HeightDip - 16 - fixedChrome;
+        var preferred = _userShellHeight is { } height
+            ? height - fixedChrome : Math.Min(420, MaxShellHeight - fixedChrome);
+        ContentScroll.MaxHeight = Math.Max(1, Math.Floor(Math.Min(available, Math.Max(60, preferred))));
     }
 
     /// <summary>把整个窗口夹回它所在显示器的工作区（探针 U-23 的那条零越界）。</summary>
-    private void ClampIntoWorkArea(double scale)
+    private void ClampIntoWorkArea()
     {
         var handle = new WindowInteropHelper(this).Handle;
-        if (handle == IntPtr.Zero)
-        {
-            return;
-        }
-
-        var work = WorkAreaAroundWindow(scale);
-        var width = (int)Math.Ceiling(ActualWidth * scale);
-        var height = (int)Math.Ceiling(ActualHeight * scale);
-        var left = (int)Math.Round(Left * scale);
-        var top = (int)Math.Round(Top * scale);
-
-        var x = Math.Clamp(left, work.Left, Math.Max(work.Left, work.Right - width));
-        var y = Math.Clamp(top, work.Top, Math.Max(work.Top, work.Bottom - height));
-        if (x != left || y != top)
-        {
-            TransientWindow.MoveTo(handle, new ScreenPoint(x, y), ZBand.Topmost);
-        }
-    }
-
-    private ScreenRect WorkAreaAroundWindow(double scale)
-    {
-        var center = new ScreenPoint(
-            (int)Math.Round((Left + ActualWidth / 2) * scale),
-            (int)Math.Round((Top + ActualHeight / 2) * scale));
-        return ScreenGeometry.WorkAreaAt(center);
+        if (!IsVisible || _monitor is not { } monitor || !WindowRects.TryGet(handle, out var rect)) return;
+        var origin = new ScreenPoint(rect.Left, rect.Top);
+        var placed = monitor.Clamp(origin, rect.Width, rect.Height);
+        if (placed != origin) TransientWindow.MoveTo(handle, placed, ZBand.Topmost);
     }
 
     // === 键与关停 ============================================================
@@ -1613,13 +1659,6 @@ public partial class PanelWindow : Window
         OnEscape();
     }
 
-    /// <summary>只在 HotkeysRebuilt 后重挂：先放旧作用域，再按当前焦点决定能否取新的。</summary>
-    public void ReclaimEscape()
-    {
-        ReleaseEscape();
-        if (IsVisible) RefreshEscape(ExternalForeground());
-    }
-
     private void EndPresentation()
     {
         _foregroundTick?.Stop();
@@ -1627,8 +1666,8 @@ public partial class PanelWindow : Window
         InputManager.Current.EnterMenuMode -= OnInputClaimed;
         ReleaseEscape();
         _pointerOnPanel = false;
-        _cardRun++;
-        _cardLater = null;
+        _presentation++;
+        DiscardCardSession();
         AbandonTranslation();
         ResetCopyLabel();
         _speech?.Stop();
@@ -1686,7 +1725,8 @@ public partial class PanelWindow : Window
         PinGlyphEmpty.Visibility = Pinned ? Visibility.Collapsed : Visibility.Visible;
         var state = Pinned ? "已钉住：面板保持显示 · 点一下取消" : "钉住，面板保持显示";
         PinButton.ToolTip = state;
-        System.Windows.Automation.AutomationProperties.SetName(PinButton, state);
+        AutomationProperties.SetName(PinButton, state);
+        AutomationProperties.SetItemStatus(PinButton, Pinned ? "已钉住" : "未钉住");
         UpdateHint();
     }
 
@@ -1731,11 +1771,11 @@ public partial class PanelWindow : Window
         // 会话收敛成状态文字；这里的 catch 罩的是换向组装路径上的意外。
         try
         {
-            // Swapping only makes sense between two named languages; with the
-            // source left to the backend there is nothing to swap it with.
-            (_source, _target) = (_target, _source ?? "English");
-            UpdateDirectionLabel();
-            ResetCopyLabel();
+            // An echo retry may already have changed the pair on screen.
+            var current = _session?.CurrentRequest ?? new TranslationRequest(_original, _target) { SourceLanguage = _source };
+            var next = current.SwapDirection();
+            (_source, _target) = (next.SourceLanguage, next.TargetLanguage);
+            UpdateDirectionLabel(next);
             await RunTranslation();
         }
         catch (Exception failure)
@@ -1764,10 +1804,12 @@ public partial class PanelWindow : Window
         TargetLabel.Text = LanguageDisplay.Name(request.TargetLanguage);
     }
 
-    /// <summary>Lets the application close it for real on shutdown.</summary>
-    public void CloseForGood()
+    protected override void OnClosed(EventArgs e)
     {
         EndPresentation();
-        Close();
+        base.OnClosed(e);
     }
+
+    /// <summary>Lets the application close it for real on shutdown.</summary>
+    public void CloseForGood() => Close();
 }

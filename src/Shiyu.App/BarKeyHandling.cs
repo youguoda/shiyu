@@ -1,7 +1,7 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
-using System.Windows.Media;
 using Shiyu.Core;
 
 namespace Shiyu.App;
@@ -12,6 +12,8 @@ internal partial class BarWindow
 
     /// <summary>Rows as displayed: pinned first, then the rest. Number keys and navigation count these.</summary>
     private IEnumerable<BarCard> VisibleRows => _pinned.Concat(_cards);
+
+    private BarCard RowAt(int index) => index < _pinned.Count ? _pinned[index] : _cards[index - _pinned.Count];
 
     /// <summary>Focus sits in a text field: letters belong to it, arrows move its caret.</summary>
     private static bool IsTyping
@@ -66,7 +68,7 @@ internal partial class BarWindow
         SetSearchIntent(false);
         if (KeyFocus == BarKeyboard.Focus.Search)
         {
-            Cards.Focus();
+            (_cards.Count == 0 && _pinned.Count > 0 ? PinnedList : Cards).Focus();
         }
     }
 
@@ -103,21 +105,32 @@ internal partial class BarWindow
 
     private void Move(int delta)
     {
-        var rows = VisibleRows.ToList();
-        if (rows.Count == 0)
+        var count = _pinned.Count + _cards.Count;
+        if (count == 0)
         {
             return;
         }
 
-        var current = _selected is { } card ? rows.IndexOf(card) : -1;
-        var next = Math.Clamp(current + delta, 0, rows.Count - 1);
-
-        Select(rows[next]);
-        Cards.ScrollIntoView(rows[next]);
+        // Use the owning viewport, not the pin flag: ranked search results
+        // after the first ordinary hit also belong to the main list.
+        var current = -1;
+        if (_selected is { } card)
+        {
+            current = _pinned.IndexOf(card);
+            if (current < 0)
+            {
+                var index = _cards.IndexOf(card);
+                if (index >= 0) current = _pinned.Count + index;
+            }
+        }
+        var next = Math.Clamp(current + delta, 0, count - 1);
+        var row = RowAt(next);
+        Select(row);
+        (next < _pinned.Count ? PinnedList : Cards).ScrollIntoView(row);
 
         // Noted, not followed: the panel waits for the selection to settle so
         // it glides to a still target instead of chasing a scrolling one.
-        RunPreviewCommand(_previewPolicy.SelectionMoved(rows[next].Id));
+        RunPreviewCommand(_previewPolicy.SelectionMoved(row.Id));
     }
 
     // --- key hints (ticket 14) -------------------------------------------------
@@ -150,6 +163,7 @@ internal partial class BarWindow
         foreach (var container in RealizedContainers())
         {
             ApplyKeyHintsTo(
+                container.DataContext as BarCard,
                 Tree.FindDescendant<RowKeyBadge>(container),
                 Tree.FindDescendant<ActionTray>(container));
 
@@ -164,7 +178,7 @@ internal partial class BarWindow
 
                 if (clickable)
                 {
-                    body.Foreground = (Brush)FindResource("Brush.Accent");
+                    body.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Accent");
                     body.TextDecorations = System.Windows.TextDecorations.Underline;
                 }
                 else
@@ -180,11 +194,12 @@ internal partial class BarWindow
     /// One row's hint state — also called for rows realized while Ctrl is
     /// already down, so recycled rows arrive pre-badged rather than blank.
     /// </summary>
-    internal void ApplyKeyHintsTo(RowKeyBadge? badge, ActionTray? tray)
+    internal void ApplyKeyHintsTo(BarCard? card, RowKeyBadge? badge, ActionTray? tray)
     {
         if (badge is not null)
         {
-            badge.Visibility = _keyHintsOn ? Visibility.Visible : Visibility.Collapsed;
+            badge.Visibility = _keyHintsOn && card?.RowKeyText is not null
+                ? Visibility.Visible : Visibility.Collapsed;
         }
 
         tray?.ShowHints(_keyHintsOn);
@@ -277,6 +292,57 @@ internal partial class BarWindow
         RunRefresh(_refreshPolicy.Hidden(BarHideReason.FocusLost));
     }
 
+    private void FocusCommand(UIElement target)
+    {
+        FocusManager.SetFocusedElement(this, target);
+        if (IsActive) target.Focus();
+    }
+
+    private bool RouteCommandKey(KeyEventArgs e)
+    {
+        var command = e.OriginalSource as ButtonBase;
+        var modifiers = Keyboard.Modifiers;
+        if (e.Key == Key.F6 && modifiers == ModifierKeys.None)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat)
+            {
+                if (command is not null) SetSearchIntent(true);
+                FocusCommand(command is null ? BrandButton : SearchBox);
+            }
+            return true;
+        }
+        if (command is null || e.Key == Key.Escape
+            || e.Key == Key.F && modifiers == ModifierKeys.Control) return false;
+
+        // Enter and Space activate the actual button. Never let digit, paste,
+        // preview or delete shortcuts fall through to an unrelated card here.
+        if (e.Key == Key.Tab && modifiers is ModifierKeys.None or ModifierKeys.Shift)
+        {
+            e.Handled = true;
+            ButtonBase[] order = [BrandButton, PinToggle, SettingsButton, .. _kindChips, FavoriteOnly,
+                TagFilter, SubtypeButton, ClearFilters, .. GroupRow.Children.OfType<ButtonBase>(), EmptyClear, UndoButton];
+            var available = order.Where(b => b.IsVisible && b.IsEnabled && b.Focusable).ToArray();
+            if (available.Length == 0) return true;
+            var index = Array.IndexOf(available, command);
+            var step = modifiers == ModifierKeys.Shift ? -1 : 1;
+            FocusCommand(available[(index + step + available.Length) % available.Length]);
+        }
+        else if (e.IsRepeat && e.Key is Key.Enter or Key.Space) e.Handled = true;
+        return true;
+    }
+
+    private void PasteFromEnter(ModifierKeys modifiers, bool repeat)
+    {
+        if (repeat || _selected is not { } card) return;
+        if (modifiers == ModifierKeys.None) PasteEntry(card);
+        else if (modifiers == ModifierKeys.Control)
+        {
+            if (card.Kind == EntryKind.Text) PasteEntry(card, plain: true);
+            else if (_undoPending is null) ShowFeedback("Ctrl+Enter 只适用于文字条目");
+        }
+    }
+
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (_edgeCollapsed)
@@ -307,6 +373,7 @@ internal partial class BarWindow
             return;
         }
 
+        if (RouteCommandKey(e)) return;
         if (e.Key is Key.LeftCtrl or Key.RightCtrl)
         {
             SetKeyHints(true);
@@ -433,12 +500,7 @@ internal partial class BarWindow
 
             case Key.Enter:
                 e.Handled = true;
-                if (!e.IsRepeat && _selected is { } enter)
-                {
-                    // Modifier+Enter pastes as plain text; for stored text the
-                    // two coincide until formatted entries exist (ticket 07).
-                    PasteEntry(enter);
-                }
+                PasteFromEnter(Keyboard.Modifiers, e.IsRepeat);
                 break;
 
             case Key.D1 or Key.NumPad1: NumberedRow(1, e); break;
@@ -531,12 +593,10 @@ internal partial class BarWindow
             return;
         }
 
-        var rows = VisibleRows.ToList();
-
-        if (oneBased <= rows.Count)
+        if (oneBased <= _pinned.Count + _cards.Count)
         {
             e.Handled = true;
-            if (!e.IsRepeat) PasteEntry(rows[oneBased - 1]);
+            if (!e.IsRepeat) PasteEntry(RowAt(oneBased - 1));
         }
     }
 

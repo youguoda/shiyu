@@ -11,6 +11,9 @@ public enum ApplyOutcome
 
     /// <summary>Nothing to apply.</summary>
     NothingStaged,
+
+    /// <summary>A recovery copy must be preserved. Do not claim rollback succeeded.</summary>
+    RecoveryRequired,
 }
 
 /// <summary>
@@ -20,8 +23,8 @@ public enum ApplyOutcome
 ///
 /// It runs inside the NEW executable, launched from the staging directory
 /// while the old one is still running — a process cannot replace its own
-/// files. The sequence: wait the old process out, back the install directory
-/// up, copy the staged files over, and on ANY failure restore the backup. The
+/// files. Wait the old process out, back up the files being replaced, then
+/// commit one file at a time. Undo only committed changes on failure. The
 /// data directory is never touched: history, images and settings survive by
 /// construction, and any database schema change rides the existing
 /// add-only migration path when the new version first opens the store.
@@ -40,82 +43,106 @@ public static class UpdateApply
         int? oldProcessId,
         Func<int, bool> waitForOldProcess)
     {
-        if (!Directory.Exists(stagedDirectory)
-            || !Directory.EnumerateFiles(stagedDirectory, "*", SearchOption.AllDirectories).Any())
-        {
-            return ApplyOutcome.NothingStaged;
-        }
-
-        if (oldProcessId is { } pid && !waitForOldProcess(pid))
-        {
-            // The old version never exited; it is still the bootable one.
-            return ApplyOutcome.RolledBack;
-        }
-
-        if (Directory.Exists(backupDirectory))
-        {
-            Directory.Delete(backupDirectory, recursive: true);
-        }
-        Directory.CreateDirectory(backupDirectory);
-
+        var committed = new Stack<(string Target, string? Backup)>();
+        var created = new Stack<string>();
+        var ownBackup = false;
         try
         {
-            // The rollback copy: everything installed, into the backup.
-            foreach (var entry in Directory.EnumerateFiles(installDirectory, "*", SearchOption.AllDirectories))
+            if (!File.Exists(Path.Combine(stagedDirectory, "Shiyu.App.exe"))) return ApplyOutcome.NothingStaged;
+            if (oldProcessId is { } pid && !waitForOldProcess(pid)) return ApplyOutcome.RolledBack;
+            if (HasRecoveryCopy(backupDirectory)) return ApplyOutcome.RecoveryRequired;
+            if (!Directory.Exists(installDirectory)) return ApplyOutcome.RolledBack;
+
+            var files = Directory.GetFiles(stagedDirectory, "*", SearchOption.AllDirectories);
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            Directory.CreateDirectory(backupDirectory);
+            ownBackup = true;
+            var plan = new List<(string Source, string Target, string? Backup)>(files.Length);
+            foreach (var source in files)
             {
-                var relative = Path.GetRelativePath(installDirectory, entry);
-                var target = Path.Combine(backupDirectory, relative);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Copy(entry, target, overwrite: true);
+                var relative = Path.GetRelativePath(stagedDirectory, source);
+                var target = Path.Combine(installDirectory, relative);
+                string? backup = null;
+                if (File.Exists(target))
+                {
+                    backup = Path.Combine(backupDirectory, relative);
+                    Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
+                    File.Copy(target, backup);
+                }
+                plan.Add((source, target, backup));
             }
 
-            // The swap: staged files over the install. New files arrive,
-            // changed files replace; nothing installed is deleted, so an
-            // unknown file a later version stopped shipping is clutter, not
-            // a casualty.
-            foreach (var entry in Directory.EnumerateFiles(stagedDirectory, "*", SearchOption.AllDirectories))
+            foreach (var (source, target, backup) in plan)
             {
-                var relative = Path.GetRelativePath(stagedDirectory, entry);
-                var target = Path.Combine(installDirectory, relative);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Copy(entry, target, overwrite: true);
+                EnsureParent(Path.GetDirectoryName(target)!, created);
+                Publish(source, target, overwrite: backup is not null);
+                committed.Push((target, backup));
             }
         }
         catch (Exception failure)
         {
-            // 换装失败走回滚，调用方（finalizer）自有 trace；但 O-24 要求
-            // 任何路径都留一行——本进程通常还没挂 sink，这里是自记录的
-            // 保险，挂了 sink 的宿主照收。
             Log.Event(LogEvent.UpdateApplyFailed, failure, ("stage", 2));
-            Restore(backupDirectory, installDirectory);
+            // A locked file that was never replaced must not block restoration
+            // of the rest. Nor is a partial backup ever copied over the install.
+            var restored = true;
+            foreach (var (target, backup) in committed)
+            {
+                restored &= Attempt(() =>
+                {
+                    if (backup is null) File.Delete(target);
+                    else Publish(backup, target, overwrite: true);
+                });
+            }
+            foreach (var directory in created)
+                restored &= Attempt(() => Directory.Delete(directory, recursive: false));
+            if (!restored) return ApplyOutcome.RecoveryRequired;
+            if (ownBackup) Attempt(() => Directory.Delete(backupDirectory, recursive: true));
             return ApplyOutcome.RolledBack;
         }
 
-        Directory.Delete(backupDirectory, recursive: true);
+        Attempt(() => Directory.Delete(backupDirectory, recursive: true));
         return ApplyOutcome.Applied;
     }
 
-    /// <summary>
-    /// Puts the backup back, file by file, best effort. Called only from the
-    /// failure path — and the failure path must not throw.
-    /// </summary>
-    private static void Restore(string backupDirectory, string installDirectory)
+    internal static bool HasRecoveryCopy(string backupDirectory) =>
+        Directory.Exists(backupDirectory) && Directory.EnumerateFileSystemEntries(backupDirectory).Any();
+
+    private static void EnsureParent(string directory, Stack<string> created)
+    {
+        if (Directory.Exists(directory)) return;
+        if (Path.GetDirectoryName(directory) is { } parent) EnsureParent(parent, created);
+        Directory.CreateDirectory(directory);
+        created.Push(directory);
+    }
+
+    // Never truncate an installed file during a copy (e.g. if the disk fills).
+    // The final rename stays on the target's volume, even with a moved library.
+    private static void Publish(string source, string target, bool overwrite)
+    {
+        var temporary = Path.Combine(Path.GetDirectoryName(target)!, $".shiyu-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.Copy(source, temporary);
+            File.Move(temporary, target, overwrite);
+        }
+        catch
+        {
+            Attempt(() => File.Delete(temporary));
+            throw;
+        }
+    }
+
+    private static bool Attempt(Action action)
     {
         try
         {
-            foreach (var entry in Directory.EnumerateFiles(backupDirectory, "*", SearchOption.AllDirectories))
-            {
-                var relative = Path.GetRelativePath(backupDirectory, entry);
-                var target = Path.Combine(installDirectory, relative);
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Copy(entry, target, overwrite: true);
-            }
+            action();
+            return true;
         }
-        catch (Exception failure) when (
-            failure is IOException or UnauthorizedAccessException)
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
         {
-            // expected: 回滚自己失败意味着杀软在换装途中隔离了文件或更糟；
-            // 备份目录被特意留下，缺什么可手工找回。失败路径不得再抛。
+            Log.Event(LogEvent.UpdateApplyFailed, failure, ("stage", 3));
+            return false;
         }
     }
 }

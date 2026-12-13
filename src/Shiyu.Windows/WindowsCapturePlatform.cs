@@ -24,7 +24,7 @@ public sealed class WindowsCapturePlatform(MessageWindow window, WindowsClipboar
 
     public ClipboardBackup? Backup() => Snapshots.Backup();
 
-    public bool Restore(ClipboardBackup backup) => Snapshots.Restore(backup);
+    public bool Restore(ClipboardBackup backup, uint? expectedSequence = null) => Snapshots.Restore(backup, expectedSequence);
 
     /// <summary>拾语的写入都以这扇消息窗为 owner（<see cref="WindowsClipboardWriter"/>）。</summary>
     public bool OwnsClipboard() => NativeMethods.GetClipboardOwner() == window.Handle;
@@ -109,8 +109,8 @@ public sealed class WindowsCapturePlatform(MessageWindow window, WindowsClipboar
     /// puts the user's clipboard back through <see cref="Restore"/>, which
     /// keeps more than text; this is for writing Shiyu's own text.
     /// </summary>
-    public bool WriteClipboardText(string? text)
-        => text is null ? writer.Clear() : writer.SetText(text);
+    public bool WriteClipboardText(string? text, uint? expectedSequence = null)
+        => text is null ? writer.Clear(expectedSequence) : writer.SetText(text, expectedSequence);
 
     public void SendCopyKeystroke() => SendWithControl(NativeMethods.VkC);
 
@@ -132,8 +132,9 @@ public sealed class WindowsCapturePlatform(MessageWindow window, WindowsClipboar
         var inputs = ControlKeystroke.For(key, IsDown)
             .Select(stroke => Key(stroke.Key, stroke.Up))
             .ToArray();
-        NativeMethods.SendInput(
+        var sent = NativeMethods.SendInput(
             (uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.Input>());
+        if (sent != inputs.Length) throw new ClipboardUnavailableException("未能完整发送快捷键。");
     }
 
     private static bool IsDown(ushort key) => (NativeMethods.GetAsyncKeyState(key) & 0x8000) != 0;

@@ -34,10 +34,11 @@ internal enum InfoBarSeverity
 /// 并按档位挂 LiveSetting：错误/警示 Assertive，其余 Polite（状态变化会
 /// 被朗读）。
 /// </summary>
-internal sealed class InfoBar : ContentControl
+internal sealed partial class InfoBar : ContentControl
 {
     public static readonly DependencyProperty TitleProperty = DependencyProperty.Register(
-        nameof(Title), typeof(string), typeof(InfoBar), new FrameworkPropertyMetadata(string.Empty));
+        nameof(Title), typeof(string), typeof(InfoBar),
+        new FrameworkPropertyMetadata(string.Empty, (d, _) => ((InfoBar)d).SyncAutomation()));
 
     /// <summary>标题，BodyStrong。</summary>
     public string Title
@@ -68,7 +69,8 @@ internal sealed class InfoBar : ContentControl
     }
 
     public static readonly DependencyProperty IsOpenProperty = DependencyProperty.Register(
-        nameof(IsOpen), typeof(bool), typeof(InfoBar), new FrameworkPropertyMetadata(true));
+        nameof(IsOpen), typeof(bool), typeof(InfoBar),
+        new FrameworkPropertyMetadata(true, (d, _) => ((InfoBar)d).SyncAutomation()));
 
     /// <summary>False 即整条收起（关闭钮或代码都走它）。</summary>
     public bool IsOpen
@@ -88,7 +90,17 @@ internal sealed class InfoBar : ContentControl
 
     private const string ClosePart = "PART_CloseButton";
 
-    public InfoBar() => SetResourceReference(StyleProperty, "InfoBar");
+    public InfoBar()
+    {
+        SetResourceReference(StyleProperty, "InfoBar");
+        // Listen on the bar, not a template child that can outlive it.
+        AddHandler(Button.ClickEvent, new RoutedEventHandler((_, e) =>
+        {
+            if (IsClosable && e.OriginalSource is Button button && button == GetTemplateChild(ClosePart))
+                IsOpen = false;
+        }));
+        IsVisibleChanged += (_, _) => SyncAutomation();
+    }
 
     /// <summary>
     /// ContentControl 默认不建 peer（票 22 留尾的根因）：整条在 UIA 控件视图
@@ -103,17 +115,16 @@ internal sealed class InfoBar : ContentControl
     public override void OnApplyTemplate()
     {
         base.OnApplyTemplate();
-        if (GetTemplateChild(ClosePart) is Button close)
-        {
-            close.Click += (_, _) => IsOpen = false;
-        }
-
         SyncAutomation();
     }
 
     private sealed class InfoBarAutomationPeer(InfoBar owner) : FrameworkElementAutomationPeer(owner)
     {
         protected override string GetClassNameCore() => nameof(InfoBar);
+
+        // The template collapses its root, not the ContentControl itself.
+        protected override bool IsControlElementCore() => owner.IsOpen && base.IsControlElementCore();
+        protected override bool IsContentElementCore() => owner.IsOpen && base.IsContentElementCore();
 
         /// <summary>状态条的第一身份是一句会被朗读的文本，不是容器。</summary>
         protected override AutomationControlType GetAutomationControlTypeCore()
@@ -134,6 +145,12 @@ internal sealed class InfoBar : ContentControl
     /// <summary>把状态、标题、正文合成屏幕阅读器念的一句话，并按档位定 LiveSetting。</summary>
     private void SyncAutomation()
     {
+        if (!IsOpen || !IsVisible)
+        {
+            _lastAnnouncement = null;
+            AutomationProperties.SetName(this, string.Empty);
+            return;
+        }
         var severity = Severity switch
         {
             InfoBarSeverity.Success => "成功",
@@ -153,5 +170,33 @@ internal sealed class InfoBar : ContentControl
             Severity is InfoBarSeverity.Danger or InfoBarSeverity.Caution
                 ? AutomationLiveSetting.Assertive
                 : AutomationLiveSetting.Polite);
+        QueueAnnouncement();
     }
+
+    private string? _lastAnnouncement;
+    private bool _queued;
+
+    // Title, Message and Visibility change separately. Announce only the
+    // final visible sentence; never read an old error after dismiss/retry.
+    private void QueueAnnouncement()
+    {
+        if (_queued) return;
+        _queued = true;
+        Dispatcher.InvokeAsync(() =>
+        {
+            _queued = false;
+            if (!IsOpen || !IsVisible || string.IsNullOrWhiteSpace(Message)) return;
+            var name = AutomationProperties.GetName(this);
+            if (name == _lastAnnouncement) return;
+            _lastAnnouncement = name;
+            var peer = UIElementAutomationPeer.FromElement(this);
+            if (peer is null && AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+                peer = UIElementAutomationPeer.CreatePeerForElement(this);
+            if (peer is null) return;
+            peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            NoteAnnouncement();
+        }, System.Windows.Threading.DispatcherPriority.Background);
+    }
+
+    partial void NoteAnnouncement();
 }

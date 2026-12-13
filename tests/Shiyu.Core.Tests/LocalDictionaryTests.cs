@@ -149,6 +149,13 @@ public class LocalDictionaryTests
     }
 
     [Fact]
+    public async Task A_cancelled_offline_lookup_does_not_return_a_card()
+    {
+        using var tiny = new TinyDictionary();
+        Assert.Null(await tiny.Open().LookupAsync("go", new CancellationToken(canceled: true)));
+    }
+
+    [Fact]
     public async Task A_local_hit_never_waits_for_the_network()
     {
         using var tiny = new TinyDictionary();

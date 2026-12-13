@@ -16,6 +16,35 @@ public class TagsAndPinningTests
     }
 
     [Fact]
+    public void A_suggestion_reports_only_new_links_and_notifies_once()
+    {
+        using var database = new TempDatabase();
+        using var store = Seeded(database, out var first, out var second);
+        store.AddTag(first.Id, "Work");
+        var notifications = 0;
+        store.Changed += () => notifications++;
+
+        Assert.Equal(1, store.TryApplySuggestedTag([first, second], "work"));
+        Assert.Equal(1, notifications);
+        Assert.Equal(["Work"], store.TagsOf(first.Id));
+        Assert.Equal(["Work"], store.TagsOf(second.Id));
+        Assert.Equal(0, store.TryApplySuggestedTag([first, second], "Work"));
+    }
+
+    [Fact]
+    public void Removed_or_changed_sources_prevent_the_entire_suggestion_from_being_applied()
+    {
+        using var database = new TempDatabase();
+        using var store = Seeded(database, out var first, out var second);
+        Assert.Null(store.TryApplySuggestedTag([first, second with { Text = "previous" }], "review"));
+        Assert.Empty(store.TagsOf(first.Id));
+        store.Delete(second.Id);
+        Assert.Null(store.TryApplySuggestedTag([first, second], "review"));
+        Assert.Empty(store.TagsOf(first.Id));
+        Assert.Empty(store.AllTags());
+    }
+
+    [Fact]
     public void A_tag_can_be_attached_and_read_back()
     {
         using var database = new TempDatabase();

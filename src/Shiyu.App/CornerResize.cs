@@ -68,11 +68,9 @@ internal static class CornerResize
             return new Size(double.PositiveInfinity, double.PositiveInfinity);
         }
 
-        var work = ScreenGeometry.WorkAreaAt(new ScreenPoint(rect.Left, rect.Top));
-        var scale = PresentationSource.FromVisual(window)?.CompositionTarget?.TransformToDevice
-            ?? System.Windows.Media.Matrix.Identity;
+        var monitor = ScreenGeometry.LayoutAround(rect);
         return new Size(
-            Math.Max(1, work.Right - rect.Left) / scale.M11,
-            Math.Max(1, work.Bottom - rect.Top) / scale.M22);
+            Math.Max(1, monitor.Work.Right - rect.Left) / monitor.ScaleX,
+            Math.Max(1, monitor.Work.Bottom - rect.Top) / monitor.ScaleY);
     }
 }

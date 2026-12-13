@@ -17,7 +17,7 @@ namespace Shiyu.App;
 /// preview-churn 的管理窗编排（用户实录 2026-10-20：预览弹窗新旧内容叠显、跨条串台、图片
 /// 缩放卡顿——测试方案的复现与测量段）。判断在应用里做完，日志只收 ASCII；不碰真剪贴板：
 /// 动作矩阵里只点 save-as-new（只写探针自己的库）与 copy-image（对没有原图文件的条目
-/// 是无操作）。工作台拖动、锚点和缩放测试会移动光标，脚本侧有 Test-UserPresent 守卫。
+/// 是无操作）。桌面版工作台、锚点和缩放会移动光标；本地版不走指针路径。
 /// </summary>
 internal partial class BarWindow
 {
@@ -74,10 +74,8 @@ internal partial class BarWindow
     /// <summary>真实悬停路径出预览（同 RunPreviewCommand 的 Open 臂，BarPreview.cs:31-33）。</summary>
     internal async Task<bool> ProbeShowPreviewForAsync(BarCard card)
     {
-        var scale = PresentationSource.FromVisual(this)?.CompositionTarget?.TransformToDevice
-            ?? Matrix.Identity;
         EnsurePreview().ShowFor(card, PlacementAnchor(AnchorFor(card) ?? WindowRect()), slide: false,
-            scaleX: scale.M11, scaleY: scale.M22, band: ZBandPolicy.FollowsHost(Topmost));
+            band: ZBandPolicy.FollowsHost(Topmost));
         for (var waited = 0; waited < 30
             && (_preview is not { IsVisible: true } || _preview.CardId != card.Id); waited++)
         {
@@ -150,10 +148,46 @@ internal partial class BarWindow
 
     // --- preview-workbench：跨显陈旧矩阵 ----------------------------------------
 
+    internal static async void ProbeLocalWorkbench(AppShell shell)
+    {
+        if (!shell.IsProbe || !DebugOverrides.FakeBackend || DebugOverrides.ProbeClipboard
+            || DebugOverrides.ProbeDirectory is not { } directory) return;
+        var io = new PasteFixture();
+        var bar = new BarWindow(shell.Store, shell.Icons, io, new SelectionCapture(io),
+            shell.Settings with { BarPinned = true, PreviewOnHover = false, BarEdgeDock = false },
+            shell.FileIcons, shell.FileProbe)
+        { ShowActivated = false, IsHitTestVisible = false, Topmost = false };
+        var log = new StringBuilder();
+        try
+        {
+            bar.Show();
+            bar.EnsurePreview().IsHitTestVisible = false;
+            await ProbeSettleAsync();
+            log.Append(await bar.ProbeWorkbenchMatrixAsync(localInput: true));
+        }
+        catch (Exception failure)
+        {
+            // expected: a missing step is a failure, never log the underlying item.
+            log.AppendLine($"error|type={failure.GetType().Name}|at={failure.TargetSite?.Name}");
+        }
+        finally
+        {
+            bar.Close();
+            log.AppendLine($"local|writes={io.Writes}|pastes={io.Pastes}|pointer={ProbePointerRequested}");
+            File.WriteAllText(Path.Combine(directory, "preview-workbench-local.log"), log.AppendLine("done").ToString());
+        }
+    }
+
     /// <summary>钉 textA 改草稿 → 拔 → 预览 textB → 未钉点遗留芯片 → 钉/拔 3 轮再点 →
     /// 文字→图片→链接 → 图片平移后换图 → 钉着删卡 → Esc 与双击。逐段一行。</summary>
-    internal async Task<string> ProbeWorkbenchMatrixAsync()
+    internal async Task<string> ProbeWorkbenchMatrixAsync(bool localInput = false)
     {
+        void ZoomIn(PreviewWindow window)
+        {
+            if (localInput) window.ProbeLocalWheel(window.ProbeBoxCenterOnScreen, 120);
+            else window.ProbeWheel(120);
+        }
+
         var log = new StringBuilder();
         var textA = ProbeFindCard(card => card.Text.Contains("01 - short placeholder", StringComparison.Ordinal));
         var textB = ProbeFindCard(card => card.Text.Contains("placeholder line 02", StringComparison.Ordinal));
@@ -221,7 +255,7 @@ internal partial class BarWindow
         var imgEditVisible = _preview.ProbeEditHostVisible;
         for (var tick = 0; tick < 4; tick++)
         {
-            _preview.ProbeWheel(120);
+            ZoomIn(_preview);
             await Task.Delay(60);
         }
 
@@ -236,26 +270,107 @@ internal partial class BarWindow
             $"w|step=D-text-image-link|imgChips={imgChips}|imgEditVisible={imgEditVisible}|scaleAfterWheel={scaleAfterWheel:F6}|linkChips={linkChips}|crossClicked={crossClicked}|fired={ProbeSinkFired - firedBefore}|{ProbeSinkLine}"));
         await ClosePreviewAsync();
 
+        if (localInput)
+        {
+            foreach (var bottomRight in new[] { false, true })
+            {
+                if (!await ProbeShowPreviewForAsync(img1) || _preview is not { } panel) break;
+                panel.ProbeClickPin();
+                if (!await ProbeWaitOriginalAsync()) break;
+                await ProbeSettleAsync();
+                var at = panel.ProbeCornerAnchor(bottomRight);
+                var initial = panel.ProbeLocalAt(at);
+                var pixels = panel.ProbeDisplayedPixels();
+                var contained = panel.ProbeInsideWorkArea();
+                panel.ProbeLocalWheel(at, 120);
+                await ExpressionFlow.Wait(() => panel.ProbeWheelIdle);
+                await ProbeSettleAsync();
+                var drift = ProbeDistance(initial, panel.ProbeLocalAt(at));
+                var up = panel.ProbeDisplayedPixels();
+                contained &= panel.ProbeInsideWorkArea();
+                var scaled = Math.Abs(up.Width - 1.25 * pixels.Width) <= 2 && Math.Abs(up.Height - 1.25 * pixels.Height) <= 2;
+                panel.ProbeLocalWheel(at, -120);
+                await ExpressionFlow.Wait(() => panel.ProbeWheelIdle);
+                await ProbeSettleAsync();
+                var back = ProbeDistance(initial, panel.ProbeLocalAt(at));
+                var restored = panel.ProbeDisplayedPixels();
+                contained &= panel.ProbeInsideWorkArea();
+                scaled &= Math.Abs(restored.Width - pixels.Width) <= 2 && Math.Abs(restored.Height - pixels.Height) <= 2;
+                var corner = bottomRight ? "end" : "start";
+                log.AppendLine(FormattableString.Invariant(
+                    $"w|step=corner-{corner}|contained={contained}|scaled={scaled}|up={drift:F3}|back={back:F3}"));
+                await ClosePreviewAsync();
+            }
+        }
+
         // E. 图片→图片：缩放/平移原样带进下一张。
         await ProbeShowPreviewForAsync(img1);
         _preview!.ProbeClickPin();
         await Task.Delay(300);
         _ = _preview.ProbeZoomCosts();
-        for (var tick = 0; tick < 4; tick++) _preview.ProbeWheel(120);
+        for (var tick = 0; tick < 4; tick++) ZoomIn(_preview);
         await Task.Delay(200);
         var burstScale = _preview.ProbeScale;
         log.AppendLine(FormattableString.Invariant(
             $"w|step=burst|scale={burstScale:F6}|{_preview.ProbeZoomCosts()}"));
-        var center = _preview.ProbeImageCenter;
-        await _preview.ProbePressAtAsync(center.X, center.Y);
-        await _preview.ProbeMoveToAsync(center.X + 40, center.Y + 20);
-        await _preview.ProbeReleaseAsync();
+        // Four ticks still fit on some displays. Measure the burst first,
+        // then get a genuinely pannable viewport before testing a card switch.
+        for (var extra = 0; extra < 6 && _preview.ProbeOverflow <= 1.001; extra++)
+        {
+            ZoomIn(_preview);
+            await Task.Delay(100);
+        }
+        var beforePan = _preview.ProbeOrigin;
+        if (localInput) _preview.ProbeLocalPan(40, 20);
+        else
+        {
+            var center = _preview.ProbeImageCenter;
+            await _preview.ProbePressAtAsync(center.X, center.Y);
+            await _preview.ProbeMoveToAsync(center.X + 40, center.Y + 20);
+            await _preview.ProbeReleaseAsync();
+        }
         var originAfterPan = _preview.ProbeOrigin;
-        _preview.ProbeWheel(120); // 尚未布局的下一拍也不能串到下一张图。
+        ZoomIn(_preview); // 尚未布局的下一拍也不能串到下一张图。
         await ClosePreviewAsync();
         await ProbeShowPreviewForAsync(img2);
         log.AppendLine(FormattableString.Invariant(
-            $"w|step=E-image-image|originAfterPan={originAfterPan}|scale={_preview!.ProbeScale:F6}|origin={_preview.ProbeOrigin}"));
+            $"w|step=E-image-image|originAfterPan={originAfterPan}|panChanged={originAfterPan != beforePan}|scale={_preview!.ProbeScale:F6}|origin={_preview.ProbeOrigin}"));
+        if (localInput)
+        {
+            var panel = _preview;
+            var original = panel.ProbeDisplayedPixels();
+            async Task<bool> Burst(int delta, int count, double ratio)
+            {
+                var at = panel.ProbeBoxCenterOnScreen;
+                for (var i = 0; i < count; ++i) panel.ProbeLocalWheel(at, delta);
+                await ExpressionFlow.Wait(() => panel.ProbeWheelIdle);
+                var actual = panel.ProbeDisplayedPixels();
+                return Math.Abs(panel.ProbeScale - ratio) < .0001
+                    && Math.Abs(actual.Width - original.Width * ratio) <= 2
+                    && Math.Abs(actual.Height - original.Height * ratio) <= 2;
+            }
+            _ = panel.ProbeZoomCosts();
+            var fine = await Burst(15, 8, 1.25);
+            var costs = panel.ProbeZoomCosts();
+            var back = await Burst(-120, 1, 1);
+            var doubleStep = await Burst(240, 1, 1.5625);
+            var restored = await Burst(-60, 4, 1);
+            log.AppendLine($"w|step=precision|fine={fine}|back={back}|double={doubleStep}|restored={restored}|{costs}");
+
+            var dpi = VisualTreeHelper.GetDpi(panel).DpiScaleX;
+            var centerBefore = panel.ProbeImageCenterOnScreen;
+            for (var i = 0; i < 40; i++) panel.ProbeLocalWheel(centerBefore, -120);
+            await ExpressionFlow.Wait(() => panel.ProbeWheelIdle);
+            var centerAfter = panel.ProbeImageCenterOnScreen;
+            var floorSize = panel.ProbeDisplayedPixels();
+            for (var i = 0; i < 4; i++) panel.ProbeLocalWheel(centerAfter, 120);
+            await ExpressionFlow.Wait(() => panel.ProbeWheelIdle);
+            var centerGrown = panel.ProbeImageCenterOnScreen;
+            var grown = panel.ProbeDisplayedPixels();
+            log.AppendLine(FormattableString.Invariant(
+                $"w|step=minimum|floor={floorSize.Width / dpi:F3}|grow={grown.Width / dpi:F3}|shrinkDrift={(centerAfter - centerBefore).Length / dpi:F3}|growDrift={(centerGrown - centerAfter).Length / dpi:F3}"));
+            log.AppendLine("w|step=dismissing|" + await panel.ProbeDismissingImage());
+        }
         await ClosePreviewAsync();
 
         // F. 钉着删卡：强制收起跳过视觉复位——图钉、元信息行、下一击的语义全串。
@@ -292,11 +407,11 @@ internal partial class BarWindow
         await Task.Delay(300);
         for (var tick = 0; tick < 4; tick++)
         {
-            _preview.ProbeWheel(120);
+            ZoomIn(_preview);
             await Task.Delay(60);
         }
 
-        await _preview.ProbeDoubleClickAsync();
+        await _preview.ProbeDoubleClickAsync(localInput);
         await Task.Delay(250);
         log.AppendLine(FormattableString.Invariant(
             $"w|step=G-esc-dblclick|editStillVisible={editStillVisible}|square={_preview.ProbeSquare}|size={_preview.ProbeWindowSize}|scaleAfterDblClick={_preview.ProbeScale:F6}"));
@@ -307,19 +422,27 @@ internal partial class BarWindow
         _preview!.ProbeClickPin();
         await Task.Delay(300);
         var xy0 = _preview.ProbeWindowXY;
-        var hCenter = _preview.ProbeImageCenter;
-        var startedDrag = await _preview.ProbePressAtAsync(hCenter.X, hCenter.Y);
-        var atStart = _preview.ProbeDragState();
-        var movedDrag = await _preview.ProbeMoveToAsync(hCenter.X + 60, hCenter.Y + 40);
-        var atMove = _preview.ProbeDragState();
-        await _preview.ProbeReleaseAsync();
+        var step = "H-local-move";
+        var drag = "";
+        if (localInput) _preview.ProbeLocalMove();
+        else
+        {
+            step = "H-window-drag";
+            var hCenter = _preview.ProbeImageCenter;
+            var startedDrag = await _preview.ProbePressAtAsync(hCenter.X, hCenter.Y);
+            var atStart = _preview.ProbeDragState();
+            var movedDrag = await _preview.ProbeMoveToAsync(hCenter.X + 60, hCenter.Y + 40);
+            var atMove = _preview.ProbeDragState();
+            await _preview.ProbeReleaseAsync();
+            drag = $"|pressed={startedDrag}|moved={movedDrag}|start={atStart}|move={atMove}";
+        }
         await Task.Delay(150);
         var xy1 = _preview.ProbeWindowXY;
         await ProbeShowPreviewForAsync(img1);   // 同卡再显：不许回锚。
         await ProbeSettleAsync();
         var xy2 = _preview.ProbeWindowXY;
         log.AppendLine(FormattableString.Invariant(
-            $"w|step=H-window-drag|xy0={xy0}|xy1={xy1}|xy2={xy2}|pressed={startedDrag}|moved={movedDrag}|pinned={_preview.ProbePinned}|start={atStart}|move={atMove}"));
+            $"w|step={step}|xy0={xy0}|xy1={xy1}|xy2={xy2}|pinned={_preview.ProbePinned}{drag}"));
         await ClosePreviewAsync();
 
         // I. 颜色条目：芯片表只有「复制色值」——不碰剪贴板，只验表。
@@ -587,7 +710,7 @@ internal partial class BarWindow
 
     // --- preview-zoom-perf：滚轮/平移的响应度 ------------------------------------
 
-    internal async Task<string> ProbeZoomPerfAsync()
+    internal async Task<string> ProbeZoomPerfAsync(bool localInput, App.ZoomCopyLoad? copies)
     {
         var log = new StringBuilder();
         var large = ProbeFindCard(card => card.Kind == EntryKind.Image && card.PixelWidth == 3840);
@@ -599,16 +722,78 @@ internal partial class BarWindow
 
         // Rendering 的订阅本身会让 WPF 不停渲染静止窗口。相同负载独立跑两次，
         // 第一遍测输入、第二遍测帧隙；第二遍的输入延迟也保留在原始日志供交叉排查。
-        await ProbeZoomRoundsAsync(large, "large", log, withPan: true, frames: false);
-        await ProbeZoomRoundsAsync(small, "small", log, withPan: false, frames: false);
-        await ProbeZoomRoundsAsync(large, "largeFrames", log, withPan: true, frames: true);
-        await ProbeZoomRoundsAsync(small, "smallFrames", log, withPan: false, frames: true);
+        foreach (var frames in new[] { false, true })
+        {
+            var suffix = frames ? "Frames" : "";
+            await ProbeZoomRoundsAsync(large, "large" + suffix, log, withPan: true, frames, localInput, copies);
+            await ProbeZoomRoundsAsync(small, "small" + suffix, log, withPan: false, frames, localInput, copies);
+        }
+        if (localInput) await ProbeLocalAnchorAsync(log);
         return log.ToString();
     }
 
+    private async Task ProbeLocalAnchorAsync(StringBuilder log)
+    {
+        var image = ProbeFindCard(card => card.Kind == EntryKind.Image && card.PixelWidth == 800);
+        if (image is null || !await ProbeShowPreviewForAsync(image) || _preview is not { } preview) return;
+        preview.ProbeClickPin();
+        await Task.Delay(300);
+        if (!await ProbeWaitOriginalAsync()) return;
+        // The transition can occur before or after 1.25^4 depending on
+        // the work area. A missing transition must not read as zero drift.
+        var ticks = 0;
+        var crossing = double.NaN;
+        var peak = 0d;
+        void Observe(double distance, int step)
+        {
+            if (distance < 0 || Math.Abs(preview.ProbeScale - Math.Pow(1.25, step)) > .001)
+                peak = double.NaN;
+            else peak = Math.Max(peak, distance);
+        }
+        while (ticks < 4 || (preview.ProbeOverflow <= 1.001 && ticks < 8))
+        {
+            var fitted = preview.ProbeOverflow <= 1.001;
+            var center = preview.ProbeBoxCenterOnScreen;
+            var start = preview.ProbeLocalAt(center);
+            var xy = preview.ProbeWindowXY;
+            preview.ProbeLocalWheel(center, 120);
+            await Task.Delay(ticks < 4 ? 80 : 100);
+            await ProbeSettleAsync();
+            ticks++;
+            var end = preview.ProbeLocalAt(center);
+            Observe(ProbeDistance(start, end), ticks);
+            if (!fitted || preview.ProbeOverflow <= 1.001) continue;
+            crossing = ProbeDistance(start, end);
+            log.AppendLine(FormattableString.Invariant(
+                $"cross|tick={ticks}|start={start}|end={end}|from={xy}|to={preview.ProbeWindowXY}|overflow={preview.ProbeOverflow:F4}|drift={crossing:F3}"));
+        }
+        var origin = preview.ProbeOrigin;
+        preview.ProbeLocalPan(40, 20);
+        var moved = origin != preview.ProbeOrigin && Math.Abs(preview.ProbeScale - Math.Pow(1.25, ticks)) < 0.001;
+        var at = preview.ProbeBoxCenterOnScreen;
+        var before = preview.ProbeLocalAt(at);
+        var total = Math.Min(9, ticks + 4);
+        for (var i = ticks; i < total; i++)
+        {
+            preview.ProbeLocalWheel(at, 120);
+            await Task.Delay(80);
+            await ProbeSettleAsync();
+            Observe(ProbeDistance(before, preview.ProbeLocalAt(at)), i + 1);
+        }
+        var after = preview.ProbeLocalAt(at);
+        moved &= Math.Abs(preview.ProbeScale - Math.Pow(1.25, total)) < 0.001;
+        for (var i = 0; i < total; i++) preview.ProbeLocalWheel(at, -120);
+        await Task.Delay(250);
+        var settled = Math.Abs(preview.ProbeScale - 1) < 0.001 && preview.ProbeOverflow == 1;
+        log.AppendLine(FormattableString.Invariant(
+            $"anchor|img=local|moved={moved}|settled={settled}|crossing={crossing:F3}|drift={ProbeDistance(before, after):F3}|shrinkDrift={ProbeDistance(after, preview.ProbeLocalAt(at)):F3}|steps={total}|peak={peak:F3}"));
+        await ClosePreviewAsync();
+    }
+
     /// <summary>放大 120 拍（+ 平移 30 拍 + 收尾 40 拍）逐段量：Input 针（UI 线程）与
-    /// CompositionTarget.Rendering 帧间隙（渲染线程——HighQuality 重滤波的卡顿只有这里抓得到）。</summary>
-    private async Task ProbeZoomRoundsAsync(BarCard card, string label, StringBuilder log, bool withPan, bool frames)
+    /// CompositionTarget.Rendering 回调间隙（WPF 帧节奏，不代表显示器实际呈现时刻）。</summary>
+    private async Task ProbeZoomRoundsAsync(BarCard card, string label, StringBuilder log, bool withPan,
+        bool frames, bool localInput, App.ZoomCopyLoad? copies)
     {
         await ProbeShowPreviewForAsync(card);
         if (_preview is not { IsVisible: true } preview)
@@ -621,7 +806,7 @@ internal partial class BarWindow
         await Task.Delay(300);
         await ProbeWaitOriginalAsync();
         var wheelAt = preview.ProbeBoxCenterOnScreen;
-        if (!preview.ProbeCursorToScreen(wheelAt.X, wheelAt.Y))
+        if (!localInput && !preview.ProbeCursorToScreen(wheelAt.X, wheelAt.Y))
         {
             log.AppendLine($"zoom|img={label}|cursor=False|error={preview.ProbeCursorError}");
             await ClosePreviewAsync();
@@ -631,6 +816,10 @@ internal partial class BarWindow
         _ = preview.ProbeZoomCosts(); // 清掉上一张图收尾缩小和双击的样本。
 
         var clock = Stopwatch.StartNew();
+        var tracing = localInput && DebugOverrides.ProbeText is "wheel-trace" or "mixed-trace";
+        bool SamePreview() => _preview == preview && preview.ProbePinned && preview.IsVisible && preview.CardId == card.Id;
+        var retained = true;
+        var traces = new List<WheelTimeline>(2);
         var started = new Dictionary<DispatcherOperation, long>();
         long longest = 0;
         long busy = 0;
@@ -639,8 +828,12 @@ internal partial class BarWindow
         {
             if (started.Remove(e.Operation, out var at))
             {
-                var took = clock.ElapsedTicks - at;
+                var end = clock.ElapsedTicks;
+                var took = end - at;
                 longest = Math.Max(longest, took);
+                // Re-entrant dispatcher work is part of its outer operation.
+                if (started.Count != 0) return;
+                preview.ProbeTimeline?.Operation(at, end, e.Operation.Priority);
                 busy += took;
             }
         }
@@ -664,14 +857,10 @@ internal partial class BarWindow
         void OnRendering(object? sender, EventArgs e)
         {
             var now = clock.Elapsed;
+            preview.ProbeTimeline?.Frame();
             gaps.Add((now - lastFrame).TotalMilliseconds);
             lastFrame = now;
         }
-
-        if (frames) CompositionTarget.Rendering += OnRendering;
-        Dispatcher.Hooks.OperationStarted += OnStarted;
-        Dispatcher.Hooks.OperationCompleted += OnEnded;
-        Dispatcher.Hooks.OperationAborted += OnEnded;
 
         static double At(List<double> values, double share)
         {
@@ -686,130 +875,211 @@ internal partial class BarWindow
 
         void Emit(string name, Stopwatch watch, int latFrom, int gapFrom, long busyFrom)
         {
+            preview.ProbeTimeline?.Stop();
+            preview.ProbeTimeline = null;
             var input = latencies.Skip(latFrom).ToList();
             var frame = gaps.Skip(gapFrom).ToList();
             var longestMs = longest * 1000.0 / Stopwatch.Frequency;
             var busyPct = 100.0 * (busy - busyFrom) / Math.Max(1, watch.ElapsedTicks);
             log.AppendLine(FormattableString.Invariant(
-                $"{name}|img={label}|ms={watch.Elapsed.TotalMilliseconds:F0}|pings={input.Count}|inputMaxMs={At(input, 0.999):F0}|inputP95Ms={At(input, 0.95):F0}|longestOpMs={longestMs:F0}|busyPct={busyPct:F0}|frames={frame.Count}|gapMaxMs={At(frame, 0.999):F0}|gapP95Ms={At(frame, 0.95):F0}"));
+                $"{name}|img={label}|ms={watch.Elapsed.TotalMilliseconds:F0}|pings={input.Count}|inputMaxMs={At(input, 1):F3}|inputP95Ms={At(input, 0.95):F3}|longestOpMs={longestMs:F3}|busyPct={busyPct:F0}|frames={frame.Count}|gapMaxMs={At(frame, 1):F3}|gapP95Ms={At(frame, 0.95):F3}"));
+            longest = 0;
         }
 
         // UI 线程上的 await Delay 会把后续轮次按 Normal 插到 Input 前面，
         // 即便只发空轮次也测到了 74ms P95。改从后台按原 16ms 间隔独立投递到输入队列。
         // 不等 UI 消化上一拍才发下一拍；保留原有采样，另量所有滚轮从入队到处理的时间。
-        async Task WheelBurst(int count, int delta)
+        async Task<List<double>> DispatchBurst(int count, int delta)
         {
             var waits = new List<double>();
+            var limitReached = 0;
             await Task.Run(async () =>
             {
-                var dispatched = new Task[count];
+                var dispatched = new Task[count + (copies is null ? 0 : 3)];
+                var copyIndex = 0;
                 for (var tick = 0; tick < count; tick++)
                 {
+                    var number = tick + 1;
                     var posted = clock.ElapsedTicks;
                     dispatched[tick] = Dispatcher.InvokeAsync(() =>
                     {
-                        waits.Add((clock.ElapsedTicks - posted) * 1000.0 / Stopwatch.Frequency);
-                        preview.ProbeWheel(delta);
+                        var start = clock.ElapsedTicks;
+                        waits.Add((start - posted) * 1000.0 / Stopwatch.Frequency);
+                        if (delta == 0) return;
+                        if (delta > 0 && limitReached == 0 && preview.ProbeScale >= PreviewImageZoom.MaxOverFit)
+                            limitReached = waits.Count;
+                        if (localInput) preview.ProbeLocalWheel(wheelAt, delta);
+                        else preview.ProbeWheel(delta);
+                        preview.ProbeTimeline?.Handler(number, posted, start);
+                        if (copies is not null) retained &= SamePreview();
                     }, DispatcherPriority.Input).Task;
+                    // Queue behind the designated wheel tick, not inside its
+                    // handler. Neither producer waits for the UI between ticks.
+                    if (copies is not null && copyIndex < 3 && number == 2 + copyIndex * (count / 3))
+                    {
+                        dispatched[count + copyIndex++] = Dispatcher.InvokeAsync(
+                            () => copies.Copy(waits.Count), DispatcherPriority.Input).Task;
+                    }
                     await Task.Delay(16);
                 }
                 await Task.WhenAll(dispatched);
             });
+            // Keep arrival order here. At() sorts in place. Distinguish
+            // delays at window growth from late stalls at the zoom limit.
+            var slow = waits.Select((ms, i) => (ms, i)).Where(t => t.ms > 50).Select(t => t.i + 1);
+            log.AppendLine($"late|img={label}|delta={delta}|atLimitFrom={limitReached}|ticks={string.Join(',', slow)}");
+            return waits;
+        }
+
+        async Task WheelBurst(int count, int delta)
+        {
+            if (tracing)
+            {
+                var trace = new WheelTimeline(clock, delta);
+                traces.Add(trace);
+                preview.ProbeTimeline = trace;
+            }
+            var waits = await DispatchBurst(count, delta);
             log.AppendLine(FormattableString.Invariant(
-                $"wheel|img={label}|delta={delta}|count={waits.Count}|maxMs={At(waits, 1):F1}|p95Ms={At(waits, 0.95):F1}"));
+                $"wheel|img={label}|delta={delta}|count={waits.Count}|maxMs={At(waits, 1):F3}|p95Ms={At(waits, 0.95):F3}"));
         }
 
-        // 适应时图源的像素数：放大一开始就会换全尺寸原图，得在放大前记下。
-        var fitPixels = preview.ProbeSourcePixels;
-        var fitWindow = preview.ProbeWindowSize;
-
-        // 放大段。
-        var busyFrom = busy;
-        var latFrom = latencies.Count;
-        var gapFrom = gaps.Count;
-        var watch = Stopwatch.StartNew();
-        await WheelBurst(120, 120);
-
-        await Task.Delay(150);
-        var scaleAfterUp = preview.ProbeScale;
-        var upWindow = preview.ProbeWindowSize;
-        var upOverflow = preview.ProbeOverflow;
-        Emit("zoom", watch, latFrom, gapFrom, busyFrom);
-        log.AppendLine("zoomcost|img=" + label + "|" + preview.ProbeZoomCosts());
-
-        // 放大后换上原图全部像素（用户反馈 2026-10-22：放大越看越糊）：等后台解码落位。
-        var sourcePixels = $"{card.PixelWidth}x{card.PixelHeight}";
-        for (var waited = 0; waited < 60 && preview.ProbeSourcePixels != sourcePixels; waited++)
+        if (frames) CompositionTarget.Rendering += OnRendering;
+        Dispatcher.Hooks.OperationStarted += OnStarted;
+        Dispatcher.Hooks.OperationCompleted += OnEnded;
+        Dispatcher.Hooks.OperationAborted += OnEnded;
+        try
         {
-            await Task.Delay(50);
-        }
+            // 适应时图源的像素数：放大一开始就会换全尺寸原图，得在放大前记下。
+            var fitPixels = preview.ProbeSourcePixels;
+            var fitWindow = preview.ProbeWindowSize;
 
-        log.AppendLine(FormattableString.Invariant(
-            $"sharp|img={label}|fitPx={fitPixels}|zoomPx={preview.ProbeSourcePixels}|cardPx={card.PixelWidth}x{card.PixelHeight}"));
+            // 放大段。
+            var busyFrom = busy;
+            var latFrom = latencies.Count;
+            var gapFrom = gaps.Count;
+            var watch = Stopwatch.StartNew();
+            await WheelBurst(120, 120);
 
-        if (withPan)
-        {
-            // 平移段。
+            await Task.Delay(150);
+            var scaleAfterUp = preview.ProbeScale;
+            var upWindow = preview.ProbeWindowSize;
+            var upOverflow = preview.ProbeOverflow;
+            Emit("zoom", watch, latFrom, gapFrom, busyFrom);
+            copies?.Verify(log, label, 120, retained && SamePreview(), _cards);
+            log.AppendLine("zoomcost|img=" + label + "|" + preview.ProbeZoomCosts());
+
+            // 放大后换上原图全部像素（用户反馈 2026-10-22：放大越看越糊）：等后台解码落位。
+            var sourcePixels = $"{card.PixelWidth}x{card.PixelHeight}";
+            for (var waited = 0; waited < 60 && preview.ProbeSourcePixels != sourcePixels; waited++)
+            {
+                await Task.Delay(50);
+            }
+
+            log.AppendLine(FormattableString.Invariant(
+                $"sharp|img={label}|fitPx={fitPixels}|zoomPx={preview.ProbeSourcePixels}|cardPx={card.PixelWidth}x{card.PixelHeight}"));
+
+            if (localInput && DebugOverrides.ProbeText == "queue-control")
+            {
+                // Compare identical input-priority work at the same settled zoom.
+                // Alternate AB/BA by image to avoid always warming the same path.
+                await Task.Delay(250);
+                var initial = (preview.ProbeWindowSize, preview.ProbeWindowXY, preview.ProbeDisplayedPixels(), preview.ProbeOrigin);
+                var stable = preview.ProbeSourcePixels == sourcePixels && preview.ProbeScale == PreviewImageZoom.MaxOverFit;
+                var idle = new List<double>();
+                var limit = new List<double>();
+                foreach (var delta in withPan ? new[] { 0, 120 } : new[] { 120, 0 })
+                {
+                    var waits = await DispatchBurst(120, delta);
+                    if (delta == 0) idle = waits;
+                    else limit = waits;
+                    stable &= initial == (preview.ProbeWindowSize, preview.ProbeWindowXY, preview.ProbeDisplayedPixels(), preview.ProbeOrigin)
+                        && preview.ProbePinned && preview.ProbeScale == PreviewImageZoom.MaxOverFit && preview.ProbeSourcePixels == sourcePixels;
+                }
+                stable &= preview.ProbeZoomCosts() == "n=0";
+                log.AppendLine(FormattableString.Invariant(
+                    $"control|img={label}|stable={stable}|idleCount={idle.Count}|idleP95={At(idle, .95):F3}|idleMax={At(idle, 1):F3}|limitCount={limit.Count}|limitP95={At(limit, .95):F3}|limitMax={At(limit, 1):F3}"));
+                longest = 0;
+            }
+
+            if (withPan)
+            {
+                // 平移段。
+                busyFrom = busy;
+                latFrom = latencies.Count;
+                gapFrom = gaps.Count;
+                watch.Restart();
+                var center = preview.ProbeViewportPoint(0, 0);
+                var origin = preview.ProbeOrigin;
+                var moved = localInput || await preview.ProbePressAtAsync(center.X, center.Y);
+                for (var step = 1; step <= 30; step++)
+                {
+                    if (localInput)
+                    {
+                        var dpi = VisualTreeHelper.GetDpi(preview);
+                        preview.ProbeLocalPan(2 / dpi.DpiScaleX, 1 / dpi.DpiScaleY);
+                    }
+                    else
+                    {
+                        var point = preview.ProbeViewportPoint(step * 2, step);
+                        moved &= await preview.ProbeMoveToAsync(point.X, point.Y);
+                    }
+                    await Task.Delay(16);
+                }
+
+                if (!localInput) await preview.ProbeReleaseAsync();
+                await Task.Delay(150);
+                Emit("pan", watch, latFrom, gapFrom, busyFrom);
+                log.AppendLine($"panMoved|img={label}|ok={moved && origin != preview.ProbeOrigin}|start={origin}|end={preview.ProbeOrigin}");
+            }
+
+            // 收尾段：一路缩到底（顺带核钳制与回零：缩过适应档之后窗口跟着缩，框内不再有平移）。
             busyFrom = busy;
             latFrom = latencies.Count;
             gapFrom = gaps.Count;
             watch.Restart();
-            var center = preview.ProbeViewportPoint(0, 0);
-            var origin = preview.ProbeOrigin;
-            var moved = await preview.ProbePressAtAsync(center.X, center.Y);
-            for (var step = 1; step <= 30; step++)
-            {
-                var point = preview.ProbeViewportPoint(step * 2, step);
-                moved &= await preview.ProbeMoveToAsync(point.X, point.Y);
-                await Task.Delay(16);
-            }
+            await WheelBurst(40, -120);
 
-            await preview.ProbeReleaseAsync();
             await Task.Delay(150);
-            Emit("pan", watch, latFrom, gapFrom, busyFrom);
-            log.AppendLine($"panMoved|img={label}|ok={moved && origin != preview.ProbeOrigin}|start={origin}|end={preview.ProbeOrigin}");
+            Emit("wind", watch, latFrom, gapFrom, busyFrom);
+            copies?.Verify(log, label, -120, retained && SamePreview(), _cards);
+            var downPixels = preview.ProbeDisplayedPixels();
+            log.AppendLine(FormattableString.Invariant(
+                $"windcost|img={label}|displayLong={Math.Max(downPixels.Width, downPixels.Height):F1}|expectedLong={64 * VisualTreeHelper.GetDpi(preview).DpiScaleX:F1}|overflow={preview.ProbeOverflow:F5}|{preview.ProbeZoomCosts()}"));
+            log.AppendLine(FormattableString.Invariant(
+                $"clamps|img={label}|scaleAfterUp={scaleAfterUp:F6}|scaleAfterDown={preview.ProbeScale:F6}|origin={preview.ProbeOrigin}"));
+
+            // 弹窗跟着图片走（用户需求 2026-10-28）：放大时窗口长到上限、框内接着放大；缩到底窗口也跟着缩。
+            log.AppendLine(FormattableString.Invariant(
+                $"window|img={label}|fit={fitWindow}|up={upWindow}|upOverflow={upOverflow:F3}|down={preview.ProbeWindowSize}"));
+
+            // 双击 → 小方块，再双击 → 原图一比一（用户需求 2026-10-28）。
+            await Task.Delay(600);
+            var expectedActual = preview.ProbeActualSizeScale;
+            await preview.ProbeDoubleClickAsync(localInput);
+            await Task.Delay(250);
+            var square = preview.ProbeSquare;
+            var squareWindow = preview.ProbeWindowSize;
+            await Task.Delay(600);
+            await preview.ProbeDoubleClickAsync(localInput);
+            await Task.Delay(250);
+            var rendered = preview.ProbeDisplayedPixels();
+            log.AppendLine(FormattableString.Invariant(
+                $"actual|img={label}|square={square}|squareWindow={squareWindow}|expected={expectedActual:F4}|scale={preview.ProbeScale:F4}|stillSquare={preview.ProbeSquare}|window={preview.ProbeWindowSize}|pixelsX={rendered.Width:F2}|pixelsY={rendered.Height:F2}"));
+
         }
-
-        // 收尾段：一路缩到底（顺带核钳制与回零：缩过适应档之后窗口跟着缩，框内不再有平移）。
-        busyFrom = busy;
-        latFrom = latencies.Count;
-        gapFrom = gaps.Count;
-        watch.Restart();
-        await WheelBurst(40, -120);
-
-        await Task.Delay(150);
-        Emit("wind", watch, latFrom, gapFrom, busyFrom);
-        var downPixels = preview.ProbeDisplayedPixels();
-        log.AppendLine(FormattableString.Invariant(
-            $"windcost|img={label}|displayLong={Math.Max(downPixels.Width, downPixels.Height):F1}|expectedLong={64 * VisualTreeHelper.GetDpi(preview).DpiScaleX:F1}|overflow={preview.ProbeOverflow:F5}|{preview.ProbeZoomCosts()}"));
-        log.AppendLine(FormattableString.Invariant(
-            $"clamps|img={label}|scaleAfterUp={scaleAfterUp:F6}|scaleAfterDown={preview.ProbeScale:F6}|origin={preview.ProbeOrigin}"));
-
-        // 弹窗跟着图片走（用户需求 2026-10-28）：放大时窗口长到上限、框内接着放大；缩到底窗口也跟着缩。
-        log.AppendLine(FormattableString.Invariant(
-            $"window|img={label}|fit={fitWindow}|up={upWindow}|upOverflow={upOverflow:F3}|down={preview.ProbeWindowSize}"));
-
-        // 双击 → 小方块，再双击 → 原图一比一（用户需求 2026-10-28）。
-        await Task.Delay(600);
-        var expectedActual = preview.ProbeActualSizeScale;
-        await preview.ProbeDoubleClickAsync();
-        await Task.Delay(250);
-        var square = preview.ProbeSquare;
-        var squareWindow = preview.ProbeWindowSize;
-        await Task.Delay(600);
-        await preview.ProbeDoubleClickAsync();
-        await Task.Delay(250);
-        var rendered = preview.ProbeDisplayedPixels();
-        log.AppendLine(FormattableString.Invariant(
-            $"actual|img={label}|square={square}|squareWindow={squareWindow}|expected={expectedActual:F4}|scale={preview.ProbeScale:F4}|stillSquare={preview.ProbeSquare}|window={preview.ProbeWindowSize}|pixelsX={rendered.Width:F2}|pixelsY={rendered.Height:F2}"));
-
-        if (frames) CompositionTarget.Rendering -= OnRendering;
-        Dispatcher.Hooks.OperationStarted -= OnStarted;
-        Dispatcher.Hooks.OperationCompleted -= OnEnded;
-        Dispatcher.Hooks.OperationAborted -= OnEnded;
-        stop.Cancel();
-        await pinger;
-        await ClosePreviewAsync();
+        finally
+        {
+            preview.ProbeTimeline = null;
+            if (frames) CompositionTarget.Rendering -= OnRendering;
+            Dispatcher.Hooks.OperationStarted -= OnStarted;
+            Dispatcher.Hooks.OperationCompleted -= OnEnded;
+            Dispatcher.Hooks.OperationAborted -= OnEnded;
+            stop.Cancel();
+            await pinger;
+            await ClosePreviewAsync();
+        }
+        foreach (var trace in traces) trace.WriteTo(log, label);
     }
 
     // --- preview-decode-cost：4K 原图首显的冷/暖解码 -----------------------------

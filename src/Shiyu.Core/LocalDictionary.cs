@@ -28,11 +28,13 @@ public sealed partial class LocalDictionary(string path) : IDictionaryApi
     };
 
     public Task<DictionaryCard?> LookupAsync(string word, CancellationToken cancellation = default)
-        => Task.FromResult(Lookup(word));
+        => Task.FromResult(Lookup(word, cancellation));
 
-    public DictionaryCard? Lookup(string word)
+    public DictionaryCard? Lookup(string word) => Lookup(word, default);
+
+    private DictionaryCard? Lookup(string word, CancellationToken cancellation)
     {
-        if (!File.Exists(path))
+        if (cancellation.IsCancellationRequested || !File.Exists(path))
         {
             return null;
         }
@@ -64,7 +66,7 @@ public sealed partial class LocalDictionary(string path) : IDictionaryApi
         catch (SqliteException failure)
         {
             // 文件坏了或被别的东西占着：留一行日志，照契约给 null。
-            Log.Event(LogEvent.DictionaryLookupFailed, failure, ("leg", 3));
+            DictionaryLog.Failure(this, failure, cancellation);
             return null;
         }
     }
@@ -210,8 +212,10 @@ public sealed class LocalFirstDictionary(
     IDictionaryApi? fallback,
     Func<IDictionaryApi?>? examples) : IDictionaryApi, IDictionaryEnricher, IDisposable
 {
-    public async Task<DictionaryCard?> LookupAsync(string word, CancellationToken cancellation = default)
-        => local.Lookup(word) ?? (fallback is null ? null : await fallback.LookupAsync(word, cancellation));
+    private readonly FallbackDictionary _lookup = new(local, fallback);
+
+    public Task<DictionaryCard?> LookupAsync(string word, CancellationToken cancellation = default)
+        => _lookup.LookupAsync(word, cancellation);
 
     /// <summary>
     /// 本地卡补上例句：问在线词典同一个词，按词性对上（noun ↔ n.，verb ↔ v. / vt. / vi.……）挂到对应的
@@ -220,29 +224,29 @@ public sealed class LocalFirstDictionary(
     /// </summary>
     public async Task<DictionaryCard?> EnrichAsync(DictionaryCard card, CancellationToken cancellation = default)
     {
-        if (!card.Offline || examples?.Invoke() is not { } online)
+        if (!card.Offline || cancellation.IsCancellationRequested)
         {
             return null;
         }
 
         try
         {
+            var online = examples?.Invoke();
+            using var connection = online as IDisposable;
+            if (online is null || cancellation.IsCancellationRequested) return null;
+
             if (await online.LookupAsync(card.Word, cancellation) is not { } fetched)
             {
                 return null;
             }
 
-            return WithExamples(card, fetched);
+            return cancellation.IsCancellationRequested ? null : WithExamples(card, fetched);
         }
         catch (Exception failure)
         {
             // 契约：补不上就是没有例句，绝不抛；原因留在日志里。
-            Log.Event(LogEvent.DictionaryLookupFailed, failure, ("leg", 4));
+            DictionaryLog.Failure(this, failure, cancellation);
             return null;
-        }
-        finally
-        {
-            (online as IDisposable)?.Dispose();
         }
     }
 
@@ -297,5 +301,5 @@ public sealed class LocalFirstDictionary(
         _ => null,
     };
 
-    public void Dispose() => (fallback as IDisposable)?.Dispose();
+    public void Dispose() => _lookup.Dispose();
 }

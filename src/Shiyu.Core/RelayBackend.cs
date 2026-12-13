@@ -74,7 +74,21 @@ public sealed class RelayBackend(
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(options.Timeout);
 
-        var translation = await FetchTranslationAsync(request, timeout, cancellation);
+        string translation;
+        try
+        {
+            // The same budget covers headers, both kinds of response body
+            // and any backoff. A caller cancellation must stay a cancellation.
+            translation = await FetchTranslationAsync(request, timeout.Token);
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        {
+            throw new TranslationFailedException("公共通道响应超时。");
+        }
+        catch (HttpRequestException network)
+        {
+            throw new TranslationFailedException($"连接公共通道失败：{network.Message}", network);
+        }
         if (translation.Length == 0)
         {
             yield break;
@@ -104,60 +118,30 @@ public sealed class RelayBackend(
     /// 发送并按票 34 的纪律处理失败：瞬态码退避重试，配额与请求类错误
     /// 一次就给人话。重试预算挂在同一条超时链上，面板的等待有上界。
     /// </summary>
-    private async Task<string> FetchTranslationAsync(
-        TranslationRequest request,
-        CancellationTokenSource timeout,
-        CancellationToken cancellation)
+    private async Task<string> FetchTranslationAsync(TranslationRequest request, CancellationToken cancellation)
     {
         for (var attempt = 1; ; attempt++)
         {
-            HttpResponseMessage response;
+            cancellation.ThrowIfCancellationRequested();
             using (var message = BuildRequest(request))
+            using (var response = await _http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellation))
             {
-                try
+                if (response.IsSuccessStatusCode)
                 {
-                    response = await _http.SendAsync(
-                        message, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-                }
-                catch (HttpRequestException network)
-                {
-                    throw new TranslationFailedException($"连接公共通道失败：{network.Message}", network);
-                }
-                catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
-                {
-                    throw new TranslationFailedException("公共通道响应超时。");
-                }
-            }
-
-            if (response.IsSuccessStatusCode)
-            {
-                using (response)
-                {
-                    var body = await response.Content.ReadAsStringAsync(timeout.Token);
+                    var body = await response.Content.ReadAsStringAsync(cancellation);
+                    cancellation.ThrowIfCancellationRequested();
                     return ParseTranslation(body);
                 }
+
+                var described = await DescribeFailure(response, cancellation);
+                cancellation.ThrowIfCancellationRequested();
+                var status = (int)response.StatusCode;
+                // 429 在这条通道上只意味着配额拒绝，重试不会多出一个字。
+                if (status == 429 || !OpenAiCompatibleBackend.IsTransient(status) || attempt >= MaxAttempts)
+                    throw new TranslationFailedException(described);
             }
 
-            var described = await DescribeFailure(response, timeout.Token);
-            var status = (int)response.StatusCode;
-            response.Dispose();
-
-            // 429 在这条通道上只意味着配额拒绝，重试不会多出一个字；
-            // 其余瞬态码沿用票 34 的窗口与次数。
-            var transient = status != 429 && OpenAiCompatibleBackend.IsTransient(status);
-            if (!transient || attempt >= MaxAttempts)
-            {
-                throw new TranslationFailedException(described);
-            }
-
-            try
-            {
-                await Task.Delay(_transientBackoff(), timeout.Token);
-            }
-            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
-            {
-                throw new TranslationFailedException("公共通道响应超时。");
-            }
+            await Task.Delay(_transientBackoff(), cancellation);
         }
     }
 
@@ -197,7 +181,7 @@ public sealed class RelayBackend(
                 detail = DescribeErrorBody(body);
             }
         }
-        catch (Exception)
+        catch (Exception failure) when (failure is IOException or HttpRequestException)
         {
             // expected: 读错误体失败——状态码本身仍值得报告。
         }

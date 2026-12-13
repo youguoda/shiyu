@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace Shiyu.Core;
 
 /// <summary>
@@ -32,55 +30,18 @@ internal static class StreamingSlicer
         }
 
         var pieces = new List<string>();
-        var builder = new StringBuilder();
-
-        foreach (var rune in text.EnumerateRunes())
+        var start = 0;
+        foreach (var end in TextBoundaries.SentenceEnds(text))
         {
-            builder.Append(rune.ToString());
-
-            if (builder.Length >= MaxPieceChars)
+            while (end - start > MaxPieceChars)
             {
-                Close();
-                continue;
+                var cut = TextBoundaries.Fit(text, start, MaxPieceChars);
+                pieces.Add(text[start..cut]);
+                start = cut;
             }
-
-            if (rune.Value is '\n')
-            {
-                Close();
-                continue;
-            }
-
-            if (IsEnder(rune))
-            {
-                Close();
-            }
+            if (end > start) pieces.Add(text[start..end]);
+            start = end;
         }
-
-        Close();
         return pieces;
-
-        void Close()
-        {
-            if (builder.Length == 0)
-            {
-                return;
-            }
-
-            pieces.Add(builder.ToString());
-            builder.Clear();
-        }
     }
-
-    /// <summary>句末标点：拉丁三件套加全角对应与省略号。小数点不在此列。</summary>
-    private static bool IsEnder(Rune rune) => rune.Value switch
-    {
-        '.' => true,
-        '!' => true,
-        '?' => true,
-        '。' => true,
-        '！' => true,
-        '？' => true,
-        '…' => true,
-        _ => false,
-    };
 }

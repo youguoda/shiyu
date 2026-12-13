@@ -11,8 +11,11 @@ namespace Shiyu.Core.Tests.Fakes;
 /// manager's "do not record" marker (用户实录 2026-10-15：拖选取词原来只借走
 /// 文字，图片被清空、密码被去掉标记写回).
 /// </summary>
-public sealed class FakeCapturePlatform : ICapturePlatform
+public sealed class FakeCapturePlatform : ICapturePlatform, IPasteTarget
 {
+    public PasteDestination PrepareForPaste() => PasteDestination.Ready;
+    public bool CanReceivePaste => true;
+
     private string? _clipboard;
     private string? _html;
     private string? _rtf;
@@ -123,8 +126,12 @@ public sealed class FakeCapturePlatform : ICapturePlatform
         return ReadFails ? throw new ClipboardUnavailableException("read failed") : _clipboard;
     }
 
-    public bool WriteClipboardText(string? text)
+    public Action? BeforeWrite { get; set; }
+
+    public bool WriteClipboardText(string? text, uint? expectedSequence = null)
     {
+        BeforeWrite?.Invoke();
+        if (expectedSequence is not null && expectedSequence != _sequence) return false;
         if (WriteThrows)
         {
             throw new ClipboardUnavailableException("write failed");
@@ -160,8 +167,12 @@ public sealed class FakeCapturePlatform : ICapturePlatform
         return new ClipboardBackup(_clipboard, _html, _rtf, _files, Excluded: false, LostFormats: _lost, Empty: empty);
     }
 
-    public bool Restore(ClipboardBackup backup)
+    public Action? BeforeRestore { get; set; }
+
+    public bool Restore(ClipboardBackup backup, uint? expectedSequence = null)
     {
+        BeforeRestore?.Invoke();
+        if (expectedSequence is not null && expectedSequence != _sequence) return false;
         if (WriteThrows)
         {
             throw new ClipboardUnavailableException("write failed");

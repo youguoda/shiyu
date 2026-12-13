@@ -33,13 +33,16 @@ public static class CaptureGate
     /// from being summarised today.
     /// </summary>
     public static (IReadOnlyList<Entry> Sendable, int Skipped) SplitSendable(
-        IEnumerable<Entry> entries, ExclusionPolicy policy)
+        IEnumerable<Entry> entries, ExclusionPolicy policy, CancellationToken cancellation = default)
     {
         var sendable = new List<Entry>();
         var skipped = 0;
         foreach (var entry in entries)
         {
-            if (BlocksForeground(policy, entry.SourceApp))
+            // 与取词前不同，历史动作已经有正文；新增的内容规则也必须在发出前生效。
+            if (policy.Check(new ClipboardSnapshot(entry.Text, entry.SourceApp, false), cancellation).Excluded
+                || (entry.Expression is { } pair
+                    && policy.Check(new ClipboardSnapshot(pair.Original, pair.SourceApp, false), cancellation).Excluded))
             {
                 skipped++;
             }

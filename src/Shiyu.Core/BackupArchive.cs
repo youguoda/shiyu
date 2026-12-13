@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Shiyu.Core;
 
@@ -21,7 +22,11 @@ public sealed record BackupImportResult(
     int SkippedExisting,
     int GroupsCreated,
     int ImagesRestored,
-    string? SettingsJson = null);
+    string? SettingsJson = null)
+{
+    /// <summary>Distinct carried originals that could not be placed after the rows committed.</summary>
+    public int ImagesNotRestored { get; init; }
+}
 
 /// <summary>
 /// One file holding the whole history: entries with every marker, groups,
@@ -59,7 +64,26 @@ public static class BackupArchive
         string? Note,
         int UseCount,
         string[] Tags,
-        string? Group);
+        string? Group)
+    {
+        // Optional additions to format 1. Older archives have neither the words
+        // nor the original dimensions. An empty string is a completed OCR pass.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? OcrText { get; init; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public int ImageWidth { get; init; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public int ImageHeight { get; init; }
+
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public ExpressionInfo? Expression { get; init; }
+
+        // 1-based position of a preceding row in this archive, never a local DB id.
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public int OriginalNumber { get; init; }
+    }
 
     public sealed record GroupDto(string Name, string? Icon, int Position, bool Hidden);
 
@@ -78,14 +102,21 @@ public static class BackupArchive
         byte[]? passwordUtf16,
         IProgress<string>? progress = null)
     {
+        string? owned = null;
         try
         {
-            var staging = targetPath + ".staging";
-            try
+            var staging = Path.Combine(Path.GetDirectoryName(targetPath) ?? "", $".shiyu-{Guid.NewGuid():N}.staging");
+            int entries, images;
+            long length;
+            using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                int entries;
-                int images;
-                using (var zip = ZipFile.Open(staging, ZipArchiveMode.Create))
+                owned = staging;
+                // Never put a plaintext copy beside an encrypted backup (the
+                // destination can be synced). The private spool dies on close.
+                using var spool = passwordUtf16 is null ? null : new FileStream(
+                    Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()), FileMode.CreateNew,
+                    FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.DeleteOnClose);
+                using (var zip = new ZipArchive(spool ?? output, ZipArchiveMode.Create, leaveOpen: true))
                 {
                     (entries, images) = WriteContents(zip, store, imagesDirectory, settingsJson, progress);
                     var manifest = new ManifestDto(
@@ -94,26 +125,23 @@ public static class BackupArchive
                     WriteJson(zip, "manifest.json", manifest);
                 }
 
-                // Only now, with the archive closed, does the staging file
-                // move or get sealed — a handle still open would lock it.
-                if (passwordUtf16 is null)
+                if (spool is not null)
                 {
-                    File.Move(staging, targetPath, overwrite: true);
+                    spool.Position = 0;
+                    Seal(spool, output, passwordUtf16!, progress);
                 }
-                else
-                {
-                    Seal(staging, targetPath, passwordUtf16);
-                }
+                output.Flush(flushToDisk: true);
+                length = output.Length;
+            }
 
-                return new BackupCounts(entries, images, new FileInfo(targetPath).Length);
-            }
-            finally
-            {
-                if (File.Exists(staging))
-                {
-                    File.Delete(staging);
-                }
-            }
+            File.Move(staging, targetPath, overwrite: true);
+            owned = null;
+            return new BackupCounts(entries, images, length);
+        }
+        catch (Exception failure) when (DataLocation.IsFull(failure))
+        {
+            // expected: only the private staging file has been written.
+            throw new BackupException("磁盘空间不足，导出未完成。原有备份未替换，请释放空间后重试。");
         }
         finally
         {
@@ -121,6 +149,7 @@ public static class BackupArchive
             {
                 Array.Clear(passwordUtf16);
             }
+            if (owned is not null) File.Delete(owned);
         }
     }
 
@@ -140,6 +169,7 @@ public static class BackupArchive
         }
 
         var dtos = new List<EntryDto>();
+        var exportedOriginals = new Dictionary<long, int>();
         var imageNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var done = 0;
 
@@ -186,7 +216,18 @@ public static class BackupArchive
                     entry.Note,
                     entry.UseCount,
                     [.. entry.Tags],
-                    store.GroupOf(entry)?.Name));
+                    store.GroupOf(entry)?.Name)
+                {
+                    OcrText = entry.OcrText,
+                    ImageWidth = entry.ImageWidth,
+                    ImageHeight = entry.ImageHeight,
+                    Expression = entry.Expression,
+                    OriginalNumber = entry.TranslatedFrom is { } source ? exportedOriginals.GetValueOrDefault(source) : 0,
+                });
+                // Older clients can translate an unlinked saved expression. Keep
+                // the resulting text, but never present it as a link to a plain source.
+                if (entry is { Kind: EntryKind.Text, Expression: null, TranslatedFrom: null })
+                    exportedOriginals[entry.Id] = dtos.Count;
             }
 
             done += page.Count;
@@ -220,34 +261,34 @@ public static class BackupArchive
     {
         try
         {
-            var (plain, isTemporary) = OpenPlainOrUnseal(backupPath, passwordUtf16);
-            ImportPlan? plan = null;
+            var staged = Path.TrimEndingDirectorySeparator(imagesDirectory) + $".import-{Guid.NewGuid():N}";
             try
             {
                 // Prepared whole before anything is written: by the time the
                 // transaction starts, no unread byte of the archive can fail
                 // it from the inside.
-                plan = Prepare(plain, imagesDirectory, overwrite, progress);
+                ImportPlan plan;
+                var (plain, isTemporary) = OpenPlainOrUnseal(backupPath, passwordUtf16);
+                try
+                {
+                    plan = Prepare(plain, imagesDirectory, staged, overwrite, progress);
+                }
+                finally
+                {
+                    if (isTemporary) File.Delete(plain);
+                }
 
                 var outcome = Apply(store, plan, overwrite, progress);
 
-                var restored = CommitStagedImages(plan, imagesDirectory);
-                return outcome with { ImagesRestored = restored };
+                var (restored, missing) = CommitStagedImages(plan, imagesDirectory);
+                return outcome with { ImagesRestored = restored, ImagesNotRestored = missing };
             }
-            finally
-            {
-                // After a commit the staging directory is already gone; after
-                // a failure this is what keeps an orphan original from
-                // outliving the import that did not happen.
-                DiscardStaging(imagesDirectory);
-
-                // The user's backup file must never be tidied away by its own
-                // reader — only the decrypted scratch copy goes.
-                if (isTemporary)
-                {
-                    File.Delete(plain);
-                }
-            }
+            finally { DiscardStaging(staged); }
+        }
+        catch (Exception failure) when (DataLocation.IsFull(failure))
+        {
+            // expected: reading the encrypted spool or extracting originals failed before Apply.
+            throw new BackupException("磁盘空间不足，导入未完成。请释放空间后重试。");
         }
         finally
         {
@@ -363,12 +404,9 @@ public static class BackupArchive
         }
     }
 
-    /// <summary>Where this import stages originals: beside the images directory, gone when the import ends.</summary>
-    private static string StagingDirectory(string imagesDirectory) => imagesDirectory + ".import";
-
     private sealed record ImportPlan(
         IReadOnlyList<GroupDto> Groups,
-        IReadOnlyList<(Entry Entry, string? Group)> Entries,
+        IReadOnlyList<(Entry Entry, string? Group, int OriginalNumber)> Entries,
         IReadOnlyList<(string Staged, string Target)> Images,
         string? SettingsJson);
 
@@ -379,7 +417,7 @@ public static class BackupArchive
     /// left to fail on.
     /// </summary>
     private static ImportPlan Prepare(
-        string zipPath, string imagesDirectory, bool overwrite, IProgress<string>? progress)
+        string zipPath, string imagesDirectory, string staged, bool overwrite, IProgress<string>? progress)
     {
         using var zip = ZipFile.OpenRead(zipPath);
 
@@ -391,15 +429,19 @@ public static class BackupArchive
             throw new BackupException("备份格式不认识——请用更新版本的拾语打开。");
         }
 
+        // Overwrite promises both history and settings. Refuse a malformed
+        // document before extracting images or entering the write transaction.
+        // Merge intentionally ignores settings, including unreadable ones.
+        var settings = overwrite ? ReadSettings(zip) : null;
+
         var groups = zip.GetEntry("groups.json") is { } groupsEntry
             ? ReadJson<List<GroupDto>>(groupsEntry) ?? []
             : [];
 
         var entriesEntry = zip.GetEntry("entries.json") ?? throw new BackupException("备份里没有条目数据，可能已损坏。");
 
-        var staged = StagingDirectory(imagesDirectory);
         var stagedImages = new List<(string Staged, string Target)>();
-        var entries = new List<(Entry Entry, string? Group)>();
+        var entries = new List<(Entry Entry, string? Group, int OriginalNumber)>();
         try
         {
             Directory.CreateDirectory(staged);
@@ -407,15 +449,22 @@ public static class BackupArchive
             List<EntryDto> dtos;
             try
             {
-                dtos = ReadJson<List<EntryDto>>(entriesEntry) ?? [];
+                dtos = ReadJson<List<EntryDto>>(entriesEntry)
+                    ?? throw new BackupException("备份里的条目列表损坏了，未导入。");
             }
             catch (JsonException)
             {
                 throw new BackupException("备份里的条目数据损坏了，导入已取消，现有数据完好。");
             }
 
+            if (dtos.Count != manifest.Entries)
+                throw new BackupException("备份中的条数与清单不符，未导入。");
+
             foreach (var dto in dtos)
             {
+                if (dto is not { Text: not null, Tags: not null, Files: not null })
+                    throw new BackupException("备份里的条目数据不完整，未导入。");
+                ValidateOriginal(dto, dtos, entries.Count);
                 string? stagedPath = null;
                 var target = (string?)null;
                 if (dto.OriginalImage is { } carried)
@@ -431,7 +480,7 @@ public static class BackupArchive
 
                 try
                 {
-                    entries.Add((AsEntry(dto, target), dto.Group));
+                    entries.Add((AsEntry(dto, target), dto.Group, dto.OriginalNumber));
                 }
                 catch (Exception failure) when (
                     failure is FormatException or ArgumentException or ArgumentNullException
@@ -451,24 +500,53 @@ public static class BackupArchive
         {
             throw;
         }
-        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException && !DataLocation.IsFull(failure))
         {
             // expected: 图片解压的 IO 失败——同样收进人话。
             throw new BackupException("备份里的图片解不出来，导入已取消，现有数据完好。");
         }
 
-        var settings = overwrite && zip.GetEntry("settings.json") is { } settingsEntry
-            ? ReadSettings(settingsEntry)
-            : null;
-
         progress?.Report($"已读取 {entries.Count} 条");
         return new ImportPlan(groups, entries, stagedImages, settings);
     }
 
-    private static string? ReadSettings(ZipArchiveEntry entry)
+    // Check the archive's own relationships before opening a write transaction.
+    // A valid unlinked snapshot survives deleting the original history row.
+    private static void ValidateOriginal(EntryDto dto, List<EntryDto> rows, int preceding)
     {
-        using var reader = new StreamReader(entry.Open(), Encoding.UTF8);
-        return reader.ReadToEnd();
+        const string invalid = "备份中的双语表达或原文关联无效，未导入。";
+        var pair = dto.Expression;
+        if (pair is not null && ((EntryKind)dto.Kind != EntryKind.Text
+            || string.IsNullOrWhiteSpace(pair.Original) || string.IsNullOrWhiteSpace(dto.Text)))
+            throw new BackupException(invalid);
+
+        if (dto.OriginalNumber == 0) return;
+        if (dto.OriginalNumber < 0 || dto.OriginalNumber > preceding || (EntryKind)dto.Kind != EntryKind.Text)
+            throw new BackupException(invalid);
+
+        var source = rows[dto.OriginalNumber - 1];
+        if ((EntryKind)source.Kind != EntryKind.Text || source.Expression is not null || source.OriginalNumber != 0
+            || (pair is not null && (source.Text != pair.Original || pair.SourceApp != source.SourceApp)))
+            throw new BackupException(invalid);
+    }
+
+    private static string? ReadSettings(ZipArchive zip)
+    {
+        const string refusal = "备份里的设置无法识别，未覆盖现有数据。若只需找回历史，请改选「合并导入」。";
+        var entries = zip.Entries.Where(entry => entry.FullName == "settings.json").Take(2).ToArray();
+        if (entries.Length == 0) return null;
+        if (entries.Length != 1) throw new BackupException(refusal);
+        try
+        {
+            using var stream = entries[0].Open();
+            var json = SettingsDocument.ReadText(stream);
+            if (json is null || SettingsDocument.Read(json) is null) throw new BackupException(refusal);
+            return json;
+        }
+        catch (InvalidDataException)
+        {
+            throw new BackupException(refusal);
+        }
     }
 
     /// <summary>
@@ -510,7 +588,7 @@ public static class BackupArchive
                     }
                 }
 
-                var existing = new HashSet<string>();
+                var existing = new Dictionary<string, long>();
                 if (!overwrite)
                 {
                     // The fingerprints compare payloads too (a thumbnail is
@@ -527,7 +605,7 @@ public static class BackupArchive
 
                         foreach (var entry in page)
                         {
-                            existing.Add(ContentFingerprint.Of(entry));
+                            existing.TryAdd(ContentFingerprint.Of(entry), entry.Id);
                         }
 
                         afterId = page[^1].Id;
@@ -536,15 +614,20 @@ public static class BackupArchive
 
                 var added = 0;
                 var skipped = 0;
-                foreach (var (entry, group) in plan.Entries)
+                var localIds = new List<long>(plan.Entries.Count);
+                foreach (var (entry, group, originalNumber) in plan.Entries)
                 {
-                    if (!overwrite && !existing.Add(ContentFingerprint.Of(entry)))
+                    var fingerprint = overwrite ? null : ContentFingerprint.Of(entry);
+                    if (fingerprint is not null && existing.TryGetValue(fingerprint, out var known))
                     {
+                        localIds.Add(known);
                         skipped++;
                         continue;
                     }
 
-                    store.ImportEntry(entry, group);
+                    var localId = store.ImportMappedEntry(entry, group, originalNumber == 0 ? null : localIds[originalNumber - 1]);
+                    localIds.Add(localId);
+                    if (fingerprint is not null) existing.Add(fingerprint, localId);
                     added++;
 
                     if (added % 200 == 0)
@@ -559,6 +642,11 @@ public static class BackupArchive
         catch (BackupException)
         {
             throw;
+        }
+        catch (Exception failure) when (DataLocation.IsFull(failure))
+        {
+            // expected: the library transaction has rolled back, and no image was moved.
+            throw new BackupException("磁盘空间不足，本次导入已撤回。请释放空间后重试。");
         }
         catch (Exception failure) when (
             failure is Microsoft.Data.Sqlite.SqliteException
@@ -581,16 +669,15 @@ public static class BackupArchive
     /// committed. A target that already exists is left alone and the staged
     /// copy dropped — the entry's row was written pointing at the existing
     /// file, and overwriting it would be someone else's image under this
-    /// entry's name. A move that fails is swallowed the same way: the row
-    /// stays, pointing at a missing file, which every read path copes with
-    /// and the next sweep tidies — a landed import must not report itself
-    /// failed over a file it can re-extract.
+    /// entry's name. A failed move is reported separately: the rows have
+    /// committed and a merge can retry missing originals without clearing them.
     /// </summary>
-    private static int CommitStagedImages(ImportPlan plan, string imagesDirectory)
+    private static (int Restored, int Missing) CommitStagedImages(ImportPlan plan, string imagesDirectory)
     {
         var restored = 0;
+        var missing = 0;
 
-        foreach (var (staged, target) in plan.Images)
+        foreach (var (staged, target) in plan.Images.DistinctBy(image => image.Target, StringComparer.OrdinalIgnoreCase))
         {
             try
             {
@@ -603,21 +690,19 @@ public static class BackupArchive
             }
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
             {
-                // expected: 见本方法文档——行已提交、缺图的读路径能自洽，
-                // 落地的导入不该为一个可再解压的文件报告自己失败。
+                // expected: the file may have appeared between the check and move.
+                if (!File.Exists(target)) missing++;
             }
         }
 
-        DiscardStaging(imagesDirectory);
-        return restored;
+        return (restored, missing);
     }
 
     /// <summary>Removes the staging directory, if any of it is still there.</summary>
-    private static void DiscardStaging(string imagesDirectory)
+    private static void DiscardStaging(string staged)
     {
         try
         {
-            var staged = StagingDirectory(imagesDirectory);
             if (Directory.Exists(staged))
             {
                 Directory.Delete(staged, recursive: true);
@@ -637,11 +722,17 @@ public static class BackupArchive
     /// </param>
     private static Entry AsEntry(EntryDto dto, string? originalTarget)
     {
+        var image = (EntryKind)dto.Kind == EntryKind.Image;
+        var sized = image && dto.ImageWidth > 0 && dto.ImageHeight > 0;
         return new Entry(0, dto.Text, dto.SourceApp, DateTimeOffset.FromUnixTimeMilliseconds(dto.CreatedAtMs))
         {
             Kind = (EntryKind)dto.Kind,
             ThumbnailPng = dto.Thumbnail is { } thumb ? Convert.FromBase64String(thumb) : null,
             OriginalPath = originalTarget,
+            OcrText = image ? dto.OcrText : null,
+            ImageWidth = sized ? dto.ImageWidth : 0,
+            ImageHeight = sized ? dto.ImageHeight : 0,
+            Expression = dto.Expression,
             IsPinned = dto.Pinned,
             Subtype = dto.Subtype is null ? EntrySubtype.None
                 : Enum.TryParse<EntrySubtype>(dto.Subtype, out var parsed) ? parsed : EntrySubtype.None,
@@ -670,15 +761,14 @@ public static class BackupArchive
         }
     }
 
-    private static void Seal(string plainPath, string targetPath, byte[] passwordUtf16)
+    private static void Seal(Stream plain, Stream output, byte[] passwordUtf16, IProgress<string>? progress)
     {
-        using var plain = File.OpenRead(plainPath);
-        using var output = File.Create(targetPath);
         var salt = RandomNumberGenerator.GetBytes(16);
 
         output.Write(Magic);
         output.Write(salt);
         output.Write(BitConverter.GetBytes(KdfIterations));
+        progress?.Report("正在加密备份…");
 
         using var aes = CreateArchiveCipher(passwordUtf16, salt, KdfIterations);
 

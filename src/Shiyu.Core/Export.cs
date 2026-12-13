@@ -49,7 +49,7 @@ public static class EntryExport
                 Csv.Row(
                     writer,
                     Export.Time(entry.CreatedAt, zone),
-                    KindName(entry.Kind),
+                    KindName(entry),
                     entry.SourceApp ?? string.Empty,
                     Content(entry, "\n"),
                     entry.Note ?? string.Empty,
@@ -65,7 +65,7 @@ public static class EntryExport
         foreach (var entry in entries)
         {
             var source = entry.SourceApp is { Length: > 0 } app ? $" · 来自 {app}" : string.Empty;
-            writer.Write($"## {Export.Time(entry.CreatedAt, zone)} · {KindName(entry.Kind)}{source}\n\n");
+            writer.Write($"## {Export.Time(entry.CreatedAt, zone)} · {KindName(entry)}{source}\n\n");
             if (entry.Note is { Length: > 0 } note)
             {
                 writer.Write($"> 备注：{note.ReplaceLineEndings(" ")}\n\n");
@@ -80,6 +80,8 @@ public static class EntryExport
             {
                 EntryKind.Image => $"*{ImagePlaceholder(entry)}*\n\n",
                 EntryKind.Files => string.Concat(entry.Files.Select(path => $"- {path}\n")) + "\n",
+                _ when entry.Expression is { } pair =>
+                    $"**原文**\n\n{Export.Fenced(pair.Original)}**译文**\n\n{Export.Fenced(entry.Text)}",
                 _ => Export.Fenced(entry.Text),
             });
             count++;
@@ -88,10 +90,11 @@ public static class EntryExport
         return count;
     }
 
-    private static string KindName(EntryKind kind) => kind switch
+    private static string KindName(Entry entry) => entry.Kind switch
     {
         EntryKind.Image => "图片",
         EntryKind.Files => "文件",
+        _ when entry.Expression is { } pair => pair.IsTerm ? "术语" : "双语表达",
         _ => "文本",
     };
 
@@ -99,6 +102,7 @@ public static class EntryExport
     {
         EntryKind.Image => ImagePlaceholder(entry),
         EntryKind.Files => string.Join(newline, entry.Files),
+        _ when entry.Expression is { } pair => $"原文：{pair.Original}{newline}译文：{entry.Text}",
         _ => entry.Text,
     };
 

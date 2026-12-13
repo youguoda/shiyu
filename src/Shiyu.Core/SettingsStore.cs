@@ -13,15 +13,22 @@ public sealed class SettingsSaveException : Exception
         : base($"设置没能写入磁盘（{Path.GetFileName(path)}），本次改动没有生效。", inner)
     {
     }
+
+    internal SettingsSaveException(string message) : base(message)
+    {
+    }
 }
 
-/// <summary>
-/// <see cref="SettingsStore.Load(string, Func{AppSettings, AppSettings}?)"/> 的结果：
-/// store 本身，加上"加载时发生了什么"。<see cref="QuarantinedPath"/> 非 null
-/// 表示原文件解析不了、已被改名保留——App 借此向用户说明一次，而不是
-/// 无声地换上默认设置。
-/// </summary>
-public sealed record SettingsLoadResult(SettingsStore Store, string? QuarantinedPath);
+/// <summary>Legacy quarantine-and-default load. Not for opening a library.</summary>
+public sealed record SettingsLoadResult(SettingsStore Store, string? QuarantinedPath)
+{
+    // A caller that opens a library must not interpret a sharing violation
+    // as a fresh install: the unreadable file may point at another drive.
+    public bool Unavailable { get; init; }
+}
+
+/// <summary>No writable store on failure. A retry must reread the original file.</summary>
+public sealed record StartupSettings(SettingsStore? Store, bool InvalidContent = false);
 
 /// <summary>
 /// 设置的唯一写入口（O-20/O-07 的根治）。此前每个写入方手里都攥着一份
@@ -37,6 +44,7 @@ public sealed class SettingsStore
 {
     private readonly object _gate = new();
     private readonly Func<AppSettings, AppSettings>? _bypass;
+    private LiveHotkeys? _hotkeys;
 
     /// <summary>磁盘真值：mutate 看到的、Save 写下的，就是它。</summary>
     private AppSettings _disk;
@@ -64,49 +72,88 @@ public sealed class SettingsStore
         _effective = bypass is null ? initial : bypass(initial);
     }
 
-    /// <summary>
-    /// 从磁盘建 store。解析不了的文件先改名为
-    /// <c>settings.json.bad-yyyyMMdd-HHmmss</c> 保留再返回默认值——覆盖
-    /// 一个已知的坏文件没有任何收益，保留它至少留着手工挽回的余地。
-    /// 读不出来（占用/无权限）时同样返回默认值但不改名：文件还在原地，
-    /// 下次启动还有机会读对。
-    /// </summary>
-    public static SettingsLoadResult Load(string path, Func<AppSettings, AppSettings>? bypass = null)
+    /// <summary>Report only committed registrations, not a pending key or a configured string alone.</summary>
+    public HotkeyStatus HotkeyStatusFor(HotkeyAction action)
     {
-        if (!File.Exists(path))
+        lock (_gate)
         {
-            return new SettingsLoadResult(new SettingsStore(new AppSettings(), bypass), null);
+            if (KeyMap.Combination(action, _effective) is not { } key) return HotkeyStatus.Unset;
+            if (_hotkeys is null) return HotkeyStatus.Unverified;
+            return _hotkeys.Holds(action, key) ? HotkeyStatus.Active : HotkeyStatus.Unavailable;
         }
+    }
 
-        string json;
+    /// <summary>One committed snapshot for the entire tray menu. Pending,
+    /// conflicting, unset and unverified keys must not advertise a shortcut.</summary>
+    public IReadOnlyDictionary<HotkeyAction, string> RegisteredHotkeys()
+    {
+        lock (_gate) return _hotkeys?.Snapshot() ?? new Dictionary<HotkeyAction, string>();
+    }
+
+    /// <summary>
+    /// 宿主启动时在消息窗口线程接一次。改键和写盘须在同一提交边界内完成，
+    /// 不能等 Changed 后再抢键；探针不接。注册表仍由宿主在退出时统一释放。
+    /// </summary>
+    public IReadOnlyList<string> AttachHotkeys(
+        Func<HotkeyBinding, Action, IDisposable?> register, IReadOnlyDictionary<HotkeyAction, Action> actions)
+    {
+        lock (_gate)
+        {
+            if (_hotkeys is not null)
+            {
+                throw new InvalidOperationException("全局快捷键已经接入。");
+            }
+
+            _hotkeys = new LiveHotkeys(register, actions);
+            return _hotkeys.Start(_effective);
+        }
+    }
+
+    /// <summary>Only a missing file means a new installation. Moving an invalid
+    /// file away here would turn the next retry into a first run and discard the
+    /// selected library and the user's recording exclusions.</summary>
+    public static StartupSettings ReadForStartup(string path, Func<AppSettings, AppSettings>? bypass = null,
+        bool requireExisting = false)
+    {
+        string? json;
         try
         {
-            json = File.ReadAllText(path);
+            json = SettingsDocument.ReadFile(path);
         }
-        catch (IOException)
+        catch (Exception failure) when (!requireExisting && failure is FileNotFoundException or DirectoryNotFoundException)
         {
-            return new SettingsLoadResult(new SettingsStore(new AppSettings(), bypass), null);
+            // expected: a first run, not the gap between a failed read and a repair.
+            return new(new SettingsStore(new AppSettings(), bypass));
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
         {
-            return new SettingsLoadResult(new SettingsStore(new AppSettings(), bypass), null);
+            // expected: leave the file in place for an explicit retry.
+            return new(null);
         }
 
-        if (AppSettings.TryParse(json, out var parsed))
-        {
-            return new SettingsLoadResult(new SettingsStore(parsed, bypass), null);
-        }
+        return json is not null && AppSettings.TryParse(json, out var parsed)
+            ? new(new SettingsStore(parsed, bypass))
+            : new(null, InvalidContent: true);
+    }
+
+    /// <summary>For callers explicitly accepting a reset, retain the old file
+    /// beside the default settings. Startup must use ReadForStartup instead.</summary>
+    public static SettingsLoadResult Load(string path, Func<AppSettings, AppSettings>? bypass = null)
+    {
+        var loaded = ReadForStartup(path, bypass);
+        if (loaded.Store is { } store) return new(store, null);
+        if (!loaded.InvalidContent)
+            return new SettingsLoadResult(new SettingsStore(new AppSettings(), bypass), null) { Unavailable = true };
 
         var quarantined = path + ".bad-" + DateTimeOffset.Now.ToString("yyyyMMdd-HHmmss");
         try
         {
             File.Move(path, quarantined);
         }
-        catch (IOException)
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
         {
-            // 改名失败（重名/被占用）就不改了：内容反正已解析不了，下一次
-            // 成功的 Update 会写新文件，旧内容留在原处或新名下都无所谓。
-            return new SettingsLoadResult(new SettingsStore(new AppSettings(), bypass), null);
+            // expected: an unquarantined file must not be overwritten on startup.
+            return new SettingsLoadResult(new SettingsStore(new AppSettings(), bypass), null) { Unavailable = true };
         }
 
         return new SettingsLoadResult(new SettingsStore(new AppSettings(), bypass), quarantined);
@@ -114,7 +161,7 @@ public sealed class SettingsStore
 
     /// <summary>
     /// 在最新磁盘真值上应用 <paramref name="mutate"/>，写盘成功后更新
-    /// Current 并广播。写盘失败（占用/无权限）抛
+    /// Current 并广播。改键注册失败或写盘失败（占用/无权限）抛
     /// <see cref="SettingsSaveException"/>，Current 原地不动——内存与磁盘
     /// 要么都改、要么都没改。
     /// </summary>
@@ -124,6 +171,10 @@ public sealed class SettingsStore
         lock (_gate)
         {
             var updated = mutate(_disk);
+            if (!SettingsDocument.Usable(updated))
+                throw new SettingsSaveException("设置内容不完整或无效，本次改动没有生效。");
+            var effective = _bypass is null ? updated : _bypass(updated);
+            using var change = _hotkeys?.Prepare(_effective, effective);
             try
             {
                 updated.Save(path);
@@ -138,7 +189,8 @@ public sealed class SettingsStore
             }
 
             _disk = updated;
-            _effective = _bypass is null ? updated : _bypass(updated);
+            _effective = effective;
+            change?.Commit();
         }
 
         // 锁外广播，且广播与返回的都是此刻的最新生效值：处理器里若再

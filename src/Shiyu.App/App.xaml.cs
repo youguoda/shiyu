@@ -17,8 +17,11 @@ public partial class App : Application
     private AppModules? _modules;
     private SingleInstance? _singleInstance;
 
+    static partial void NoteStartupPhase(string phase);
+
     protected override void OnStartup(StartupEventArgs e)
     {
+        NoteStartupPhase("startup");
         base.OnStartup(e);
 
         // The staged copy of an update runs with this argument: it swaps the
@@ -28,9 +31,9 @@ public partial class App : Application
         // rather than Shutdown: OnExit tears down windows this path never
         // built, and by then the staging reset has removed the staged copy's
         // own DLLs, so even JITting that teardown method would crash.
-        if (UpdateService.TryRunFinalizer(e.Args))
+        if (UpdateService.TryRunFinalizer(e.Args) is { } updateResult)
         {
-            Environment.Exit(0);
+            Environment.Exit(updateResult);
         }
 
         // 卸载程序的「同时删除数据」（ADR-0015）：同样不建窗口、不进托盘，删完即退。
@@ -81,13 +84,74 @@ public partial class App : Application
             return;
         }
 
-        var (settingsStore, quarantineNotice) = AppShell.LoadSettings();
+        NoteStartupPhase("instance");
+        var loaded = AppShell.LoadSettings();
+        while (loaded.Store is null)
+        {
+            var reason = loaded.InvalidContent
+                ? "设置内容不完整或格式不受支持，原文件已保留。请修复此文件，或用本机可用的 settings.json 副本替换。"
+                : "暂时无法读取设置文件。请确认文件已放回原位、未被占用，且有读取权限。";
+            if (DebugOverrides.IsProbe || MessageBox.Show(
+                $"{reason}\n\n{AppPaths.SettingsFile}\n\n尚未打开历史库，未开始记录剪贴板。选择“确定”重新读取，或“取消”退出。",
+                "拾语 · 无法读取设置", MessageBoxButton.OKCancel, MessageBoxImage.Warning,
+                MessageBoxResult.Cancel) != MessageBoxResult.OK)
+            {
+                Shutdown(1);
+                return;
+            }
+            loaded = AppShell.LoadSettings(requireExisting: true);
+        }
+        var settingsStore = loaded.Store;
+        NoteStartupPhase("settings");
 
         // 渲染方式是进程级的，第一扇窗建起之前定下（之后再改只对新窗口部分生效，所以设置里写的是重启生效）。
         if (!settingsStore.Current.HardwareAcceleration)
         {
             System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         }
+
+        // Only the theme and its native message window exist during recovery.
+        // In particular no log, update cleanup, clipboard or retention job
+        // may write into a directory just because settings named it.
+        ShutdownMode = ShutdownMode.OnExplicitShutdown;
+        var messageWindow = new MessageWindow();
+        NoteStartupPhase("messages");
+        var appearance = settingsStore.Current;
+        var startup = new LibraryStartup(settingsStore, AppPaths.SettingsFile, LibraryFileId.Read);
+        Func<LibraryOpenResult> open = startup.Open;
+#if DEBUG
+        // Never follow a data path override from the isolated settings.
+        if (DebugOverrides.IsProbe) open = OpenProbeLibrary;
+#endif
+        ThemeManager? theme = null;
+        LibraryOpenResult? result = null;
+        try
+        {
+            var initial = LibraryRecoveryWindow.OpenInitial(open, () =>
+            {
+                NoteStartupPhase("prepare");
+                theme = new ThemeManager(messageWindow);
+                theme.Apply(appearance.Theme);
+                theme.ApplyContentSize(appearance.ContentFontSize);
+                NoteStartupPhase("theme");
+            });
+            result = LibraryRecoveryWindow.Resolve(startup, initial);
+        }
+        finally
+        {
+            if (result?.Store is null)
+            {
+                theme?.Dispose();
+                messageWindow.Dispose();
+            }
+        }
+        if (result?.Store is not { } store)
+        {
+            Shutdown(1);
+            return;
+        }
+        AppPaths.UseDirectory(result.Directory);
+        NoteStartupPhase("storeJoin");
 
         // 数据目录定下来这刻起，一切后续失败都有处可写（O-05）。同步 sink：
         // 致命异常的最后一行必须在进程倒下之前落盘。
@@ -107,20 +171,6 @@ public partial class App : Application
         // directory it was running from. By now it has exited.
         UpdateStaging.CleanStagedIfIdle(AppPaths.DataDirectory);
 
-        var store = EntryStore.Open(AppPaths.DatabaseFile);
-
-        // One hidden window serves the clipboard notifications, the tray
-        // icon's callbacks, and the global hotkeys — and carries the
-        // WM_SETTINGCHANGE broadcasts the theme follows (O-37). Built before
-        // the theme manager so the watcher can ride it from birth: the
-        // first frame a window ever shows must already be in the right
-        // theme, and a theme flip in that first instant is news all the
-        // same.
-        var messageWindow = new MessageWindow();
-        var theme = new ThemeManager(messageWindow);
-        theme.Apply(settingsStore.Current.Theme);
-        theme.ApplyContentSize(settingsStore.Current.ContentFontSize);
-
         var shell = new AppShell
         {
             SettingsStore = settingsStore,
@@ -134,12 +184,13 @@ public partial class App : Application
             // path the other never waits for.
             FileProbe = new FileExistenceCache(),
             Images = new ImageArchive(AppPaths.ImageDirectory),
-            Theme = theme,
+            Theme = theme!,
             Exclusions = settingsStore.Current.BuildExclusionPolicy(),
             IsProbe = DebugOverrides.IsProbe,
         };
         _shell = shell;
         _diagnostics!.Tell = shell.TellUser;
+        NoteStartupPhase("shell");
 
         if (needsRelayId)
         {
@@ -147,12 +198,14 @@ public partial class App : Application
         }
 
         shell.AttachClipboardPipeline();
+        NoteStartupPhase("pipeline");
 
         // 托盘先于热键与钩子：它们失败时要说的话，得有地方说。
-        new TrayModule().Attach(shell, quarantineNotice);
+        new TrayModule().Attach(shell);
 
         shell.AttachCapture();
         _modules = AppModules.Attach(shell);
+        NoteStartupPhase("modules");
 
         // The probe keeps out of the real instance's wake-up channel: the
         // "another instance started" broadcast goes to every Shiyu process,
@@ -174,6 +227,7 @@ public partial class App : Application
         _modules.Ocr.Start(shell);
         _modules.Bar.RestoreDockedStrip();
         StartupPreference.Apply(shell.Settings);
+        NoteStartupPhase("services");
 
 #if !DEBUG
         // 安装版（ADR-0015）：应用内更新原地换了文件，「应用和功能」里那一行的版本号跟上；
@@ -191,15 +245,8 @@ public partial class App : Application
         OpenDebugStartupWindows();
 #endif
 
-        // The first-run guide (§5.3 five screens, ticket 25) asks the few
-        // things only the user knows, then walks them through really using
-        // the bar once. A history that already exists says this is not a
-        // first run — the guide stays away and never nags an upgrading user.
-        // A probe skips it on principle: the whole point is a deterministic,
-        // empty surface. Every step commits on leave through the store, so
-        // what it collects applies live via the same SettingsChanged path a
-        // settings save takes, and a bar summoned mid-guide can no longer
-        // erase it (S2).
+        // The guide uses a private in-memory exercise. Existing history still
+        // means an upgrade, not a new user. Probes opt in separately.
         if (!shell.IsProbe && !shell.Settings.OnboardingCompleted && store.Count() == 0)
         {
             new OnboardingWindow(settingsStore, firstRun: true, shell).Show();
@@ -217,27 +264,22 @@ public partial class App : Application
     internal void OpenSettingsAt(string itemId) => _modules?.Settings.ShowAt(itemId);
 
     /// <summary>结果独立打开，原窗口收起、切换条目或重新生成都不改动已打开的副本。</summary>
-    internal static ResultEditorWindow? EditResult(string text, string? sourceApp = null)
+    internal static ResultEditorWindow? EditResult(string text, params string?[] sourceApps)
     {
-        if (Current is not App { _shell: { } shell })
+        if (Current is not App { _shell.EditorActions: { } actions })
         {
             return null;
         }
 
-        var window = new ResultEditorWindow(text, sourceApp, new ResultEditorWindow.Actions(
-            Copy: value => !shell.IsProbe && shell.Writer?.SetText(value) == true,
-            Exclusions: () => shell.Exclusions,
-            ModelName: () => !shell.IsProbe && shell.Settings.Backend.IsConfigured
-                ? shell.Settings.BackendModel : null,
-            Model: shell.BuildStreamingModel!,
-            Configure: () => shell.OpenSettingsAt?.Invoke("service.backend-kind")));
+        var window = new ResultEditorWindow(text, sourceApps, actions);
         window.Show();
         return window;
     }
 
     // Application.Shutdown 不理会单窗的 Closing 取消；退出或交给更新进程之前统一询问。
     internal static int ModifiedWindowCount() => Current.Windows.OfType<Window>().Count(window =>
-        window is ResultEditorWindow { HasUnsavedDraft: true } or PreviewWindow { HasEditedText: true });
+        window is ResultEditorWindow { HasUnsavedDraft: true } or PreviewWindow { HasEditedText: true }
+            or ExpressionEditorWindow { HasUnsavedDraft: true });
 
     internal static bool ConfirmDiscardForExit(bool updating)
     {

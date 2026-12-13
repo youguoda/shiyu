@@ -1,12 +1,18 @@
 namespace Shiyu.Core;
 
+internal enum FreeEngineIssue { Unavailable, Timeout, Busy, Incomplete, Refused }
+
 /// <summary>
 /// 免费引擎的一次内部失败（网页形状变了、HTTP 非成功、令牌刷新后仍被拒……）。
 /// 不进用户眼睛：后端把它接住、改走另一家，两家都挂时挂在「免费引擎暂时不可用」
 /// 这句人话的内部异常上，供「复制错误详情」使用。消息里不带请求或译文原文。
 /// </summary>
 internal sealed class FreeEngineException(string message, Exception? inner = null)
-    : Exception(message, inner);
+    : Exception(message, inner)
+{
+    internal FreeEngineIssue Issue { get; init; }
+    internal System.Net.Http.Headers.RetryConditionHeaderValue? RetryAfter { get; init; }
+}
 
 /// <summary>
 /// 整段翻译器：一块文本进、一块译文出。免费引擎内部有两个——必应与腾讯——后端

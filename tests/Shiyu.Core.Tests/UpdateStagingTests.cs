@@ -33,6 +33,54 @@ public sealed class TempDirectory : IDisposable
 
 public class UpdateStagingTests
 {
+    [Fact]
+    public void Applying_then_starting_cleans_only_the_matching_update_artifacts()
+    {
+        using var directory = new TempDirectory();
+        var data = directory.Path;
+        var updates = UpdateStaging.Root(data);
+        var installer = UpdateStaging.InstallerPath(data);
+        var staged = UpdateStaging.StagedDirectory(data);
+        var backup = Directory.CreateDirectory(Path.Combine(updates, "backup")).FullName;
+        Directory.CreateDirectory(staged);
+        File.WriteAllText(Path.Combine(staged, "app.txt"), "new");
+        File.WriteAllText(Path.Combine(backup, "app.txt"), "old");
+        File.WriteAllText(installer, "complete");
+        File.WriteAllText(installer + ".partial", "interrupted");
+        File.WriteAllText(UpdateStaging.PendingPath(data), "0.18.5\nrelease");
+        var history = Path.Combine(data, "history.db");
+        File.WriteAllText(history, "untouched");
+
+        UpdateStaging.CleanAfterApply(data);
+        Assert.False(File.Exists(installer));
+        Assert.False(File.Exists(installer + ".partial"));
+        Assert.Null(UpdateStaging.ReadPending(data));
+        Assert.False(Directory.Exists(backup));
+        Assert.True(File.Exists(Path.Combine(staged, "app.txt")));
+        UpdateStaging.CleanStagedIfIdle(data);
+        UpdateStaging.CleanStagedIfIdle(data);
+        Assert.False(Directory.Exists(staged));
+        Assert.Equal("untouched", File.ReadAllText(history));
+    }
+
+    [Fact]
+    public void Subsequent_extraction_replaces_a_partial_staging_tree()
+    {
+        using var directory = new TempDirectory();
+        var data = directory.Path;
+        var staged = Directory.CreateDirectory(UpdateStaging.StagedDirectory(data)).FullName;
+        var obsolete = Path.Combine(staged, "obsolete.txt");
+        File.WriteAllText(obsolete, "incomplete");
+        var path = UpdateStaging.InstallerPath(data);
+        File.WriteAllBytes(path, ZipWithApp());
+        UpdateStaging.Extract(path, staged);
+        Assert.False(File.Exists(obsolete));
+        Assert.Equal("new exe", File.ReadAllText(Path.Combine(staged, "Shiyu.App.exe")));
+        UpdateStaging.TryReset(data);
+        Assert.False(Directory.Exists(UpdateStaging.Root(data)));
+        Assert.False(UpdateStaging.VerifyInstaller(path, 0, null).Ok);
+    }
+
     private static byte[] ZipWithApp(Action<ZipArchive>? extra = null)
     {
         using var stream = new MemoryStream();
@@ -125,6 +173,51 @@ public class UpdateStagingTests
 
         Assert.False(ok);
         Assert.Contains("Shiyu.App.exe", error);
+    }
+
+    [Theory]
+    [InlineData("app/Shiyu.App.exe", "nested")]
+    [InlineData("Shiyu.App.exe", "")]
+    public void An_unlaunchable_package_cannot_be_marked_ready(string name, string body)
+    {
+        using var area = new TempDirectory();
+        var path = Path.Combine(area.Path, "package.zip");
+        using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+        {
+            using var target = zip.CreateEntry(name).Open();
+            target.Write(System.Text.Encoding.UTF8.GetBytes(body));
+        }
+        var result = UpdateStaging.VerifyInstaller(path, new FileInfo(path).Length, null);
+        Assert.False(result.Ok);
+        Assert.Contains("Shiyu.App.exe", result.Error);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public void A_present_but_empty_checksum_is_not_an_absent_checksum(string checksum)
+    {
+        using var area = new TempDirectory();
+        var bytes = ZipWithApp();
+        var path = Path.Combine(area.Path, "package.zip");
+        File.WriteAllBytes(path, bytes);
+        Assert.False(UpdateStaging.VerifyInstaller(path, bytes.Length, checksum).Ok);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Download_cleanup_leaves_unrelated_files_in_a_moved_library(bool strict)
+    {
+        using var area = new TempDirectory();
+        var root = Directory.CreateDirectory(UpdateStaging.Root(area.Path)).FullName;
+        var other = Path.Combine(root, "personal.txt");
+        File.WriteAllText(other, "not an update");
+        var partial = UpdateStaging.InstallerPath(area.Path) + ".partial";
+        File.WriteAllText(partial, "incomplete");
+        if (strict) UpdateStaging.Reset(area.Path); else UpdateStaging.TryReset(area.Path);
+        Assert.False(File.Exists(partial));
+        Assert.Equal("not an update", File.ReadAllText(other));
     }
 
     [Fact]

@@ -71,6 +71,16 @@ public class UpdateSignatureTests
         Assert.False(UpdateSignature.Verify(package, signature, otherKey));
     }
 
+    [Theory]
+    [InlineData("no public key")]
+    [InlineData("-----BEGIN PUBLIC KEY-----\nAQIDBA==\n-----END PUBLIC KEY-----")]
+    public void An_unreadable_fixture_key_is_a_refusal_not_a_crash(string pem)
+    {
+        var package = Package();
+        var (signature, _) = SignWithFreshKey(package);
+        Assert.False(UpdateSignature.Verify(package, signature, pem));
+    }
+
     [Fact]
     public void A_signature_in_the_wrong_format_is_not_accepted()
     {

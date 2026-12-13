@@ -25,30 +25,28 @@ internal partial class BarWindow
     /// <summary>Drops every in-flight card backfill: the list they described is gone.</summary>
     private readonly BackfillGate _cardBackfills = new();
 
-    private BarCard CardFor(Entry entry, IReadOnlyDictionary<long, EntryBlobs>? blobs = null)
+    private BarCard CardFor(Entry entry, IReadOnlyDictionary<long, EntryBlobs> blobs, HistoryQuery? query,
+        FileStatusBatch paths)
     {
-        var collapsed = string.Join(' ', entry.Text.Split(
-            ['\r', '\n', '\t'],
-            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-
-        var shown = Math.Max(1, _settings.BarFileCount);
-
         // Existence and directory-ness come from the cache, never the disk
         // (O-36): an offline UNC path costs an SMB timeout per raw probe, and
         // the bar used to pay it on this thread for every card, every summon.
         // An unknown path renders as alive; the background probe corrects the
         // row in place when it answers.
-        bool Exists(string path) => _fileProbe.Lookup(path)?.Exists ?? true;
-
-        var fileRows = entry.Kind == EntryKind.Files
-            ? entry.Files.Take(shown)
-                .Select(path => new FileRow(
-                    Path.GetFileName(path) is { Length: > 0 } name ? name : path,
-                    path,
-                    _fileIcons.For(path, _fileProbe.Lookup(path)?.IsDirectory ?? false),
-                    !Exists(path)))
-                .ToList()
-            : [];
+        var allDead = entry.Kind == EntryKind.Files;
+        IReadOnlyList<FileRow> fileRows = [];
+        if (entry.Kind == EntryKind.Files)
+        {
+            var shown = Math.Max(1, _settings.BarFileCount);
+            var rows = new List<FileRow>(Math.Min(shown, entry.Files.Count));
+            foreach (var path in entry.Files)
+            {
+                var verdict = paths.Read(path);
+                allDead &= verdict is { Exists: false };
+                if (rows.Count < shown) rows.Add(new FileRow(path, verdict, _fileIcons));
+            }
+            fileRows = rows;
+        }
 
         // The thumbnail and the file preview backfill from background decodes
         // (O-36): the row is laid out with the template's colour-block
@@ -56,12 +54,12 @@ internal partial class BarWindow
         // they arrive — the placeholder is the same element at the same size,
         // so nothing shifts when the image lands.
         var thumbnailPng = entry.Kind == EntryKind.Image
-            ? blobs?.GetValueOrDefault(entry.Id)?.ThumbnailPng
+            ? blobs.GetValueOrDefault(entry.Id)?.ThumbnailPng
             : null;
 
         var previewPath = entry.Kind == EntryKind.Files
             && FileEntries.PreviewImagePath(entry.Files) is { } candidate
-            && Exists(candidate)
+            && !fileRows[0].Dead
                 ? candidate
                 : null;
 
@@ -71,7 +69,9 @@ internal partial class BarWindow
             Kind = entry.Kind,
             Text = entry.Text,
             SourceApp = entry.SourceApp,
-            Preview = collapsed.Length > 500 ? collapsed[..500] + "…" : collapsed,
+            Expression = entry.Expression,
+            SearchHits = query?.Highlights(entry),
+            Preview = ListPreview.Bar(entry.Text),
             Teaching = PreviewTeaching.For(entry.Kind),
             ShowToolTip = _settings.BarCardTooltips,
             // 类型标签只带信息量（§6.1/U-16）：纯文本/无子类型的译文之外的
@@ -82,6 +82,7 @@ internal partial class BarWindow
                     ? $"图片 · {entry.ImageWidth}×{entry.ImageHeight}"
                     : "图片",
                 EntryKind.Files => $"{entry.Files.Count} 个文件",
+                _ when entry.Expression is { } pair => ExpressionUi.Label(pair),
                 _ => entry.Subtype switch
                 {
                     EntrySubtype.Link => "链接",
@@ -116,12 +117,11 @@ internal partial class BarWindow
             GroupBadge = entry.GroupId is { } filedInto && _groupsById.TryGetValue(filedInto, out var pile)
                 ? pile.Name
                 : null,
-            IsTranslation = entry.TranslatedFrom is not null,
+            IsTranslation = entry.TranslatedFrom is not null || entry.Expression is not null,
             HasOcrText = entry.OcrText is { Length: > 0 },
             FileRows = fileRows,
             FilePreviewSource = null,
-            AllPathsDead = entry.Kind == EntryKind.Files
-                && entry.Files.All(path => _fileProbe.Lookup(path) is { Exists: false }),
+            AllPathsDead = allDead,
             FileCount = entry.Files.Count,
             SwatchBrush = entry.Subtype == EntrySubtype.Color
                 && SubtypeColor.TryParse(entry.Text, out var colour)
@@ -133,13 +133,10 @@ internal partial class BarWindow
             PixelWidth = entry.ImageWidth,
             PixelHeight = entry.ImageHeight,
             IsPinned = entry.IsPinned,
-            IsProtected = _settings.ProtectEntries
-                && ((_settings.ProtectFavorites && entry.Favorite)
-                    || (_settings.ProtectPinned && entry.IsPinned)),
         };
 
-        // The note is the public face; the original waits behind a hover.
-        card.Face = entry.Note is { Length: > 0 } ? entry.Note : card.Preview;
+        card.ApplyProtection(_settings);
+        ApplyFace(card, hovered: false);
 
         if (thumbnailPng is { Length: > 0 } || previewPath is not null)
         {
@@ -252,7 +249,25 @@ internal partial class BarWindow
             TaskScheduler.Default);
     }
 
-    private void Rebuild()
+    // A copy arriving while the bar is on screen normally prepends one row.
+    // Retain only the containers for proven matching IDs, never their models:
+    // a concurrent edit, changed file status or new marker still needs fresh data.
+    private bool CanPrepend(IReadOnlyList<Entry> rows)
+    {
+        var pins = _pinned.Count;
+        var oldCount = pins + _cards.Count;
+        if (!IsVisible || !_browser.Filter.IsEmpty || _cards.Count == 0
+            || rows.Count < oldCount || rows.Count > oldCount + 1 || rows[pins].IsPinned
+            || rows[pins].Id == _cards[0].Id) return false;
+
+        for (var i = 0; i < pins; i++)
+            if (!rows[i].IsPinned || rows[i].Id != _pinned[i].Id) return false;
+        for (var i = pins + 1; i < rows.Count; i++)
+            if (rows[i].IsPinned || rows[i].Id != _cards[i - pins - 1].Id) return false;
+        return true;
+    }
+
+    private void Rebuild(bool newCopy = false)
     {
         // First: anything still decoding describes a list that is about to be
         // replaced. The gate drops its results; the placeholder state is built
@@ -261,10 +276,18 @@ internal partial class BarWindow
         _pendingBackfills.Clear();
 
         var kept = _selected?.Id;
-        _pinned.Clear();
-        _cards.Clear();
+        if (!newCopy)
+        {
+            _pinned.Clear();
+            _cards.Clear();
+        }
+        else if (_browser.Loaded.Count == _pinned.Count + _cards.Count)
+        {
+            // Full first page: the previous tail is now on the next page.
+            _cards.RemoveAt(_cards.Count - 1);
+        }
         _selected = null;
-        Append(_browser.Loaded);
+        BindPage(_browser.Loaded, newCopy);
         PinnedHost.Visibility = _pinned.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateCount();
         UpdateEmptyState();
@@ -289,6 +312,12 @@ internal partial class BarWindow
         return true;
     }
 
+    internal void FollowRecording(RecordingDisplay recording)
+        => recording.Bind(this, RecordingNotice, () =>
+        {
+            if (EmptyHost.Visibility == Visibility.Visible) UpdateEmptyState();
+        });
+
     /// <summary>
     /// The empty panel says which conditions emptied the list — a filter that
     /// ate everything is recoverable, and the words are the recovery map.
@@ -307,32 +336,16 @@ internal partial class BarWindow
             ? group.Name
             : null;
 
-        var copy = EmptyStates.For(
-            new HistoryFilter
-            {
-                Query = SearchBox.Text,
-                Favorite = FavoriteOnly.IsChecked == true ? true : null,
-                Kind = _kindIndex switch
-                {
-                    1 => EntryKind.Text,
-                    2 => EntryKind.Image,
-                    3 => EntryKind.Files,
-                    _ => null,
-                },
-                Group = _selectedGroup,
-            },
-            groupName,
-            _store.Count());
+        var copy = EmptyStates.For(CurrentBarFilter(), groupName, _store.Count(),
+            recordingPaused: RecordingNotice.Visibility == Visibility.Visible);
 
         Empty.Title = copy.Headline;
         Empty.Description = copy.Hint;
         EmptyClear.Visibility = copy.OfferClear ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void Append(IEnumerable<Entry> entries)
+    private void BindPage(IReadOnlyList<Entry> batch, bool newCopy = false)
     {
-        var batch = entries.ToList();
-
         // The one payload read per page: only image cards want a thumbnail,
         // so the batch asks for those ids alone rather than dragging payloads
         // through the list query (O-22).
@@ -341,23 +354,30 @@ internal partial class BarWindow
 
         // The store orders pinned first, so the partition is one pass: once
         // the first unpinned entry arrives, everything after it is too.
-        var pastPinned = _cards.Count > 0;
+        var pastPinned = !newCopy && _cards.Count > 0;
+        var offset = newCopy ? 0 : _pinned.Count + _cards.Count;
+        var query = HistoryQuery.Parse(_browser.Query);
+        var paths = new FileStatusBatch(_fileProbe);
 
-        foreach (var entry in batch)
+        for (var i = 0; i < batch.Count; i++)
         {
+            var entry = batch[i];
             if (!entry.IsPinned)
             {
                 pastPinned = true;
             }
 
-            var card = CardFor(entry, blobs);
-            card.RowKeyText = BarKeys.RowKey(_pinned.Count + _cards.Count + 1);
-            (pastPinned ? _cards : _pinned).Add(card);
+            var card = CardFor(entry, blobs, query, paths);
+            card.RowKeyText = BarKeys.RowKey(offset + i + 1);
+            if (!newCopy) (pastPinned ? _cards : _pinned).Add(card);
+            else if (!pastPinned) _pinned[i] = card;
+            else if (i == _pinned.Count) _cards.Insert(0, card);
+            else _cards[i - _pinned.Count] = card;
         }
 
         // Pixels and probe verdicts are the slow half of the page; they run
         // behind the paint that already happened, not ahead of it (O-36).
-        RunBackfills(batch);
+        RunBackfills(paths);
     }
 
     /// <summary>
@@ -370,7 +390,7 @@ internal partial class BarWindow
     /// between drops everything still in flight, so a recycled row can never
     /// receive a stranger's pixels or a verdict for a list that is gone.
     /// </summary>
-    private void RunBackfills(List<Entry> batch)
+    private void RunBackfills(FileStatusBatch paths)
     {
         if (_pendingBackfills.Count > 0)
         {
@@ -383,6 +403,7 @@ internal partial class BarWindow
             {
                 foreach (var item in work)
                 {
+                    if (!_cardBackfills.IsCurrent(generation)) return;
                     // 缩略图按存下的尺寸解（0 = 不强改宽度）：再放大一道只会更糊；上屏后
                     // RequestSharpImage 换上按屏幕像素解的原图。
                     var thumbnail = AppIconCache.Decode(item.ThumbnailPng, 0);
@@ -412,57 +433,7 @@ internal partial class BarWindow
             });
         }
 
-        var stale = new HashSet<string>(
-            batch.Where(entry => entry.Kind == EntryKind.Files)
-                .SelectMany(entry => entry.Files)
-                .Where(_fileProbe.WantsProbe),
-            StringComparer.OrdinalIgnoreCase);
-
-        foreach (var entry in batch)
-        {
-            if (entry.Kind == EntryKind.Files
-                && FileEntries.PreviewImagePath(entry.Files) is { } preview
-                && _fileProbe.WantsProbe(preview))
-            {
-                stale.Add(preview);
-            }
-        }
-
-        if (stale.Count == 0)
-        {
-            return;
-        }
-
-        {
-            var generation = _cardBackfills.Epoch;
-            var paths = stale.ToArray();
-
-            Task.Run(() =>
-            {
-                var verdicts = new Dictionary<string, FileVerdict>(StringComparer.OrdinalIgnoreCase);
-
-                foreach (var path in paths)
-                {
-                    // A directory is "there" too — File.Exists alone would
-                    // strike a folder copy through as dead.
-                    var file = File.Exists(path);
-                    var directory = !file && Directory.Exists(path);
-
-                    _fileProbe.Record(path, file || directory, directory);
-                    verdicts[path] = new FileVerdict(file || directory, directory);
-                }
-
-                Dispatcher.BeginInvoke(() =>
-                {
-                    if (!_cardBackfills.IsCurrent(generation))
-                    {
-                        return;
-                    }
-
-                    PatchExistence(verdicts);
-                });
-            });
-        }
+        paths.Resolve(Dispatcher, _cardBackfills, PatchExistence);
     }
 
     /// <summary>
@@ -488,7 +459,7 @@ internal partial class BarWindow
             {
                 if (verdicts.TryGetValue(row.FullPath, out var verdict))
                 {
-                    row.Dead = !verdict.Exists;
+                    row.Update(verdict);
                 }
             }
 
@@ -553,6 +524,8 @@ internal partial class BarWindow
                 2 => "子类型：邮箱",
                 3 => "子类型：颜色",
                 4 => "子类型：路径",
+                5 => "双语表达",
+                6 => "术语",
                 _ => "子类型",
             });
         }
@@ -604,6 +577,7 @@ internal partial class BarWindow
         }
 
         _feedbackTimer?.Stop();
+        _hintShowing = false;
         _feedbackHostOpen = true;
         _undoPending = undo;
 
@@ -660,6 +634,9 @@ internal partial class BarWindow
 
     // --- first-use hints ---------------------------------------------------------
 
+    private readonly FirstUseHints _firstUseHints = new(AppPaths.DataDirectory);
+    private readonly MouseKeyHints _mouseKeyHints = new(AppPaths.DataDirectory);
+
     /// <summary>Whether the footer is currently teaching instead of counting.</summary>
     private bool _hintShowing;
 
@@ -670,7 +647,7 @@ internal partial class BarWindow
     {
         if (_feedbackHostOpen) return;
         _hintShowing = true;
-        FeedbackLabel.Text = FirstUseHints.Text();
+        FeedbackLabel.Text = _firstUseHints.Text();
         UndoButton.Visibility = Visibility.Collapsed;
         FeedbackHost.Visibility = Visibility.Visible;
         CountLabel.Visibility = Visibility.Collapsed;
@@ -689,60 +666,15 @@ internal partial class BarWindow
         UpdateFooter();
     }
 
-    /// <summary>
-    /// The store changed underneath — a copy from anywhere, a retention sweep,
-    /// an import, an edit in the library window. Whether that means a reload
-    /// is the refresh policy's verdict (票 16 / O-27): visible and not this
-    /// window's own write → reload; anything else is ignored, which is exactly
-    /// the boundary the old two-second probe kept.
-    /// </summary>
-    private void OnStoreChanged()
-    {
-        // This window's own writes already produced exactly the visual change
-        // they meant to — favourite and note update their card in place, pin
-        // reloads itself — so a reload here would only rebuild the list under
-        // the user (O-37). The depth is read on the writer's thread; a benign
-        // race with a background write costs one extra reload, never a miss.
-        // The verdict travels whole: besides the reload it may say where the
-        // list should stand afterwards (back at the newest when the user is
-        // elsewhere).
-        var command = _refreshPolicy.StoreChanged(selfWrite: _selfWrites > 0);
-        if (command == BarRefreshCommand.None)
-        {
-            return;
-        }
+    private readonly StoreRefresh _storeRefresh;
 
-        if (Dispatcher.CheckAccess())
-        {
-            RunRefresh(command);
-        }
-        else
-        {
-            // External writes arrive on the pipeline's thread; the cards
-            // belong to the dispatcher's.
-            Dispatcher.BeginInvoke(() => RunRefresh(command));
-        }
+    private void LoadForShow()
+    {
+        _storeRefresh.Begin();
+        RunRefresh(_refreshPolicy.Shown());
     }
 
-    /// <summary>How many of this window's own writes are in flight.</summary>
-    private int _selfWrites;
-
-    /// <summary>
-    /// Runs one of this window's own writes, whose Changed event it intends
-    /// to ignore because it handles the visual itself.
-    /// </summary>
-    private void SelfWrite(Action write)
-    {
-        _selfWrites++;
-        try
-        {
-            write();
-        }
-        finally
-        {
-            _selfWrites--;
-        }
-    }
+    private void SelfWrite(Action write) => _storeRefresh.SelfWrite(write);
 
     private void OnCardsScrolled(object sender, ScrollChangedEventArgs e)
     {
@@ -750,7 +682,12 @@ internal partial class BarWindow
         // held-space preview answers to its key alone.
         RunPreviewCommand(_previewPolicy.Scrolled());
 
-        if (!_browser.HasMore
+        // Only the list containing the last loaded row can request more.
+        // On a full page of pins this is NOT the empty regular list, whose
+        // initial zero extent would otherwise fetch pages without scrolling.
+        var tail = _cards.Count == 0 ? PinnedList : Cards;
+        if (!_storeRefresh.Active || !_browser.HasMore || sender != tail || !tail.HasItems
+            || e.ViewportHeight <= 0 || e.ExtentHeight <= 0
             || e.VerticalOffset + e.ViewportHeight < e.ExtentHeight - 400)
         {
             return;
@@ -759,14 +696,18 @@ internal partial class BarWindow
         var added = _browser.LoadMore();
         if (added > 0)
         {
-            Append(_browser.Loaded.Skip(_browser.Loaded.Count - added));
+            BindPage(_browser.Loaded.TakeLast(added).ToList());
         }
     }
 
     private void ReloadData()
     {
+        // Show begins a subscription before the window becomes visible.
+        // A dialog completing after dismissal may still call this method.
+        if (!_storeRefresh.Active) return;
         RefreshTagChoices();
         RefreshGroups();
+        NoteColdPhase("facets");
         var filter = CurrentBarFilter();
         if (filter == _browser.Filter)
         {
@@ -777,8 +718,9 @@ internal partial class BarWindow
             _browser.Filter = filter;
         }
 
+        NoteColdPhase("page");
         UpdateFilterChrome();
-        Rebuild();
+        Rebuild(CanPrepend(_browser.Loaded));
     }
 
     /// <summary>
@@ -797,6 +739,7 @@ internal partial class BarWindow
     {
         // The list's own viewer is the first one down its template; the
         // cards' text boxes nest theirs deeper.
+        Tree.FindDescendant<ScrollViewer>(PinnedList)?.ScrollToTop();
         Tree.FindDescendant<ScrollViewer>(Cards)?.ScrollToTop();
         Select(VisibleRows.FirstOrDefault());
     }
@@ -828,6 +771,11 @@ internal partial class BarWindow
         {
             PinnedHost.Visibility = Visibility.Collapsed;
         }
+
+        // Remove is in-place; the item formerly at 11 may now answer to 0.
+        // Do not rebuild the other rows or change the scroll position.
+        var count = Math.Min(BarKeys.NumberedRows, _pinned.Count + _cards.Count);
+        for (int i = 0; i < count; i++) RowAt(i).RowKeyText = BarKeys.RowKey(i + 1);
     }
 
     /// <summary>

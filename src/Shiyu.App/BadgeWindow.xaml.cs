@@ -1,7 +1,6 @@
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Interop;
-using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Shiyu.Core;
 using Shiyu.Windows;
@@ -28,9 +27,10 @@ public partial class BadgeWindow : Window
 
     private readonly DispatcherTimer _dismiss;
     private string _text = string.Empty;
+    private string? _sourceApp;
 
     /// <summary>Raised when the user takes up the offer.</summary>
-    public event Action<string>? Accepted;
+    public event Action<string, string?>? Accepted;
 
     /// <summary>
     /// 徽标未被点击就淡出。划词模式借走的剪贴板挂在这扇窗上——没人点击，
@@ -52,7 +52,7 @@ public partial class BadgeWindow : Window
         // Hovering is the user saying "wait, I am reading this" — so stop the
         // clock rather than pulling it away mid-decision.
         MouseEnter += (_, _) => _dismiss.Stop();
-        MouseLeave += (_, _) => _dismiss.Start();
+        MouseLeave += (_, _) => { if (IsVisible) _dismiss.Start(); };
     }
 
     protected override void OnSourceInitialized(EventArgs e)
@@ -66,12 +66,13 @@ public partial class BadgeWindow : Window
     }
 
     /// <summary>Shows the badge beside the cursor for the given text.</summary>
-    public void Offer(string text)
+    public void Offer(string text, string? sourceApp = null)
     {
         _text = text;
+        _sourceApp = sourceApp;
 
         _dismiss.Stop();
-        BeginAnimation(OpacityProperty, null);
+        Motion.CancelFade(this);
 
         // Full opacity immediately — a fade-in starting from 0 never renders
         // (see field notes above). The fade-out below is the one that works,
@@ -86,28 +87,17 @@ public partial class BadgeWindow : Window
         }
 
         UpdateLayout();
-        MoveBesideCursor();
+        MoveBeside(ScreenGeometry.CursorPosition());
 
         _dismiss.Start();
     }
 
-    private void MoveBesideCursor()
+    private void MoveBeside(ScreenPoint cursor)
     {
-        var cursor = ScreenGeometry.CursorPosition();
-        var workArea = ScreenGeometry.WorkAreaAt(cursor);
-
+        var monitor = ScreenGeometry.LayoutAt(cursor);
         var handle = new WindowInteropHelper(this).Handle;
-        var source = PresentationSource.FromVisual(this);
-
-        // ActualWidth is in device-independent units; the placement and
-        // SetWindowPos both speak physical pixels, and on a scaled monitor
-        // those are not the same number.
-        var scale = source?.CompositionTarget?.TransformToDevice.M11 ?? 1.0;
-        var scaleY = source?.CompositionTarget?.TransformToDevice.M22 ?? 1.0;
-        var width = (int)Math.Ceiling(ActualWidth * scale);
-        var height = (int)Math.Ceiling(ActualHeight * scaleY);
-
-        var placed = BadgePlacement.Place(cursor, width, height, workArea);
+        var placed = BadgePlacement.Place(cursor, monitor.PixelsX(ActualWidth),
+            monitor.PixelsY(ActualHeight), monitor.Work);
 
         // A global surface: the badge is summoned by copies anywhere and
         // relies on the topmost band to be seen at all.
@@ -116,33 +106,31 @@ public partial class BadgeWindow : Window
 
     private void OnClicked(object sender, MouseButtonEventArgs e)
     {
+        if (!IsVisible) return;
         _dismiss.Stop();
-        BeginAnimation(OpacityProperty, null);
+        Motion.CancelFade(this);
         Hide();
-        Accepted?.Invoke(_text);
+        Accepted?.Invoke(_text, _sourceApp);
     }
 
-    private void FadeAway()
+    internal void DismissNow()
     {
-        var fade = Motion.Fade(0);
-        fade.Completed += (_, _) =>
-        {
-            // Hidden rather than closed: the badge appears many times an hour,
-            // and building a window each time is work the user would feel.
-            if (Opacity <= 0.01)
-            {
-                Hide();
-                Dismissed?.Invoke();
-            }
-        };
-
-        BeginAnimation(OpacityProperty, fade);
+        if (!IsVisible) return;
+        _dismiss.Stop();
+        Motion.CancelFade(this);
+        _text = string.Empty;
+        _sourceApp = null;
+        Hide();
+        Dismissed?.Invoke();
     }
+
+    private void FadeAway() => Motion.FadeOut(this, DismissNow);
 
     /// <summary>Lets the application close it for real on shutdown.</summary>
     public void CloseForGood()
     {
         _dismiss.Stop();
+        Motion.CancelFade(this);
         Close();
     }
 }

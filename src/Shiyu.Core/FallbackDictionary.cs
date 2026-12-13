@@ -22,13 +22,16 @@ public sealed class FallbackDictionary(IDictionaryApi primary, IDictionaryApi? s
         return secondary is null ? null : await Quietly(secondary, word, cancellation);
     }
 
-    /// <summary>与家族契约一致：任何失败都只是没有卡，绝不抛。</summary>
+    /// <summary>每一跳前后都看整条链的令牌，不能把已取消的快路当成要回退的未命中。</summary>
     private static async Task<DictionaryCard?> Quietly(
         IDictionaryApi api, string word, CancellationToken cancellation)
     {
+        if (cancellation.IsCancellationRequested) return null;
+
         try
         {
-            return await api.LookupAsync(word, cancellation);
+            var card = await api.LookupAsync(word, cancellation);
+            return cancellation.IsCancellationRequested ? null : card;
         }
         catch (Exception)
         {

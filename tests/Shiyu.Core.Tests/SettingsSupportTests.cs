@@ -85,6 +85,9 @@ public class HotkeySpecTests
     [InlineData("Ctrl+")]
     [InlineData("Ctrl+Shift")]
     [InlineData("Ctrl+A+B")]
+    [InlineData("Ctrl+中")]
+    [InlineData("Win+７")]
+    [InlineData("Alt+é")]
     [InlineData("Ctrl+F13")]
     [InlineData("Ctrl+Shift+")]
     public void Anything_that_is_not_a_usable_hotkey_parses_to_null(string text)

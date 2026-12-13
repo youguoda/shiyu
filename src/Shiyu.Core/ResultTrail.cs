@@ -6,7 +6,7 @@ namespace Shiyu.Core;
 /// </summary>
 public sealed class ResultTrail
 {
-    private sealed record Page(ResultDraft Draft, string Baseline, int Parent);
+    private sealed record Page(ResultDraft Draft, string Baseline, int Parent, bool Incomplete = false, double Offset = 0);
     private readonly List<Page> _pages;
 
     public ResultTrail(string text) => _pages = [new Page(new ResultDraft(text), text, -1)];
@@ -15,10 +15,12 @@ public sealed class ResultTrail
     public int Count => _pages.Count;
     public int Parent => _pages[Current].Parent;
     public ResultDraft Draft => _pages[Current].Draft;
+    public double VerticalOffset => _pages[Current].Offset;
     public bool Changed(int index) => _pages[index].Draft.Text != _pages[index].Baseline;
     public bool HasChanges => _pages.Any(p => p.Draft.Text != p.Baseline);
 
-    public void Capture(ResultDraft draft) => _pages[Current] = _pages[Current] with { Draft = draft };
+    public void Capture(ResultDraft draft, double? offset = null)
+        => _pages[Current] = _pages[Current] with { Draft = draft, Offset = offset ?? VerticalOffset };
 
     public void Navigate(int index)
     {
@@ -26,10 +28,10 @@ public sealed class ResultTrail
     }
 
     /// <summary>仅收到实际正文才建立新页。空答、首字前停止都留在原选区。</summary>
-    public void AddAnswer(string text)
+    public void AddAnswer(string text, bool incomplete = false)
     {
         if (string.IsNullOrWhiteSpace(text)) return;
-        _pages.Add(new Page(new ResultDraft(text), text, Current));
+        _pages.Add(new Page(new ResultDraft(text), text, Current, incomplete));
         Current = Count - 1;
     }
 
@@ -37,6 +39,7 @@ public sealed class ResultTrail
     {
         var parent = _pages[index].Parent;
         var title = index == 0 ? "编辑文本" : $"解释 {index} · 来自{(parent == 0 ? "原文" : $"解释 {parent}")}";
+        if (_pages[index].Incomplete) title += " · 未完成";
         return Changed(index) ? title + " · 已修改" : title;
     }
 }

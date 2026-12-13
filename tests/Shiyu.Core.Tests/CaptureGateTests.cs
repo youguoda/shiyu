@@ -47,6 +47,21 @@ public class CaptureGateTests
     }
 
     [Fact]
+    public void A_content_rule_added_after_recording_also_filters_history_actions()
+    {
+        var policy = PolicyWithPreset();
+        policy.Add(ExclusionRule.ForContentPattern("^private-"));
+        var allowed = new Entry(1, "sample", "notepad", DateTimeOffset.UtcNow);
+        var blocked = new Entry(2, "PRIVATE-sample", null, DateTimeOffset.UtcNow);
+        var app = new Entry(3, "other", "KeePassXC", DateTimeOffset.UtcNow);
+
+        var (sendable, skipped) = CaptureGate.SplitSendable([blocked, allowed, app], policy);
+
+        Assert.Equal(allowed, Assert.Single(sendable));
+        Assert.Equal(2, skipped);
+    }
+
+    [Fact]
     public void An_all_excluded_selection_leaves_nothing_to_send()
     {
         var policy = PolicyWithPreset();

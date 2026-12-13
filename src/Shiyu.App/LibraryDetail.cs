@@ -33,6 +33,7 @@ public partial class LibraryWindow
         // Agent 运行中：结果面板占住详情（用户此刻读的是它）。
         if (_agentRun is not null)
         {
+            RefreshSuggestedTargets(selected);
             return;
         }
 
@@ -40,7 +41,7 @@ public partial class LibraryWindow
         {
             0 => "empty",
             1 => $"one:{selected[0].Id}",
-            _ => $"many:{selected.Count}:{string.Join(',', selected.Select(item => item.Id).OrderBy(id => id).Take(64))}",
+            _ => $"many:{_settings().Backend.IsConfigured}:{_translateBatch is not null}:{selected.Count}:{string.Join(',', selected.Select(item => item.Id).OrderBy(id => id).Take(64))}",
         };
         if (state == (string?)_detailState)
         {
@@ -85,6 +86,8 @@ public partial class LibraryWindow
         var entry = _store.Get(item.Id);
 
         DetailBody.Children.Add(BuildDetailMetaHeader(item, entry));
+
+        if (entry?.Expression is { } pair) BuildExpressionDetail(entry, pair);
 
         if (item.Thumbnail is not null)
         {
@@ -141,12 +144,50 @@ public partial class LibraryWindow
                 ToolTip = "打开选中文字或全文的副本，不修改历史条目",
             };
             edit.SetResourceReference(StyleProperty, "FlyoutButton");
-            edit.Click += (_, _) => App.EditResult(
-                body.SelectionLength > 0 ? body.SelectedText : body.Text, entry.SourceApp);
+            edit.Click += (_, _) =>
+            {
+                if (!edit.IsVisible || _logPageActive || Primary?.Id != entry.Id) return;
+                App.EditResult(body.SelectionLength > 0 ? body.SelectedText : body.Text, entry.SourceApp, entry.Expression?.SourceApp);
+            };
             DetailBody.Children.Add(edit);
         }
 
         BuildDetailAttributes(item, entry);
+    }
+
+    private void BuildExpressionDetail(Entry entry, ExpressionInfo pair)
+    {
+        var book = new ExpressionBook(_store, () => _settings().BuildExclusionPolicy(), TimeProvider.System);
+        DetailBody.Children.Add(BuildDetailSectionLabel($"{ExpressionUi.Label(pair)} · 原文"));
+        var original = new TextBox
+        {
+            Text = pair.Original, IsReadOnly = true, TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 8), MaxHeight = 130, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        };
+        original.SetResourceReference(FontSizeProperty, "Type.ContentCompact");
+        System.Windows.Automation.AutomationProperties.SetName(original, "表达原文");
+        DetailBody.Children.Add(original);
+        bool Current() => original.IsVisible && !_logPageActive && Primary?.Id == entry.Id;
+        var actions = new WrapPanel();
+        actions.Children.Add(BuildBatchButton("复制原文", () =>
+        {
+            if (!Current()) return;
+            if (!book.CanUse(entry))
+            {
+                ShowLightFeedback("表达已变化或命中排除规则，未复制。");
+                return;
+            }
+            ShowLightFeedback(_clipboard?.SetText(pair.Original) == true ? "已复制原文" : "复制失败");
+        }));
+        actions.Children.Add(BuildBatchButton("编辑双语表达…", () =>
+        {
+            if (!Current()) return;
+            var editor = new ExpressionEditorWindow(book, entry) { Owner = this };
+            editor.ShowDialog();
+            if (editor.Outcome is { } result) ShowLightFeedback(ExpressionUi.Feedback(result));
+        }));
+        DetailBody.Children.Add(actions);
+        DetailBody.Children.Add(BuildDetailSectionLabel("译文"));
     }
 
     private FrameworkElement BuildDetailMetaHeader(EntryItem item, Entry? entry)
@@ -446,18 +487,26 @@ public partial class LibraryWindow
 
         // 评审 2026-10-16 F-12：按选中先后、一条一行，贴回打开历史窗口前所在的窗口。
         organize.Children.Add(BuildBatchButton($"粘贴全部 {selected.Count} 条", PasteAll));
-        organize.Children.Add(BuildBatchButton($"置顶 {selected.Count} 条", () => OnTogglePin(this, new RoutedEventArgs())));
-        organize.Children.Add(BuildBatchButton($"收藏 {selected.Count} 条", () => OnToggleFavorite(this, new RoutedEventArgs())));
+        var pin = MarkState.For(selected, item => item.IsPinned).ActionLabel("置顶");
+        var favorite = MarkState.For(selected, item => item.Favorite).ActionLabel("收藏");
+        organize.Children.Add(BuildBatchButton($"{pin} {selected.Count} 条", () => OnTogglePin(this, new RoutedEventArgs())));
+        organize.Children.Add(BuildBatchButton($"{favorite} {selected.Count} 条", () => OnToggleFavorite(this, new RoutedEventArgs())));
         organize.Children.Add(BuildBatchButton("加标签…", OpenTagMenu));
         organize.Children.Add(BuildBatchButton("归组…", OpenGroupMenu));
         DetailBody.Children.Add(organize);
 
-        // AI 组（§6.4：动作带条数）。
+        // 只有确认栏知道实际参与条数，按钮不把未过滤的选中数当作请求数。
         DetailBody.Children.Add(BuildDetailSectionLabel("AI 处理"));
-        var ai = new WrapPanel { Margin = new Thickness(0, 4, 0, 0) };
+        var ai = new WrapPanel { Margin = new Thickness(0, 4, 0, 0), IsEnabled = _translateBatch is null };
+        if (!_settings().Backend.IsConfigured)
+        {
+            ai.Children.Add(BuildBatchButton("配置自备模型…", () => OpenSettingsAt?.Invoke("service.backend-kind")));
+            DetailBody.Children.Add(ai);
+            return;
+        }
         foreach (var (label, kind) in new[]
                  {
-                     ($"总结 {selected.Count} 条", AgentActionKind.Summarise),
+                     ("总结…", AgentActionKind.Summarise),
                      ("合并成笔记", AgentActionKind.MergeIntoNote),
                      ("改写", AgentActionKind.Rewrite),
                      ("建议标签", AgentActionKind.SuggestTags),
@@ -466,7 +515,7 @@ public partial class LibraryWindow
             ai.Children.Add(BuildBatchButton(label, () => RunAgent(kind)));
         }
 
-        ai.Children.Add(BuildBatchButton($"批量翻译 {texts} 条", RunTranslateBatch));
+        ai.Children.Add(BuildBatchButton("批量翻译…", RunTranslateBatch));
         DetailBody.Children.Add(ai);
     }
 
@@ -578,6 +627,7 @@ public partial class LibraryWindow
     // --- Agent 结果区（多选批量面板与「⋯ › AI 处理」的输出都住这里）------------------
 
     private AgentRun? _agentRun;
+    private CancellationTokenSource? _agentCancellation;
     private TextBox? _agentOutputView;
     private TextBlock? _agentTitleView;
     private ItemsControl? _suggestedTagsView;
@@ -586,6 +636,7 @@ public partial class LibraryWindow
     private Button? _agentSaveButton;
     private AgentActionKind _agentKind;
     private IReadOnlyList<Entry> _agentSources = [];
+    private HashSet<long> _agentSelection = [];
 
     /// <summary>
     /// Agent 动作要的是通用对话模型，只有自备密钥供得起（ADR-0009/票 08）。
@@ -602,101 +653,98 @@ public partial class LibraryWindow
     /// user pressed. There is no automatic, background or per-entry
     /// processing anywhere in Shiyu.
     /// </summary>
-    private async void RunAgent(AgentActionKind kind)
+    private async void SendAgent(AgentActionKind kind, HistoryAiPlan plan, AppSettings settings)
     {
+        if (_logPageActive || !IsVisible || _translateBatch is not null) return;
+        using var cancellation = new CancellationTokenSource();
+        AgentRun? run = null;
         // async void 逃出去的异常是进程级崩溃（O-05）：面板组装与运行途中
         // 的意外要么记进日志，要么变成详情栏 InfoBar 的一句人话，绝不带走
         // 常驻的记录工具。
         try
         {
-            var selected = SelectedItems();
-            if (selected.Count == 0)
-            {
-                ShowLightFeedback("请先选中要处理的条目");
-                return;
-            }
-
-            var entries = selected
-                .Select(item => new Entry(item.Id, item.Text, item.SourceApp, DateTimeOffset.UtcNow))
-                .ToList();
-
-            // 排除名单是唯一闸口，Agent 动作也过它（O-17）：规则是上周才加
-            // 的，也要拦得住上个月记下的密码被今天的总结送出去。
-            var (sendable, skipped) =
-                CaptureGate.SplitSendable(entries, _settings().BuildExclusionPolicy());
-            if (sendable.Count == 0)
-            {
-                ShowLightFeedback("所选条目全部来自排除名单里的应用，已跳过。");
-                return;
-            }
-            if (skipped > 0)
-            {
-                ShowLightFeedback($"已跳过 {skipped} 条来自排除名单应用的条目。");
-            }
-
-            ShowAgentView($"{AgentActions.Label(kind)} · {sendable.Count} 条", AgentActions.CanSaveResult(kind));
-
-            var run = new AgentRun(_model());
+            var sendable = plan.Sources;
+            var skipped = plan.Skipped;
+            run = new AgentRun(_model(settings));
+            ReleaseAgent();
             _agentRun = run;
+            _agentCancellation = cancellation;
             _agentKind = kind;
             _agentSources = sendable;
+            _agentSelection = plan.SelectedIds.ToHashSet();
+            var skippedHint = skipped > 0 ? $" · 已跳过 {skipped} 条" : string.Empty;
+            var stop = ShowAgentView(run, $"{AgentActions.Label(kind)} · {sendable.Count} 条{skippedHint}", AgentActions.CanSaveResult(kind));
             _detailState = null;
-            run.Updated += () => Dispatcher.Invoke(() =>
+            ApplyDetailLayout(ActualWidth >= DualPaneThreshold);
+            run.Updated += () =>
             {
-                if (!ReferenceEquals(_agentRun, run))
-                {
-                    return;
-                }
+                if (!ReferenceEquals(_agentRun, run) || cancellation.IsCancellationRequested
+                    || run.Output is not { Length: > 0 } output || _agentOutputView is not { } view
+                    || output == view.Text) return;
 
-                if (run.Output.Length > 0 && _agentOutputView is not null)
-                {
-                    _agentOutputView.Text = run.Output;
-                }
+                // Updating Text resets the caret. Keep a range selected
+                // during generation when later chunks extend that answer.
+                var start = view.SelectionStart;
+                var selected = view.SelectedText;
+                if (output.StartsWith(view.Text, StringComparison.Ordinal))
+                    view.AppendText(output[view.Text.Length..]);
+                else
+                    view.Text = output;
+                if (selected.Length > 0 && start <= view.Text.Length
+                    && view.Text.AsSpan(start).StartsWith(selected, StringComparison.Ordinal))
+                    view.Select(start, selected.Length);
+            };
 
-                if (run.State == TranslationState.Failed && _agentOutputView is not null)
+            // AgentRun 在调用线程的同步上下文交付片段。换任务先解除归属，再通知后端取消。
+            await run.RunAsync(kind, sendable, cancellation.Token);
+            if (!ReferenceEquals(_agentRun, run) || cancellation.IsCancellationRequested) return;
+            stop.Visibility = Visibility.Collapsed;
+            if (run.State == TranslationState.Failed || run.Output.Length == 0)
+            {
+                if (run.Output.Length > 0 && AgentActions.CanSaveResult(kind))
                 {
-                    // An unreachable agent leaves everything else working; the
-                    // message says so rather than looking like a broken window.
-                    ShowError("处理失败", run.Error ?? "模型服务没有给出结果。");
+                    if (_agentTitleView is { } title) title.Text += " · 未完成";
+                    ShowError("生成中断", "已保留收到的文字，可复制或编辑，不能作为完整结果保存。");
+                }
+                else
+                {
                     CloseAgentView();
+                    ShowError("处理失败", run.Error ?? "模型服务没有给出结果。");
                 }
-            });
-
-            await run.RunAsync(kind, sendable);
-
-            if (ReferenceEquals(_agentRun, run)
-                && run.State == TranslationState.Finished
-                && run.Output.Trim().Length > 0
-                && _agentSaveButton is { } save)
-            {
-                save.IsEnabled = true;
+                return;
             }
 
-            if (kind == AgentActionKind.SuggestTags && run.State == TranslationState.Finished)
+            if (run.State != TranslationState.Finished) return;
+            if (_agentSaveButton is { } save) save.IsEnabled = true;
+            if (kind == AgentActionKind.SuggestTags)
             {
                 if (_suggestedTagsView is not null)
                 {
                     _suggestedTagsView.ItemsSource = AgentActions.ParseSuggestedTags(run.Output);
                 }
 
-                if (_agentOutputView is not null)
-                {
-                    _agentOutputView.Text = "点击下面的标签即可加到所选条目：";
-                }
+                RefreshSuggestedTargets(SelectedItems());
             }
         }
         catch (Exception failure)
         {
             // RunAsync 已把模型失败收敛成状态；这里是面板自身的意外。
+            if (run is not null && !ReferenceEquals(_agentRun, run)) return;
             Log.Event(LogEvent.AgentActionFailed, failure);
-            CloseAgentView();
-            ShowError("处理失败", failure.Message);
+            if (run is not null) CloseAgentView();
+            ShowError("处理失败", "无法完成这次处理，请重新选择后再试。");
+        }
+        finally
+        {
+            if (ReferenceEquals(_agentCancellation, cancellation)) _agentCancellation = null;
         }
     }
 
     /// <summary>Agent 结果面板（§6.4 详情）：标题 + 流式输出 + 建议标签 + 复制 + 存为条目。</summary>
-    private void ShowAgentView(string title, bool canSave = false)
+    private Button ShowAgentView(AgentRun run, string title, bool canSave)
     {
+        bool Current() => ReferenceEquals(_agentRun, run);
+        DetailNotice.IsOpen = false;
         DetailBody.Children.Clear();
 
         var head = new WrapPanel { Margin = new Thickness(0, 0, 0, 8) };
@@ -714,7 +762,7 @@ public partial class LibraryWindow
             Cursor = Cursors.Hand,
         };
         copy.SetResourceReference(StyleProperty, "FlyoutButton");
-        copy.Click += (_, _) => CopyAgentOutput(copy);
+        copy.Click += (_, _) => { if (Current()) CopyAgentOutput(copy); };
         head.Children.Add(copy);
 
         _agentSaveButton = null;
@@ -728,9 +776,10 @@ public partial class LibraryWindow
             edit.SetResourceReference(StyleProperty, "FlyoutButton");
             edit.Click += (_, _) =>
             {
-                if (AgentOutputTarget() is { Length: > 0 } text)
+                if (Current() && AgentOutputTarget() is { Length: > 0 } text)
                 {
-                    App.EditResult(text);
+                    App.EditResult(text, _agentSources.SelectMany(row => new[] { row.SourceApp, row.Expression?.SourceApp })
+                        .Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
                 }
             };
             head.Children.Add(edit);
@@ -746,10 +795,22 @@ public partial class LibraryWindow
             };
             ToolTipService.SetShowOnDisabled(save, true);
             save.SetResourceReference(StyleProperty, "FlyoutButton");
-            save.Click += (_, _) => SaveAgentOutput(save);
+            save.Click += (_, _) => { if (Current() && save.IsEnabled) SaveAgentOutput(save); };
             head.Children.Add(save);
             _agentSaveButton = save;
         }
+
+        var stop = new Button { Content = "停止生成", Margin = new Thickness(0, 0, 6, 0) };
+        stop.SetResourceReference(StyleProperty, "FlyoutButton");
+        stop.Click += (_, _) =>
+        {
+            if (!Current() || _agentCancellation is not { } active) return;
+            stop.Visibility = Visibility.Collapsed;
+            heading.Text = title + " · 已停止";
+            if (run.Output.Length == 0 && _agentOutputView is not null) _agentOutputView.Text = "已停止，未收到正文。";
+            active.Cancel();
+        };
+        head.Children.Add(stop);
 
         var close = new Button
         {
@@ -758,7 +819,7 @@ public partial class LibraryWindow
             Cursor = Cursors.Hand,
         };
         close.SetResourceReference(StyleProperty, "FlyoutButton");
-        close.Click += (_, _) => CloseAgentView();
+        close.Click += (_, _) => { if (Current()) CloseAgentView(); };
         head.Children.Add(close);
         DetailBody.Children.Add(head);
 
@@ -786,46 +847,83 @@ public partial class LibraryWindow
         var template = new DataTemplate();
         var chipFactory = new System.Windows.FrameworkElementFactory(typeof(Button));
         chipFactory.SetBinding(Button.ContentProperty, new System.Windows.Data.Binding());
-        chipFactory.AddHandler(Button.ClickEvent, new RoutedEventHandler(OnAcceptSuggestedTag));
+        chipFactory.AddHandler(Button.ClickEvent, new RoutedEventHandler((sender, _) =>
+        {
+            if (ReferenceEquals(_agentRun, run) && sender is Button { Content: string tag })
+                OnAcceptSuggestedTag(tag);
+        }));
         template.VisualTree = chipFactory;
         tags.ItemTemplate = template;
         _suggestedTagsView = tags;
         DetailBody.Children.Add(tags);
+        return stop;
     }
 
-    private void CloseAgentView()
+    private void ReleaseAgent()
     {
+        var active = _agentCancellation;
+        _agentCancellation = null;
         _agentRun = null;
         _agentOutputView = null;
         _agentTitleView = null;
         _suggestedTagsView = null;
         _agentSaveButton = null;
         _agentSources = [];
+        _agentSelection.Clear();
         _detailState = null;
-        UpdateDetail();
+        active?.Cancel();
     }
 
-    private void OnAcceptSuggestedTag(object sender, RoutedEventArgs e)
+    private void CloseAgentView()
     {
-        if (sender is not Button { Content: string tag })
-        {
-            return;
-        }
+        ReleaseAgent();
+        ApplyDetailLayout(ActualWidth >= DualPaneThreshold);
+    }
 
-        var selected = SelectedItems();
-        foreach (var item in selected)
-        {
-            SelfWrite(() => _store.AddTag(item.Id, tag));
-        }
+    private void RefreshSuggestedTargets(IReadOnlyList<EntryItem> selected)
+    {
+        if (_agentKind != AgentActionKind.SuggestTags || _agentRun?.State != TranslationState.Finished
+            || _suggestedTagsView is null || _agentOutputView is null) return;
 
-        RefreshTagChoices();
-        Reload();
-        ShowLightFeedback($"已把「{tag}」加到 {selected.Count} 条");
+        var same = _agentSelection.SetEquals(selected.Select(item => item.Id));
+        _suggestedTagsView.IsEnabled = same;
+        _agentOutputView.Text = !same
+            ? "选择已变化，建议已停用。请重新选中原来的条目，或重新生成。"
+            : _suggestedTagsView.Items.Count == 0 ? "本次没有可用的标签建议。"
+            : $"点击标签，添加到本次参与处理的 {_agentSources.Count} 条记录：";
+    }
+
+    private void OnAcceptSuggestedTag(string tag)
+    {
+        // 即使 Click 在换行之前已排队，也不能把旧建议写到新选择，或写到未发送的条目。
+        if (_agentKind != AgentActionKind.SuggestTags || _agentRun?.State != TranslationState.Finished
+            || !_agentSelection.SetEquals(SelectedItems().Select(item => item.Id))) return;
+
+        try
+        {
+            int? added = null;
+            SelfWrite(() => added = _store.TryApplySuggestedTag(_agentSources, tag));
+            ReloadPreservingSelection();
+            ShowLightFeedback(added switch
+            {
+                null => "原条目已变化，未添加标签。请重新生成。",
+                0 => "这些条目已有这个标签。",
+                _ => $"已把「{tag}」加到 {added} 条",
+            });
+        }
+        catch (Exception failure)
+        {
+            Log.Event(LogEvent.AgentActionFailed, failure, ("tag", 1));
+            ShowError("添加标签失败", "请刷新列表后重试。");
+        }
     }
 
     private string? AgentOutputTarget()
-        => _agentKind != AgentActionKind.SuggestTags && _agentOutputView is { SelectionLength: > 0 } output
-            ? output.SelectedText : _agentRun?.Output;
+    {
+        if (_agentRun?.Output is not { Length: > 0 } answer) return null;
+        return _agentKind != AgentActionKind.SuggestTags && _agentOutputView is { SelectionLength: > 0 } output
+            ? output.SelectedText : answer;
+    }
 
     private void CopyAgentOutput(Button source)
     {
@@ -852,7 +950,7 @@ public partial class LibraryWindow
             SelfWrite(() => saved = pipeline.RecordActionResult(output, _agentKind, _agentSources));
             if (saved is null)
             {
-                ShowLightFeedback("结果命中了排除规则，没有存。");
+                ShowLightFeedback("来源已变化或命中排除规则，未保存。");
                 return;
             }
 
@@ -872,68 +970,85 @@ public partial class LibraryWindow
 
     private CancellationTokenSource? _translateBatch;
 
+    private void OnCancelTranslationBatch(object sender, RoutedEventArgs e)
+    {
+        if (_translateBatch is not { IsCancellationRequested: false } batch) return;
+        CancelTranslationBatch.IsEnabled = false;
+        CancelTranslationBatch.Content = "正在停止…";
+        batch.Cancel();
+    }
+
     /// <summary>
     /// Translates the selection one entry at a time and files each result as
     /// a linked translation. Only what is selected is ever sent; cancelling
     /// keeps everything already filed — a half-done batch is still half done.
     /// </summary>
-    private async void RunTranslateBatch()
+    private async void SendTranslationBatch(HistoryAiPlan plan, AppSettings settings)
     {
-        if (_translateBatch is not null)
+        if (_translateBatch is not null || _logPageActive || !IsVisible || _pipeline is null)
         {
             return;
         }
 
-        var selected = SelectedItems()
-            .Where(item => item.Kind == EntryKind.Text && item.TranslatedFrom is null)
-            .Select(item => item.Id)
-            .ToList();
-
-        if (selected.Count == 0)
-        {
-            ShowLightFeedback("先选中要翻译的文本条目。");
-            return;
-        }
-
-        var settings = _settings();
-        _translateBatch = new CancellationTokenSource();
+        var selected = plan.Sources;
+        var retryDepth = _browser.Loaded.Count + selected.Count;
+        var filter = _browser.Filter;
+        if (_agentRun is not null) CloseAgentView();
+        using var cancellation = _translateBatch = new CancellationTokenSource();
         SetActionsBusy(true);
 
         var progress = new Progress<(int Done, int Total)>(step =>
-            ShowLightFeedback($"批量翻译 {step.Done}/{step.Total}……"));
+        {
+            if (ReferenceEquals(_translateBatch, cancellation) && !cancellation.IsCancellationRequested)
+                CancelTranslationBatch.Content = $"停止批量翻译 · {step.Done}/{step.Total}";
+        });
 
+        TranslationBatch? batch = null;
         try
         {
-            var batch = new TranslationBatch(
-                _store, _pipeline!, settings.BuildExclusionPolicy(), _model(),
+            batch = new TranslationBatch(
+                _store, _pipeline, settings.BuildExclusionPolicy(), _model(settings),
                 settings.TargetLanguage, settings.SourceLanguage);
-            var result = await batch.RunAsync(selected, progress, _translateBatch.Token);
+            var result = await batch.RunReviewedAsync(plan, _settings, progress, cancellation.Token);
+            if (!IsVisible || _logPageActive) return;
 
-            // 报告带原因（票 08）：失败多少、为什么，一句话说完。
-            ShowLightFeedback(_translateBatch.IsCancellationRequested
+            var skipped = plan.Skipped + result.Skipped;
+            var report = cancellation.IsCancellationRequested
                 ? $"已取消：成功 {result.Translated} 条，已完成部分已保留。"
                 : "批量翻译完成：成功 " + result.Translated + " 条"
-                  + (result.Skipped > 0 ? $"，跳过 {result.Skipped} 条（排除规则或已是译文）" : string.Empty)
+                  + (skipped > 0 ? $"，跳过 {skipped} 条" : string.Empty)
                   + (result.Failed > 0
                       ? $"，失败 {result.Failed} 条（{result.FailureReason ?? "原因未知"}）"
                       : string.Empty)
-                  + "。");
-            Reload();
+                  + "。";
+            ReloadPreservingSelection();
+            ShowLightFeedback(report);
+            if (!cancellation.IsCancellationRequested) OfferBatchRetry(plan, batch, report, filter, retryDepth);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            ShowLightFeedback("批量翻译已取消，已完成部分已保留。");
+            if (IsVisible && !_logPageActive) ShowLightFeedback("批量翻译已取消，已完成部分已保留。");
+        }
+        catch (OperationCanceledException timeout)
+        {
+            Log.Event(LogEvent.BatchTranslationFailed, timeout, ("selected", selected.Count));
+            if (IsVisible && !_logPageActive)
+            {
+                ReloadPreservingSelection();
+                const string report = "批量翻译请求超时，已完成部分已保留，未开始的条目未发送。";
+                ShowLightFeedback(report);
+                if (batch is not null) OfferBatchRetry(plan, batch, report, filter, retryDepth);
+            }
         }
         catch (Exception failure)
         {
             // A dead backend must cost nothing but this one sentence —
             // 以及一行日志（O-24）：批量失败的实际原因只在日志里看得全。
             Log.Event(LogEvent.BatchTranslationFailed, failure, ("selected", selected.Count));
-            ShowError("翻译服务不可用", failure.Message);
+            if (IsVisible && !_logPageActive) ShowError("翻译服务不可用", failure.Message);
         }
         finally
         {
-            _translateBatch.Dispose();
             _translateBatch = null;
             SetActionsBusy(false);
         }
@@ -945,9 +1060,14 @@ public partial class LibraryWindow
     /// </summary>
     private void SetActionsBusy(bool busy)
     {
+        CancelTranslationBatch.Content = "停止批量翻译";
+        CancelTranslationBatch.IsEnabled = busy;
+        CancelTranslationBatch.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
         DeleteButton.IsEnabled = !busy;
         CopyButton.IsEnabled = !busy;
         PinButton.IsEnabled = !busy;
         FavoriteButton.IsEnabled = !busy;
+        SyncMoreMenuActions();
+        if (IsVisible && EntryList.SelectedItems.Count > 1) UpdateDetail();
     }
 }

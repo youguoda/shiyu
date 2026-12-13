@@ -44,9 +44,13 @@ internal sealed class MarkdownBox : RichTextBox
     private bool _shownStreaming;
     private bool _bound;
     private bool _boundPending;
+    private bool _lostSelection;
 
     /// <summary>屏幕上每一块对应的块树，一块对一块（末尾可能多一段只挂光标块的空段）。</summary>
     private IReadOnlyList<MdBlock> _parsed = [];
+    private Thickness _lastMargin;
+    private InlineUIContainer? _caret;
+    private BlockCollection? _extraCaretRow;
 
     public MarkdownBox()
     {
@@ -55,8 +59,20 @@ internal sealed class MarkdownBox : RichTextBox
         // where the TextBlock it replaced put it. So: back to zero once loaded, and on
         // every render.
         Document = new FlowDocument();
+        // This is a read-only projection, not the editable draft. WPF would
+        // otherwise retain removed streaming blocks even after Clear().
+        IsUndoEnabled = false;
         Loaded += (_, _) => Document.PagePadding = new Thickness(0);
         IsVisibleChanged += (_, _) => ShowBound();
+        PreviewMouseLeftButtonDown += (_, _) => _lostSelection = false;
+        SelectionChanged += (_, _) =>
+        {
+            if (!Selection.IsEmpty) _lostSelection = false;
+        };
+        DataContextChanged += (_, _) =>
+        {
+            if (_bound && !Selection.IsEmpty) Selection.Select(Document.ContentStart, Document.ContentStart);
+        };
         AddHandler(Hyperlink.RequestNavigateEvent, new RequestNavigateEventHandler(OnNavigate));
     }
 
@@ -70,7 +86,17 @@ internal sealed class MarkdownBox : RichTextBox
     public string Shown => _shown ?? string.Empty;
 
     /// <summary>选区取实际选中的可见文字；无选区时保留生成结果的完整 Markdown，便于继续编辑。</summary>
-    internal string EditableText => Selection.IsEmpty ? Shown : Selection.Text;
+    internal string EditableText => SelectedContent ?? Shown;
+
+    // null means the user asked for the whole document; an empty string
+    // means a reflow invalidated the range, never permission to send more.
+    internal string? SelectedContent => _lostSelection ? "" : Selection.IsEmpty ? null : Selection.Text;
+
+    internal void ResetSelection()
+    {
+        _lostSelection = false;
+        if (!Selection.IsEmpty) Selection.Select(Document.ContentStart, Document.ContentStart);
+    }
 
     /// <summary>此刻是否挂着流式光标块。</summary>
     public bool Streaming => _shownStreaming;
@@ -86,18 +112,40 @@ internal sealed class MarkdownBox : RichTextBox
             return;
         }
 
+        var parsed = markdown == _shown ? _parsed : MarkdownText.Parse(markdown);
+        var keep = ReferenceEquals(parsed, _parsed) ? parsed.Count : MarkdownText.CommonPrefix(_parsed, parsed);
+        var keepTail = keep == _parsed.Count;
+        var sameBlocks = keepTail && keep == parsed.Count;
+        if (_shown is not null && sameBlocks && streaming == _shownStreaming)
+        {
+            // For example, trailing blank lines change the copyable source
+            // without changing a single visible block.
+            _shown = markdown;
+            return;
+        }
+
+        var selected = _shownStreaming && !_bound && !Selection.IsEmpty
+            ? Selection.Text : null;
+        var start = selected is null ? 0 : Document.ContentStart.GetOffsetToPosition(Selection.Start);
+        var end = selected is null ? 0 : Document.ContentStart.GetOffsetToPosition(Selection.End);
         _shown = markdown;
         _shownStreaming = streaming;
         Document.PagePadding = new Thickness(0);
 
-        // 只重排变了的那几块（用户实录 2026-10-15：LLM 出字时界面卡、"未响应"）。原来每来一片就
-        // 清空整篇、从头排起，字越多每一回越慢。前面没变的块原样留着——用户在里面拖着的选区也跟着
-        // 留下；原来的最后一块总是重排：它的下边距按"最后一块"收掉了，光标块也挂在它身上。
-        var parsed = MarkdownText.Parse(markdown);
-        var keep = Math.Min(MarkdownText.CommonPrefix(_parsed, parsed), Math.Max(0, _parsed.Count - 1));
+        var blocks = Document.Blocks;
+        // The caret and last margin are decorations, not Markdown content.
+        // Detach them when retaining the tail, even in a nested list/quote.
+        if (keepTail && _caret?.Parent is Paragraph host)
+        {
+            if (_extraCaretRow is not null) _extraCaretRow.Remove(host);
+            else host.Inlines.Remove(_caret);
+        }
+        _caret = null;
+        _extraCaretRow = null;
+        if (keepTail && !sameBlocks && keep > 0)
+            blocks.LastBlock!.Margin = _lastMargin;
         _parsed = parsed;
 
-        var blocks = Document.Blocks;
         while (blocks.Count > keep)
         {
             blocks.Remove(blocks.LastBlock);
@@ -109,18 +157,39 @@ internal sealed class MarkdownBox : RichTextBox
         }
 
         // The gap is "between" blocks: the last one does not push the box taller.
-        if (blocks.LastBlock is { } last)
+        if (!sameBlocks && blocks.LastBlock is { } last)
         {
+            _lastMargin = last.Margin;
             last.Margin = new Thickness(last.Margin.Left, last.Margin.Top, last.Margin.Right, 0);
         }
 
         if (streaming)
         {
-            LastParagraph(blocks).Inlines.Add(new InlineUIContainer(Caret()));
+            _caret = new InlineUIContainer(Caret());
+            LastParagraph(blocks).Inlines.Add(_caret);
+        }
+
+        if (selected is not null && (Selection.IsEmpty || Selection.Text != selected))
+        {
+            // Never widen a lost range, even across an intermediate empty
+            // response. Hosts call ResetSelection when starting a new request.
+            var from = Document.ContentStart.GetPositionAtOffset(start);
+            var to = Document.ContentStart.GetPositionAtOffset(end);
+            if (from is not null && to is not null && new TextRange(from, to).Text == selected)
+                Selection.Select(from, to);
+            else
+            {
+                ResetSelection();
+                _lostSelection = true;
+            }
         }
     }
 
-    public void Clear() => Show(string.Empty, streaming: false);
+    public void Clear()
+    {
+        ResetSelection();
+        Show(string.Empty, streaming: false);
+    }
 
     private void ShowBound()
     {
@@ -131,6 +200,7 @@ internal sealed class MarkdownBox : RichTextBox
 
         if (!IsVisible)
         {
+            if (!Selection.IsEmpty) Selection.Select(Document.ContentStart, Document.ContentStart);
             _boundPending = true;
             return;
         }
@@ -237,30 +307,36 @@ internal sealed class MarkdownBox : RichTextBox
             Margin = new Thickness(0, 0, 0, BlockGap),
         };
 
+        var number = list.Start;
         foreach (var item in list.Items)
         {
             var listItem = new ListItem { Margin = new Thickness(0, 0, 0, ItemGap) };
             Fill(listItem.Blocks, item.Blocks, nested: true);
-            if (item.Checked is { } done)
+            if (tasks)
             {
-                // The box comes from the icon font, as a pair: Unicode's ☑ falls back
-                // to an emoji face and never matches the size of its ☐.
+                // WPF switches markers off for the whole list. Restore the
+                // ordinary rows too. TextRange and Ctrl+C copy the actual run,
+                // so use portable Unicode instead of private icon codepoints.
                 var lead = LeadingParagraph(listItem.Blocks);
-                var box = new Run(done ? "\uE73A" : "\uE739");
-                box.SetResourceReference(TextElement.FontFamilyProperty, "Font.Icon");
-                var gap = new Run(" ");
+                var marker = new Run(item.Checked switch
+                {
+                    true => "☑",
+                    false => "☐",
+                    null => list.Ordered ? $"{number}." : "•",
+                });
+                if (item.Checked is not null) marker.SetResourceReference(TextElement.FontFamilyProperty, "Font.Symbol");
                 if (lead.Inlines.FirstInline is { } first)
                 {
-                    lead.Inlines.InsertBefore(first, box);
-                    lead.Inlines.InsertAfter(box, gap);
+                    lead.Inlines.InsertBefore(first, marker);
                 }
                 else
                 {
-                    lead.Inlines.Add(box);
-                    lead.Inlines.Add(gap);
+                    lead.Inlines.Add(marker);
                 }
+                lead.Inlines.InsertAfter(marker, new Run(" "));
             }
 
+            number++;
             flow.ListItems.Add(listItem);
         }
 
@@ -411,16 +487,16 @@ internal sealed class MarkdownBox : RichTextBox
         var caret = new Rectangle
         {
             Width = 2,
-            Height = FontSize,
             Margin = new Thickness(2, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Bottom,
         };
+        caret.SetBinding(HeightProperty, new Binding(nameof(FontSize)) { Source = this });
         caret.SetResourceReference(Shape.FillProperty, "Brush.Accent");
         return caret;
     }
 
     /// <summary>文档里最后一段字（光标块挂在这里）；最后是表格、分隔线或什么都没有，就另起一段。</summary>
-    private static Paragraph LastParagraph(BlockCollection blocks)
+    private Paragraph LastParagraph(BlockCollection blocks)
     {
         switch (blocks.LastBlock)
         {
@@ -433,6 +509,7 @@ internal sealed class MarkdownBox : RichTextBox
             default:
                 var tail = new Paragraph { Margin = new Thickness(0) };
                 blocks.Add(tail);
+                _extraCaretRow = blocks;
                 return tail;
         }
     }

@@ -10,6 +10,54 @@ namespace Shiyu.Core.Tests;
 /// </summary>
 public class HoverActionTests
 {
+    [Theory]
+    [InlineData("copy", "复制", "复")]
+    [InlineData("paste", "粘贴", "贴")]
+    [InlineData("plain", "纯文本粘贴", "文")]
+    [InlineData("ocr", "复制图中文字", "字")]
+    [InlineData("open", "打开", "开")]
+    [InlineData("locate", "定位", "位")]
+    [InlineData("pin", "置顶", "钉")]
+    [InlineData("favorite", "收藏", "★")]
+    [InlineData("note", "备注", "注")]
+    [InlineData("group", "归组", "组")]
+    [InlineData("delete", "删除", "删")]
+    public void Visible_action_labels_and_symbols_agree_with_the_shortcut_sheet(string id, string label, string mark)
+    {
+        Assert.Contains(id, HoverActions.All);
+        Assert.Equal(label, HoverActions.Name(id));
+        Assert.Equal(mark, HoverActions.Glyph(id));
+        Assert.Equal(id == "delete", HoverActions.IsDestructive(id));
+        var symbol = Assert.Single(HoverActions.IconGlyph(id));
+        Assert.InRange(symbol, '\uE000', '\uF8FF');
+        if (KeyMap.Find(id)?.Glyph is { } glyph) Assert.Equal(glyph, ((int)symbol).ToString("X4"));
+    }
+
+    [Fact]
+    public void Unknown_ids_are_not_executables_and_missing_choices_recover_the_default()
+    {
+        Assert.Equal("unknown", HoverActions.Name("unknown"));
+        Assert.Equal("?", HoverActions.Glyph("unknown"));
+        Assert.Equal("?", HoverActions.IconGlyph("unknown"));
+        Assert.False(HoverActions.IsDestructive("unknown"));
+        Assert.Equal(HoverActions.All, HoverActions.Sanitise(null));
+        Assert.Equal(HoverActions.All.Length, HoverActions.All.Select(HoverActions.IconGlyph).Distinct().Count());
+    }
+
+    [Theory]
+    [InlineData(EntryKind.Files, false, false, "delete,locate,copy,open")]
+    [InlineData(EntryKind.Files, true, true, "locate,copy,open")]
+    [InlineData(EntryKind.Text, false, false, "delete,plain,copy")]
+    [InlineData(EntryKind.Text, false, true, "plain,copy")]
+    [InlineData(EntryKind.Image, false, false, "delete,ocr,copy")]
+    [InlineData(EntryKind.Image, true, true, "locate,ocr,copy,open")]
+    public void Filtering_never_reorders_user_actions_or_offers_a_protected_delete(
+        EntryKind kind, bool original, bool protect, string expected)
+    {
+        var chosen = HoverActions.Sanitise(["delete", "plain", "locate", "ocr", "unknown", "copy", "open", "copy"]);
+        Assert.Equal(expected.Split(','), HoverActions.AvailableFor(chosen, kind, original, protect));
+    }
+
     [Fact]
     public void The_default_order_covers_every_action_exactly_once()
     {

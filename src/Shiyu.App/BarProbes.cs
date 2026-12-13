@@ -67,22 +67,68 @@ internal partial class BarWindow
         _store.AppendMany(Enumerable.Range(0, 250).Select(i =>
             new NewEntry($"probe filler {i:D3}", "probe-filler", now.AddDays(-3).AddMinutes(-i))));
 
+        var firstHint = false;
+        void OnFirstVisible(object sender, DependencyPropertyChangedEventArgs e)
+        {
+            if (IsVisible) firstHint = _hintShowing && FeedbackHost.Visibility == Visibility.Visible
+                && FeedbackLabel.Text.Length != 0 && CountLabel.Visibility == Visibility.Collapsed;
+        }
+        IsVisibleChanged += OnFirstVisible;
         SummonForPaste();
+        IsVisibleChanged -= OnFirstVisible;
         await Settle();
+        var hintSettled = _hintShowing && FeedbackHost.IsVisible && FeedbackLabel.ActualHeight > 0;
+
+        // Keep a cache-size optimization honest: after each pixel scroll the
+        // realized containers must still cover the viewport, in list order.
+        if (Viewer() is { } view)
+        {
+            var samples = new List<double>();
+            var complete = true;
+            var peak = 0;
+            foreach (var step in Enumerable.Range(1, 20).Concat(Enumerable.Range(0, 20).Reverse()))
+            {
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                var offset = step * 120;
+                view.ScrollToVerticalOffset(offset);
+                await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+                samples.Add(clock.Elapsed.TotalMilliseconds);
+                var rows = Enumerable.Range(0, Cards.Items.Count)
+                    .Select(i => Cards.ItemContainerGenerator.ContainerFromIndex(i) as BarCardContainer)
+                    .OfType<BarCardContainer>().Where(row => row.IsVisible && row.ActualHeight > 0)
+                    .ToArray();
+                peak = Math.Max(peak, rows.Length);
+                double Top(BarCardContainer row) => row.TranslatePoint(default, view).Y;
+                complete &= view.ViewportHeight > 0 && Math.Abs(view.VerticalOffset - offset) < 2
+                    && rows.Length > 0 && Top(rows[0]) <= rows[0].Margin.Top + 2
+                    && Top(rows[^1]) + rows[^1].ActualHeight + rows[^1].Margin.Bottom >= view.ViewportHeight - 2
+                    && rows.Zip(rows.Skip(1)).All(pair => Top(pair.Second) > Top(pair.First)
+                        && Top(pair.Second) - Top(pair.First) - pair.First.ActualHeight <=
+                            pair.First.Margin.Bottom + pair.Second.Margin.Top + 2);
+            }
+            samples.Sort();
+            log.AppendLine(FormattableString.Invariant(
+                $"scroll|steps={samples.Count}|covered={complete}|peak={peak}|p95={samples[37]:F3}|max={samples[^1]:F3}"));
+        }
 
         // 1. Hide and summon again, lightweight teardown on (the default).
         var before = await ScrollToBottom();
+        var pages = _browser.Loaded.Count;
         Dismiss();
         await Settle();
+        log.AppendLine($"light|before={pages}|after={_browser.Loaded.Count}|released={ProbeReleased}");
         SummonForPaste();
         await Settle();
         Note("reopen", before);
+        log.AppendLine($"footer|first={firstHint}|settled={hintSettled}|count={!_hintShowing && CountLabel.IsVisible && CountLabel.Text.Length > 0}");
 
         // 2. The same with the teardown off: cards and offset survive the hide.
         _refreshPolicy.ApplySettings(lightweightWhenHidden: false);
         before = await ScrollToBottom();
+        pages = _browser.Loaded.Count;
         Dismiss();
         await Settle();
+        log.AppendLine($"kept|before={pages}|after={_browser.Loaded.Count}|cards={VisibleRows.Count()}");
         SummonForPaste();
         await Settle();
         Note("reopen-kept-cards", before);
@@ -125,6 +171,110 @@ internal partial class BarWindow
         before = await ScrollToBottom();
         await WriteFromElsewhere("probe copy while in use");
         Note("copy-while-in-use", before);
+
+        // Measure the two real row builders, not SQLite reading the input string
+        // or WPF realizing a template. Keep the original for copy and editing.
+        var prefix = new string('字', 299);
+        var longer = prefix + "📚" + new string('文', 198);
+        var body = longer + "📚" + string.Concat(Enumerable.Repeat("\r\nrow\tvalue", 100_000));
+        var entry = new Entry(-1, body, null, now);
+        var blobs = new Dictionary<long, EntryBlobs>();
+        var paths = new FileStatusBatch(_fileProbe);
+        _ = EntryItem.From(entry with { Text = "warm" }, null, _ => null, false, null);
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        var barRow = CardFor(entry, blobs, null, paths);
+        var historyRow = EntryItem.From(entry, null, _ => null, false, null);
+        var bytes = GC.GetAllocatedBytesForCurrentThread() - start;
+        var intact = barRow.Text == body && historyRow.Text == body;
+        var clipped = barRow.Face == longer + "…" && historyRow.Preview == prefix + "…";
+        log.AppendLine($"long|original={intact}|clipped={clipped}|bytes={bytes}");
+
+        // A large pinned section must not build the whole page on the first
+        // paint or leave no room for normal rows, the footer and resize grip.
+        var toPin = _store.Recent(150).Where(entry => !entry.IsPinned).Take(110).ToArray();
+        void Pin(IEnumerable<Entry> rows) => SelfWrite(() =>
+        {
+            foreach (var row in rows) _store.SetPinned(row.Id, true);
+        });
+        var anchor = BarPlacement.Pointer(new ScreenPoint(80, 80));
+        int RealizedPins() => Enumerable.Range(0, PinnedList.Items.Count)
+            .Count(i => PinnedList.ItemContainerGenerator.ContainerFromIndex(i) is BarCardContainer);
+
+        Pin(toPin.Take(35));
+        ProbeSummonAt(default, anchor);
+        Height = 400;
+        await Settle();
+        var pins = _pinned.Count;
+        var realized = RealizedPins();
+        var mixed = Math.Abs(ActualHeight - 400) <= 1 && pins >= 35 && _cards.Count > 0 && VisibleIn(PinnedList, _pinned[0])
+            && VisibleIn(Cards, _cards[0]) && Cards.ActualHeight >= 100
+            && SizeGrip.ActualHeight > 0 && SizeGrip.TranslatePoint(default, this).Y < ActualHeight;
+        log.AppendLine(FormattableString.Invariant(
+            $"many|mixed={mixed}|pins={pins}|realized={realized}|rest={Cards.ActualHeight:F1}|height={ActualHeight:F1}"));
+
+        Move(pins - 1);
+        await Settle();
+        var endPin = _selected == _pinned[^1] && VisibleIn(PinnedList, _selected);
+        Move(1);
+        await Settle();
+        var ordinary = _cards.Count != 0 && _selected == _cards[0] && VisibleIn(Cards, _selected);
+        Move(-1);
+        await Settle();
+        var back = _selected == _pinned[^1] && VisibleIn(PinnedList, _selected);
+        ProbeSummonAt(default, anchor);
+        await Settle();
+        var topPin = _selected == _pinned[0] && VisibleIn(PinnedList, _selected)
+            && Tree.FindDescendant<ScrollViewer>(PinnedList)?.VerticalOffset == 0;
+        log.AppendLine($"pinKeys|last={endPin}|ordinary={ordinary}|back={back}|reset={topPin}");
+
+        Pin(toPin.Skip(35));
+        ProbeSummonAt(default, anchor);
+        await Settle();
+        var firstPage = _browser.Loaded.Count;
+        var only = _pinned.Count == 100 && _cards.Count == 0 && VisibleIn(PinnedList, _pinned[0]);
+        var initialRealized = RealizedPins();
+        Tree.FindDescendant<ScrollViewer>(PinnedList)?.ScrollToEnd();
+        await Settle();
+        var loadedMore = _pinned.Count >= 110 && _cards.Count > 0 && VisibleIn(Cards, _cards[0])
+            && _browser.Loaded.Select(row => row.Id).SequenceEqual(VisibleRows.Select(card => card.Id));
+        log.AppendLine($"pinPage|only={only}|first={firstPage}|realized={initialRealized}|more={loadedMore}|loaded={_browser.Loaded.Count}");
+
+        FocusSearch();
+        SearchBox.Text = "probe filler";
+        ApplyFilter();
+        await Settle();
+        var searchFirst = _pinned.Count > 35 && _selected == _pinned[0] && VisibleIn(PinnedList, _selected)
+            && Tree.FindDescendant<ScrollViewer>(PinnedList)?.VerticalOffset == 0;
+        log.AppendLine($"pinSearch|top={searchFirst}|pins={_pinned.Count}");
+
+        // The number keys address the current order, including after a
+        // deletion that removes a card in place without rebuilding the list.
+        SetKeyHints(true);
+        await Settle();
+        string? KeyOn(BarCard row)
+        {
+            if (PinnedList.ItemContainerGenerator.ContainerFromItem(row) is not BarCardContainer container
+                || Tree.FindDescendant<RowKeyBadge>(container) is not { IsVisible: true } badge) return null;
+            return (badge.Child as TextBlock)?.Text;
+        }
+        var firstKey = KeyOn(_pinned[0]);
+        var nextId = _pinned[1].Id;
+        var tenthId = _pinned[10].Id;
+        var beforeDelete = _store.Count();
+        ApplySettings(_settings with { ProtectEntries = false }); // this isolated window only
+        ExecuteAction("delete", _pinned[0], null);
+        await Settle();
+        var movedUp = _store.Count() == beforeDelete - 1 && _pinned[0].Id == nextId && _pinned[9].Id == tenthId;
+        var numbered = VisibleRows.Take(11).Select((row, index) => row.RowKeyText == BarKeys.RowKey(index + 1)).All(ok => ok);
+        var afterKey = KeyOn(_pinned[0]);
+        Move(12);
+        await Settle();
+        var noBlank = _selected is { } unnumbered && VisibleIn(PinnedList, unnumbered)
+            && unnumbered.RowKeyText is null && KeyOn(unnumbered) is null;
+        SetKeyHints(false);
+        RestoreUndo();
+        await Settle();
+        log.AppendLine($"pinDelete|first={firstKey}|moved={movedUp}|numbered={numbered}|after={afterKey}|noBlank={noBlank}|undo={_store.Count() == beforeDelete}");
 
         log.AppendLine("done");
         File.WriteAllText(Path.Combine(DebugOverrides.ProbeDirectory!, "bar-newest.log"), log.ToString());
@@ -454,7 +604,7 @@ internal partial class BarWindow
         }
 
         EnsurePreview().ShowFor(card, PlacementAnchor(AnchorFor(card) ?? WindowRect()), slide: false,
-            scaleX: 1, scaleY: 1, band: ZBandPolicy.FollowsHost(Topmost));
+            band: ZBandPolicy.FollowsHost(Topmost));
         await Task.Delay(600);
 
         if (_preview is not { IsVisible: true } preview)
@@ -487,15 +637,24 @@ internal partial class BarWindow
     /// <summary>贴边收起时的可见条高（DIP；用户需求 2026-10-20 的探针读数）。</summary>
     internal double ProbeVisibleStrip()
     {
-        var workTop = SystemParameters.WorkArea.Top;
-        return Math.Max(0, Top + ActualHeight - workTop);
+        var rect = MonitorProbes.RectOf(this);
+        var monitor = Shiyu.Windows.ScreenGeometry.LayoutAt(StripPoint(rect));
+        return Math.Max(0, rect.Bottom - monitor.Work.Top) / monitor.ScaleY;
     }
 
     /// <summary>贴边展开态的读数：没收着就是展开（用户需求 2026-10-20 的探针读数）。</summary>
     internal bool ProbeDockExpanded() => !_edgeCollapsed;
 
-    /// <summary>探针：模拟鼠标进窗（贴边展开）。</summary>
-    internal void ProbeDockMouseEnter() => OnDockMouseEnter(this, null!);
+    private bool? _hoverBlocked;
+    partial void NoteDockHover(bool fullscreen) => _hoverBlocked = fullscreen;
+
+    /// <summary>记录进入回调当下的实际判定；null 表示没有走到全屏检查。</summary>
+    internal bool? ProbeDockMouseEnter()
+    {
+        _hoverBlocked = null;
+        OnDockMouseEnter(this, null!);
+        return _hoverBlocked;
+    }
 
     /// <summary>探针：模拟鼠标离窗（贴边收回）。</summary>
     internal void ProbeDockMouseLeave() => OnDockMouseLeave(this, null!);
@@ -559,8 +718,18 @@ internal partial class BarWindow
             ? FormattableString.Invariant($"{rect.Left};{rect.Top}")
             : "none";
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern bool SetCursorPos(int x, int y);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetCursorPos", SetLastError = true)]
+    private static extern bool MoveDesktopCursor(int x, int y);
+
+    internal static bool ProbePointerRequested { get; private set; }
+
+    internal static bool SetCursorPos(int x, int y)
+    {
+        ProbePointerRequested = true;
+        if (DebugOverrides.ProbeCommand is "preview-workbench-local" or "preview-zoom-local")
+            throw new InvalidOperationException("local input only");
+        return MoveDesktopCursor(x, y);
+    }
 
     private bool ProbeCursorToBar(double xDip, double yDip)
     {

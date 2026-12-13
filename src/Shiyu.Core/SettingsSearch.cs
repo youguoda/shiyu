@@ -25,7 +25,7 @@ public static class SettingsSearch
     {
         var tokens = query
             .Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(token => token.ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 
         if (tokens.Count == 0)
@@ -33,7 +33,7 @@ public static class SettingsSearch
             return [];
         }
 
-        var hits = new List<SettingsHit>();
+        var hits = new List<(int Score, SettingsHit Hit)>();
 
         foreach (var page in SettingsSchema.Tree)
         {
@@ -41,25 +41,35 @@ public static class SettingsSearch
             {
                 foreach (var item in section.Items)
                 {
-                    if (tokens.All(token => Matches(token, item, page, section)))
+                    var score = 0;
+                    foreach (var token in tokens)
                     {
-                        hits.Add(new SettingsHit(item, page.Title, section.Title, page.Id));
-                        if (hits.Count >= ResultCap)
+                        var match = Relevance(token, item, page, section);
+                        if (match == 0)
                         {
-                            return hits;
+                            score = 0;
+                            break;
                         }
+                        score += match;
                     }
+                    if (score > 0) hits.Add((score, new SettingsHit(item, page.Title, section.Title, page.Id)));
                 }
             }
         }
 
-        return hits;
+        // Rank before truncation; a late exact label must beat earlier mentions
+        // in explanatory text. Stable ordering preserves page order for ties.
+        return hits.OrderByDescending(hit => hit.Score).Take(ResultCap).Select(hit => hit.Hit).ToList();
     }
 
-    private static bool Matches(string token, SettingsItem item, SettingsPage page, SettingsSection section)
-        => item.Label.ToLowerInvariant().Contains(token)
-            || (item.Hint?.ToLowerInvariant().Contains(token) ?? false)
-            || item.KeywordList.Any(keyword => keyword.ToLowerInvariant().Contains(token))
-            || page.Title.ToLowerInvariant().Contains(token)
-            || section.Title.ToLowerInvariant().Contains(token);
+    private static int Relevance(string token, SettingsItem item, SettingsPage page, SettingsSection section)
+    {
+        const StringComparison match = StringComparison.OrdinalIgnoreCase;
+        if (item.Label.Equals(token, match)) return 5;
+        if (item.Label.Contains(token, match)) return 4;
+        if (item.KeywordList.Contains(token, StringComparer.OrdinalIgnoreCase)) return 3;
+        if (item.KeywordList.Any(word => word.Contains(token, match))) return 2;
+        return item.Hint?.Contains(token, match) == true || page.Title.Contains(token, match)
+            || section.Title.Contains(token, match) ? 1 : 0;
+    }
 }

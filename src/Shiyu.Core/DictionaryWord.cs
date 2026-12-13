@@ -53,18 +53,15 @@ public static class DictionaryWord
 
     public static bool IsChineseWord(string text)
     {
-        var word = text.Trim();
-        var runes = word.EnumerateRunes().ToArray();
-
-        if (runes.Length is < 1 or > MaxChineseRunes)
-        {
-            return false;
-        }
-
         // 全部是汉字才算词：混进假名/谚文/字母/数字/标点都不算。只认
         // 文字系统还不够——「電話」这类纯汉字日文词本地无法与中文区分，
         // 是这套先验固有的取舍，不是断言。
-        return runes.All(IsHan);
+        var count = 0;
+        foreach (var rune in text.AsSpan().Trim().EnumerateRunes())
+        {
+            if (++count > MaxChineseRunes || !TextBoundaries.IsHan(rune)) return false;
+        }
+        return count > 0;
     }
 
     /// <summary>送进词典端口的键：去掉首尾空白、拉丁折成小写。</summary>
@@ -82,12 +79,4 @@ public static class DictionaryWord
 
         return false;
     }
-
-    private static bool IsHan(Rune rune) => rune.Value switch
-    {
-        >= 0x3400 and <= 0x4DBF => true,
-        >= 0x4E00 and <= 0x9FFF => true,
-        >= 0xF900 and <= 0xFAFF => true,
-        _ => false,
-    };
 }

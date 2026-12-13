@@ -6,6 +6,32 @@ namespace Shiyu.Windows;
 /// <summary>Reads where the cursor is and what screen it is on, in real pixels.</summary>
 public static class ScreenGeometry
 {
+    public static MonitorLayout LayoutAt(ScreenPoint point)
+    {
+        var (x, y) = ScaleAt(point);
+        return new MonitorLayout(WorkAreaAt(point), x, y);
+    }
+
+    public static MonitorLayout LayoutAround(ScreenRect rect)
+        => LayoutAt(new ScreenPoint(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2));
+
+    /// <summary>Physical desktop rectangles including taskbars. Needed only
+    /// when deciding whether a hidden bar would land on another display.</summary>
+    public static IReadOnlyList<ScreenRect> Displays()
+    {
+        var displays = new List<ScreenRect>();
+        bool Visit(IntPtr monitor, IntPtr dc, IntPtr rect, IntPtr data)
+        {
+            var info = new NativeMethods.MonitorInfo { cbSize = (uint)Marshal.SizeOf<NativeMethods.MonitorInfo>() };
+            if (!NativeMethods.GetMonitorInfoW(monitor, ref info)) return false;
+            var r = info.rcMonitor;
+            if (r.Right > r.Left && r.Bottom > r.Top)
+                displays.Add(new ScreenRect(r.Left, r.Top, r.Right, r.Bottom));
+            return true;
+        }
+        return NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, Visit, IntPtr.Zero) ? displays : [];
+    }
+
     public static ScreenPoint CursorPosition()
         => NativeMethods.GetCursorPos(out var point)
             ? new ScreenPoint(point.X, point.Y)

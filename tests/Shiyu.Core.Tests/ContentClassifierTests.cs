@@ -129,8 +129,24 @@ public class BadgeOfferTests
         var store = EntryStore.Open(database.FilePath);
         var pipeline = new ClipboardPipeline(clipboard, store, new TestClock(Noon), exclusions);
         var offers = new List<string>();
-        pipeline.BadgeDeserved += offers.Add;
+        pipeline.BadgeDeserved += (text, _) => offers.Add(text);
         return (clipboard, store, pipeline, offers);
+    }
+
+    [Fact]
+    public void The_offer_uses_the_current_copy_source_even_when_a_duplicate_reuses_an_older_row()
+    {
+        using var database = new TempDatabase();
+        var (clipboard, store, pipeline, _) = Build(database, new ExclusionPolicy());
+        using var data = store;
+        using var recorder = pipeline;
+        var apps = new List<string?>();
+        pipeline.BadgeDeserved += (_, app) => apps.Add(app);
+        const string text = "Could you send me the revised figures before Friday?";
+        clipboard.Emit(text, "first");
+        clipboard.Emit(text, "second");
+        Assert.Equal(["first", "second"], apps);
+        Assert.Equal(1, store.Count());
     }
 
     [Fact]

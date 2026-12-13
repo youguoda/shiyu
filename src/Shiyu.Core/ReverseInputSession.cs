@@ -471,6 +471,17 @@ public sealed class ReverseInputSession(TimeProvider clock)
         return Reshaped();
     }
 
+    /// <summary>本地查找使用独立输入，不触发翻译；解除待贴回意图，保留已落定的草稿。</summary>
+    public ReverseInputStep PauseForLookup()
+    {
+        _debounceAt = null;
+        _wantCommit = false;
+        if (!Running) return default;
+        _attempt = null;
+        _lastOutput = string.Empty;
+        return CancelStep;
+    }
+
     /// <summary>Esc：取消在途请求。关闭窗口、不贴回是界面的事。</summary>
     public ReverseInputStep Escape()
     {

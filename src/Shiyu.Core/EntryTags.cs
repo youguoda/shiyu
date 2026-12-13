@@ -5,6 +5,26 @@ namespace Shiyu.Core;
 /// <summary>Tagging and pinning, kept apart from the store's core reads and writes.</summary>
 public sealed partial class EntryStore
 {
+    /// <summary>Refresh in-place edits without fetching a thumbnail or changing the row's search rank.</summary>
+    internal Entry? WithCurrentMarkers(Entry row)
+    {
+        lock (_gate)
+        {
+            using var command = _connection.CreateCommand();
+            command.CommandText = "SELECT favorite, note, group_id, use_count FROM entries WHERE id = $id;";
+            command.Parameters.AddWithValue("$id", row.Id);
+            using var reader = command.ExecuteReader();
+            if (!reader.Read()) return null;
+            return row with
+            {
+                Favorite = reader.GetBoolean(0),
+                Note = reader.IsDBNull(1) ? null : reader.GetString(1),
+                GroupId = reader.IsDBNull(2) ? null : reader.GetInt64(2),
+                UseCount = reader.GetInt32(3),
+            };
+        }
+    }
+
     /// <summary>
     /// Pins or unpins an entry. Pinned entries sort ahead of everything else,
     /// because the ones worth pinning are the ones reached for constantly and
@@ -79,39 +99,95 @@ public sealed partial class EntryStore
     public void AddTag(long entryId, string tag)
         => Write(() =>
         {
-            lock (_gate)
-            {
-                var name = tag.Trim();
-                if (name.Length == 0)
-                {
-                    return;
-                }
-
-                using var write = BeginWrite();
-
-                using (var insertTag = _connection.CreateCommand())
-                {
-                    insertTag.Transaction = write.Transaction;
-                    insertTag.CommandText = "INSERT OR IGNORE INTO tags (name) VALUES ($name);";
-                    insertTag.Parameters.AddWithValue("$name", name);
-                    insertTag.ExecuteNonQuery();
-                }
-
-                using (var link = _connection.CreateCommand())
-                {
-                    link.Transaction = write.Transaction;
-                    link.CommandText = """
-                        INSERT OR IGNORE INTO entry_tags (entry_id, tag_id)
-                        SELECT $entryId, id FROM tags WHERE name = $name;
-                        """;
-                    link.Parameters.AddWithValue("$entryId", entryId);
-                    link.Parameters.AddWithValue("$name", name);
-                    link.ExecuteNonQuery();
-                }
-
-                write.Commit();
-            }
+            var name = tag.Trim();
+            if (name.Length == 0) return;
+            using var write = BeginWrite();
+            LinkTag([entryId], name, write.Transaction);
+            write.Commit();
         });
+
+    /// <summary>
+    /// 建议针对模型实际收到的那一批。检查和写入在同一事务中，任一来源已失效则整批不动并返回 null；
+    /// 成功时返回新建关联数，已存在的不重复计数。
+    /// </summary>
+    public int? TryApplySuggestedTag(IReadOnlyList<Entry> sources, string tag)
+        => Write<int?>(() =>
+        {
+            var name = tag.Trim();
+            if (sources.Count == 0 || name.Length == 0) return 0;
+            using var write = BeginWrite();
+            if (!MatchSources(sources, write.Transaction, default)) return null;
+            var added = LinkTag(sources.Select(source => source.Id), name, write.Transaction);
+            write.Commit();
+            return added;
+        });
+
+    /// <summary>核对实际要发送或写回的来源，不读取图片、富文本或任何相邻记录。</summary>
+    public bool HasCurrentSources(IReadOnlyList<Entry> sources, CancellationToken cancellation = default)
+        => MatchSources(sources, null, cancellation);
+
+    private bool MatchSources(IReadOnlyList<Entry> sources, SqliteTransaction? transaction, CancellationToken cancellation)
+    {
+        lock (_gate)
+        {
+            using var match = _connection.CreateCommand();
+            match.Transaction = transaction;
+            match.CommandText = """
+                SELECT 1 FROM entries
+                WHERE id = $id AND text = $text AND source_app IS $source AND created_at = $created
+                    AND kind = $kind AND translated_from IS $from
+                    AND expression_original IS $original AND expression_app IS $origin;
+                """;
+            var id = match.Parameters.Add("$id", SqliteType.Integer);
+            var text = match.Parameters.Add("$text", SqliteType.Text);
+            var app = match.Parameters.Add("$source", SqliteType.Text);
+            var created = match.Parameters.Add("$created", SqliteType.Integer);
+            var kind = match.Parameters.Add("$kind", SqliteType.Integer);
+            var from = match.Parameters.Add("$from", SqliteType.Integer);
+            var original = match.Parameters.Add("$original", SqliteType.Text);
+            var origin = match.Parameters.Add("$origin", SqliteType.Text);
+            foreach (var source in sources)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                id.Value = source.Id;
+                text.Value = source.Text;
+                app.Value = (object?)source.SourceApp ?? DBNull.Value;
+                created.Value = source.CreatedAt.ToUnixTimeMilliseconds();
+                kind.Value = (int)source.Kind;
+                from.Value = (object?)source.TranslatedFrom ?? DBNull.Value;
+                original.Value = (object?)source.Expression?.Original ?? DBNull.Value;
+                origin.Value = (object?)source.Expression?.SourceApp ?? DBNull.Value;
+                if (match.ExecuteScalar() is null) return false;
+            }
+            return true;
+        }
+    }
+
+    private int LinkTag(IEnumerable<long> entryIds, string name, SqliteTransaction transaction)
+    {
+        using var insertTag = _connection.CreateCommand();
+        insertTag.Transaction = transaction;
+        insertTag.CommandText = "INSERT OR IGNORE INTO tags (name) VALUES ($name);";
+        insertTag.Parameters.AddWithValue("$name", name);
+        insertTag.ExecuteNonQuery();
+
+        using var link = _connection.CreateCommand();
+        link.Transaction = transaction;
+        link.CommandText = """
+            INSERT OR IGNORE INTO entry_tags (entry_id, tag_id)
+            SELECT $entryId, id FROM tags WHERE name = $name;
+            """;
+        var id = link.Parameters.Add("$entryId", SqliteType.Integer);
+        link.Parameters.AddWithValue("$name", name);
+        var added = 0;
+        foreach (var entryId in entryIds)
+        {
+            id.Value = entryId;
+            added += link.ExecuteNonQuery();
+        }
+
+        return added;
+    }
 
     /// <summary>
     /// Detaches a tag from one entry. The tag itself survives — it is almost

@@ -9,47 +9,69 @@ namespace Shiyu.App;
 
 /// <summary>
 /// 悬停动作清单（§5.1「窄条」页）：从逗号分隔的字符串换成一列可拖动排序、
-/// 带开关的行。顺序即显示顺序；关掉的动作沉到列表底部（顺序仍保留在
-/// 全列表里，再打开不必重排）。每一次拖放与开关都即时落盘。
+/// 带开关的行。按显示顺序保存启用项；在本窗内重新开启时保留原位置。
+/// 每一次拖放与开关都即时落盘。
 /// </summary>
-internal sealed class ActionsListCard
+internal sealed partial class ActionsListCard
 {
     private const string DragGlyph = "\uE700";
 
-    private readonly Action<string> _commit;
+    private readonly Func<IReadOnlyList<string>, bool> _commit;
     private readonly StackPanel _list = new();
-    private readonly List<string> _order = [];
+    private IReadOnlyList<string> _saved = [];
+    private Action? _cancelDrag;
 
     public FrameworkElement Element { get; }
 
-    public ActionsListCard(AppSettings baseline, Action<string> commit)
+    public ActionsListCard(AppSettings baseline, Func<IReadOnlyList<string>, bool> commit)
     {
         _commit = commit;
-
-        // 全列表 = 已启用的顺序 + 未启用的（保留 HoverActions 的默认序）。
-        _order.AddRange(baseline.BarActions);
-        foreach (var id in HoverActions.All.Where(id => !_order.Contains(id)))
-        {
-            _order.Add(id);
-        }
-
-        Element = Build(baseline);
+        Follow(baseline);
+        Element = Build();
     }
 
-    private FrameworkElement Build(AppSettings baseline)
+    public void Follow(AppSettings settings)
     {
-        var enabled = baseline.BarActions.ToHashSet(StringComparer.Ordinal);
-        foreach (var id in _order.ToList())
-        {
-            _list.Children.Add(Row(id, enabled.Contains(id)));
-        }
+        _cancelDrag?.Invoke();
+        _saved = HoverActions.Sanitise(settings.BarActions);
+        // A successful toggle broadcasts synchronously. Do not replace
+        // the focused control when it already shows the committed state.
+        if (!Enabled().SequenceEqual(_saved)) Restore();
+        else UpdateLastAction();
+    }
 
+    private void Restore()
+    {
+        _list.Children.Clear();
+        foreach (var id in _saved) _list.Children.Add(Row(id, true));
+        foreach (var id in HoverActions.All.Except(_saved)) _list.Children.Add(Row(id, false));
+        UpdateLastAction();
+    }
+
+    private static CheckBox Toggle(Border row) => ((Grid)row.Child).Children.OfType<CheckBox>().Single();
+
+    private string[] Enabled() => [.. _list.Children.OfType<Border>()
+        .Where(row => Toggle(row).IsChecked == true).Select(row => (string)row.Tag)];
+
+    private void UpdateLastAction()
+    {
+        foreach (var row in _list.Children.OfType<Border>())
+        {
+            var toggle = Toggle(row);
+            toggle.IsEnabled = _saved.Count > 1 || toggle.IsChecked != true;
+            toggle.ToolTip = toggle.IsEnabled ? null : "至少保留一个动作。先开启其他动作，再关闭这一项。";
+            ToolTipService.SetShowOnDisabled(toggle, true);
+        }
+    }
+
+    private FrameworkElement Build()
+    {
         var host = new StackPanel();
         host.Children.Add(_list);
 
         var note = new TextBlock
         {
-            Text = "拖动左侧按钮调整顺序；关掉的动作沉底，再打开不必重排。悬停某条记录时，不适用的动作会自动隐藏。",
+            Text = "拖动左侧按钮调整顺序，至少保留一个动作。悬停某条记录时，不适用的动作会自动隐藏。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 6, 0, 0),
         };
@@ -76,17 +98,20 @@ internal sealed class ActionsListCard
             Cursor = Cursors.Hand,
             VerticalAlignment = VerticalAlignment.Center,
         };
+        System.Windows.Automation.AutomationProperties.SetName(toggle, HoverActions.Name(id));
         toggle.SetResourceReference(FrameworkElement.StyleProperty, "ToggleSwitch");
         toggle.Checked += (_, _) =>
         {
             label.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Text");
-            Save();
+            if (BelongsToList()) Save();
         };
         toggle.Unchecked += (_, _) =>
         {
             label.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextTertiary");
-            Save();
+            if (BelongsToList()) Save();
         };
+
+        bool BelongsToList() => _list.IsAncestorOf(toggle);
 
         var handle = new TextBlock
         {
@@ -126,40 +151,44 @@ internal sealed class ActionsListCard
     private void BeginDrag(Border row, MouseButtonEventArgs e)
     {
         e.Handled = true;
-        var captured = (string)row.Tag;
-        Mouse.Capture(row);
+        if (_cancelDrag is not null || !Mouse.Capture(_list)) return;
 
-        void Move(object sender, MouseEventArgs args)
+        void Move(object sender, MouseEventArgs args) => MoveRow(row, args.GetPosition(_list).Y);
+
+        void Detach()
         {
-            var target = RowAt(args.GetPosition(_list).Y);
-            if (target is null || ReferenceEquals(target, row))
-            {
-                return;
-            }
+            _cancelDrag = null;
+            _list.MouseMove -= Move;
+            _list.MouseLeftButtonUp -= Up;
+            _list.LostMouseCapture -= Lost;
+            if (Mouse.Captured == _list) Mouse.Capture(null);
+        }
 
-            var to = _list.Children.IndexOf(target);
-            _list.Children.Remove(row);
-            _list.Children.Insert(to, row);
-
-            _order.Remove(captured);
-            var idTo = _order.IndexOf((string)target.Tag);
-            _order.Insert(idTo >= 0 ? idTo : _order.Count, captured);
+        void Lost(object sender, MouseEventArgs args)
+        {
+            Detach();
+            Restore();
         }
 
         void Up(object sender, MouseButtonEventArgs args)
         {
-            row.MouseMove -= Move;
-            row.MouseLeftButtonUp -= Up;
-            if (Mouse.Captured == row)
-            {
-                Mouse.Capture(null);
-            }
-
+            Detach();
             Save();
         }
 
-        row.MouseMove += Move;
-        row.MouseLeftButtonUp += Up;
+        _cancelDrag = Detach;
+        _list.MouseMove += Move;
+        _list.MouseLeftButtonUp += Up;
+        _list.LostMouseCapture += Lost;
+    }
+
+    private void MoveRow(Border row, double y)
+    {
+        var target = RowAt(y);
+        if (target is null || target == row || !_list.Children.Contains(row)) return;
+        var to = _list.Children.IndexOf(target);
+        _list.Children.Remove(row);
+        _list.Children.Insert(to, row);
     }
 
     private Border? RowAt(double y)
@@ -170,21 +199,12 @@ internal sealed class ActionsListCard
                 return y >= position.Y && y <= position.Y + child.ActualHeight;
             });
 
-    /// <summary>顺序 + 开关折回逗号分隔的启用清单（写入 BarActions）。</summary>
+    // The visible order is the only order. Maintaining a second list used
+    // to move a downward-dragged action one position short on disk.
     private void Save()
     {
-        var enabled = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var border in _list.Children.OfType<Border>())
-        {
-            if (border.Child is Grid grid
-                && grid.Children.OfType<CheckBox>().FirstOrDefault() is { IsChecked: true }
-                && border.Tag is string id)
-            {
-                enabled.Add(id);
-            }
-        }
-
-        var ordered = _order.Where(enabled.Contains).ToList();
-        _commit(string.Join(",", ordered.Select(HoverActions.Name)));
+        var ordered = Enabled();
+        if (ordered.SequenceEqual(_saved)) return;
+        if (ordered.Length == 0 || !_commit(ordered)) Restore();
     }
 }

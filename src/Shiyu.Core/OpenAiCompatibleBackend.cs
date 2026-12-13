@@ -48,11 +48,27 @@ public sealed class OpenAiCompatibleBackend(
     private static readonly TimeSpan DefaultFirstByte = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan DefaultIdle = TimeSpan.FromSeconds(20);
 
+    private static TranslationFailedException ResponseTimeout(Exception? cause = null)
+        => new("翻译服务响应超时。", new TimeoutException("Streaming response timed out.", cause));
+
     private readonly HttpClient _http = httpClient ?? new HttpClient();
     private readonly bool _ownsClient = httpClient is null;
     private readonly Func<TimeSpan> _transientBackoff = transientBackoff ?? NextTransientBackoff;
     private readonly TimeSpan _firstByteTimeout = firstByteTimeout ?? DefaultFirstByte;
     private readonly TimeSpan _idleTimeout = idleTimeout ?? DefaultIdle;
+
+    // Only a user-initiated measurement sets this. No shared counters across
+    // translations and no extra HTTP attempt hidden inside a single sample.
+    internal sealed class Measurement(Action firstByte, Action done)
+    {
+        public Action FirstByte { get; } = firstByte;
+        public Action Done { get; } = done;
+        public int? RejectedStatus { get; set; }
+        public int? CompletionTokens { get; set; }
+        public string? Failure { get; set; }
+    }
+
+    internal Measurement? Timing { get; init; }
 
     /// <summary>
     /// 抽样一次默认退避时长。窗口 [600,1400]ms 取自 Glossy 对上游瞬态
@@ -98,21 +114,52 @@ public sealed class OpenAiCompatibleBackend(
         {
             if (!response.IsSuccessStatusCode)
             {
+                if (Timing is { } failed)
+                {
+                    failed.RejectedStatus = (int)response.StatusCode;
+                    yield break;
+                }
                 throw new TranslationFailedException(await DescribeFailure(response, cancellation));
             }
 
             await using var stream = new ChunkTimeoutStream(
                 await response.Content.ReadAsStreamAsync(cancellation),
                 _firstByteTimeout,
-                _idleTimeout);
+                _idleTimeout, Timing?.FirstByte);
 
-            await foreach (var payload in ServerSentEvents.ReadDataAsync(stream, cancellation))
+            var ended = false;
+            void OnDone()
             {
-                if (ExtractContent(payload) is { Length: > 0 } piece)
+                ended = true;
+                Timing?.Done();
+            }
+
+            var readable = false;
+            await foreach (var frame in ReadFramesAsync(stream, OnDone, cancellation))
+            {
+                if (frame.Error is { } error)
                 {
+                    if (Timing is null) throw new TranslationFailedException(error);
+                    Timing.Failure = error;
+                    yield break;
+                }
+                if (Timing is not null && frame.Tokens.HasValue) Timing.CompletionTokens = frame.Tokens;
+                if (frame.Text is { Length: > 0 } piece)
+                {
+                    if (ended) throw new TranslationFailedException("服务在结束后继续发送正文，无法确认结果是否完整。");
+                    readable = readable || TextBoundaries.HasReadableText(piece);
                     yield return piece;
                 }
+                ended |= frame.Stopped;
             }
+            cancellation.ThrowIfCancellationRequested();
+            // EOF is not a successful end. Some compatible providers finish
+            // with finish_reason=stop instead of the SSE sentinel. A speed
+            // sample deliberately measures the sentinel itself.
+            if (!ended && Timing is null)
+                throw new TranslationFailedException("连接提前结束，未收到完整结果。");
+            if (!readable && Timing is null)
+                throw new TranslationFailedException("未收到可读正文，请确认模型支持流式输出。");
         }
     }
 
@@ -123,7 +170,7 @@ public sealed class OpenAiCompatibleBackend(
     /// may take as long as it keeps making progress.
     /// </summary>
     private sealed class ChunkTimeoutStream(
-        Stream inner, TimeSpan firstByteTimeout, TimeSpan idleTimeout) : Stream
+        Stream inner, TimeSpan firstByteTimeout, TimeSpan idleTimeout, Action? onFirstByte) : Stream
     {
         private bool _firstRead = true;
 
@@ -131,24 +178,29 @@ public sealed class OpenAiCompatibleBackend(
             Memory<byte> buffer, CancellationToken cancellation)
         {
             var budget = _firstRead ? firstByteTimeout : idleTimeout;
-            _firstRead = false;
 
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             timeout.CancelAfter(budget);
             try
             {
-                return await inner.ReadAsync(buffer, timeout.Token);
+                var read = await inner.ReadAsync(buffer, timeout.Token);
+                if (_firstRead && read > 0)
+                {
+                    _firstRead = false;
+                    onFirstByte?.Invoke();
+                }
+                return read;
             }
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
             {
                 // Cancelling mid-read poisons the stream — and we are about to
                 // throw our way out of it anyway.
-                throw new TranslationFailedException("翻译服务响应超时。");
+                throw ResponseTimeout();
             }
             catch (IOException failure) when (timeout.IsCancellationRequested)
             {
                 // Some stacks surface the abort as an IO error instead.
-                throw new TranslationFailedException("翻译服务响应超时。", failure);
+                throw ResponseTimeout(failure);
             }
         }
 
@@ -198,10 +250,10 @@ public sealed class OpenAiCompatibleBackend(
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
             {
                 // The linked token fired, not the caller's: this is the timeout.
-                throw new TranslationFailedException("翻译服务响应超时。");
+                throw ResponseTimeout();
             }
 
-            if (response.IsSuccessStatusCode
+            if (Timing is not null || response.IsSuccessStatusCode
                 || !IsTransient((int)response.StatusCode)
                 || attempt >= MaxAttempts)
             {
@@ -217,7 +269,7 @@ public sealed class OpenAiCompatibleBackend(
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
             {
                 // 重试还没发出去预算先耗尽：这与首射超时对用户是同一件事。
-                throw new TranslationFailedException("翻译服务响应超时。");
+                throw ResponseTimeout();
             }
         }
     }
@@ -345,23 +397,74 @@ public sealed class OpenAiCompatibleBackend(
     }
 
     /// <summary>
-    /// Pulls the text out of one streamed chunk. A chunk that does not parse is
-    /// skipped rather than aborting the stream: providers interleave frames
-    /// carrying usage statistics and other bookkeeping.
+    /// Single-frame queries only ask for text. A live stream must also
+    /// distinguish harmless metadata from a damaged or incomplete reply.
     /// </summary>
-    internal static string? ExtractContent(string payload)
+    internal static string? ExtractContent(string payload) => ReadFrame(payload)?.Text;
+
+    private readonly record struct StreamFrame(string? Text = null, bool Stopped = false, int? Tokens = null, string? Error = null);
+    private static readonly StreamFrame Malformed = new(Error: "服务返回的数据格式异常，未收到完整结果。");
+
+    private static async IAsyncEnumerable<StreamFrame> ReadFramesAsync(
+        Stream stream, Action onDone, [EnumeratorCancellation] CancellationToken cancellation)
+    {
+        StringBuilder? multiline = null;
+        await foreach (var field in ServerSentEvents.ReadFieldsAsync(stream, strict: true, cancellation))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if (field is null)
+            {
+                if (multiline is null) continue;
+                yield return ReadFrame(multiline.ToString()) ?? Malformed;
+                multiline = null;
+            }
+            else if (multiline is not null)
+            {
+                multiline.Append('\n').Append(field);
+            }
+            else if (field.AsSpan().Trim().SequenceEqual(ServerSentEvents.Done))
+            {
+                onDone();
+                yield break;
+            }
+            else if (!string.IsNullOrWhiteSpace(field))
+            {
+                // Most providers send one complete object per line, some
+                // without a blank line. Parse once and deliver immediately.
+                if (ReadFrame(field) is { } frame) yield return frame;
+                else multiline = new StringBuilder(field);
+            }
+        }
+    }
+
+    // null = potentially incomplete JSON, retry once at the event boundary.
+    private static StreamFrame? ReadFrame(string payload)
     {
         try
         {
-            var choices = JsonNode.Parse(payload)?["choices"]?.AsArray();
-            if (choices is null || choices.Count == 0)
+            if (JsonNode.Parse(payload, documentOptions: new() { AllowDuplicateProperties = false }) is not JsonObject root)
+                return Malformed;
+            if (root["error"] is not null)
+                return new(Error: "服务在生成过程中报错，未收到完整结果。");
+            int? tokens = root["usage"] is JsonObject usage && usage["completion_tokens"] is JsonValue number
+                && number.TryGetValue<int>(out var count) && count >= 0 ? count : null;
+            if (!root.TryGetPropertyValue("choices", out var value)) return new(Tokens: tokens);
+            if (value is not JsonArray choices) return Malformed;
+            if (choices.Count == 0) return new(Tokens: tokens);
+            if (choices[0] is not JsonObject first) return Malformed;
+            var reason = first["finish_reason"]?.GetValue<string>();
+            if (reason is not (null or "" or "stop"))
             {
-                return null;
+                return new(Error: reason switch
+                {
+                    "length" => "正文达到输出上限，结果不完整。",
+                    "content_filter" => "服务过滤了输出，结果不完整。",
+                    _ => "服务提前结束了生成，未收到完整结果。",
+                });
             }
-
-            var first = choices[0];
-            return first?["delta"]?["content"]?.GetValue<string>()
-                ?? first?["message"]?["content"]?.GetValue<string>();
+            var text = first["delta"]?["content"]?.GetValue<string>()
+                ?? first["message"]?["content"]?.GetValue<string>();
+            return new(text, reason == "stop", tokens);
         }
         catch (JsonException)
         {
@@ -369,7 +472,7 @@ public sealed class OpenAiCompatibleBackend(
         }
         catch (InvalidOperationException)
         {
-            return null;
+            return Malformed;
         }
     }
 

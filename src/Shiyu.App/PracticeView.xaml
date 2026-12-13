@@ -1,0 +1,68 @@
+<UserControl x:Class="Shiyu.App.PracticeView" x:ClassModifier="internal"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:Shiyu.App"
+             TextElement.Foreground="{DynamicResource Brush.Text}">
+    <StackPanel>
+        <DockPanel Margin="0,0,0,14">
+            <Image Source="{DynamicResource Brand.Mark.Large}" Width="34" Height="34" Margin="0,0,10,0"/>
+            <TextBlock VerticalAlignment="Center" FontSize="{DynamicResource Type.Subtitle}"
+                       FontWeight="{DynamicResource Weight.Emphasis}" Text="找回刚才的会议号"/>
+        </DockPanel>
+        <TextBlock TextWrapping="Wrap" Text="在下面搜「会议」，按 Enter 或点一下结果。"/>
+        <TextBlock Margin="0,4,0,12" TextWrapping="Wrap" FontSize="{DynamicResource Type.Caption}"
+                   Foreground="{DynamicResource Brush.TextSecondary}"
+                   Text="以下都是示例，练习不会读写系统剪贴板、保存到历史或联网。"/>
+        <Border Background="{DynamicResource Brush.Surface}" BorderBrush="{DynamicResource Brush.CardStroke}"
+                BorderThickness="1" CornerRadius="{DynamicResource Radius.Overlay}" Padding="12">
+            <StackPanel>
+                <TextBox x:Name="Query" Style="{DynamicResource SearchBox}" Height="36" MaxLength="128"
+                         AutomationProperties.Name="练习搜索，找回周五会议号"
+                         local:InputProps.Placeholder="搜索文字或数字…" AllowDrop="False" ContextMenu="{x:Null}"/>
+                <Grid Margin="0,6,0,4" MinHeight="38">
+                    <ListBox x:Name="Results" Style="{DynamicResource BareList}" HorizontalContentAlignment="Stretch"
+                             AutomationProperties.Name="示例历史，方向键选择，回车贴到练习框">
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                                <Setter Property="AutomationProperties.Name" Value="{Binding Text}"/>
+                                <Setter Property="Cursor" Value="Hand"/>
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <DockPanel Height="38" Background="Transparent">
+                                    <TextBlock DockPanel.Dock="Right" Text="&#xE751;" FontFamily="{DynamicResource Font.Icon}"
+                                               Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding Text}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                                               FontSize="{DynamicResource Type.ContentCompact}"/>
+                                </DockPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBlock x:Name="NoMatches" HorizontalAlignment="Center" VerticalAlignment="Center"
+                               Foreground="{DynamicResource Brush.TextSecondary}" Visibility="Collapsed"
+                               Text="没找到，按 Esc 清空后再试" AutomationProperties.LiveSetting="Polite"/>
+                </Grid>
+                <Border Background="{DynamicResource Brush.SurfaceInput}" CornerRadius="{DynamicResource Radius.Control}"
+                        Padding="10,8">
+                    <DockPanel>
+                        <TextBlock Text="练习框" Foreground="{DynamicResource Brush.TextSecondary}" Margin="0,0,12,0"/>
+                        <TextBlock x:Name="Receiver" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                    </DockPanel>
+                </Border>
+                <TextBlock x:Name="Feedback" Margin="2,6,0,0" TextWrapping="Wrap" FontSize="{DynamicResource Type.Caption}"
+                           Foreground="{DynamicResource Brush.TextSecondary}" AutomationProperties.LiveSetting="Polite"/>
+            </StackPanel>
+        </Border>
+        <TextBlock x:Name="Shortcut" TextWrapping="Wrap" Margin="0,12,0,4" AutomationProperties.LiveSetting="Polite"/>
+        <TextBlock TextWrapping="Wrap" Text="窄条里直接按数字会按编号粘贴。要搜数字，先按 Ctrl+F。"
+                   Margin="0,0,0,8" FontSize="{DynamicResource Type.Caption}" Foreground="{DynamicResource Brush.TextSecondary}"/>
+        <WrapPanel x:Name="Options">
+            <Button x:Name="Privacy" Style="{DynamicResource FlyoutButton}" Content="记录与隐私"/>
+            <Button x:Name="Hotkeys" Style="{DynamicResource FlyoutButton}" Content="快捷键"/>
+            <Button x:Name="Service" Style="{DynamicResource FlyoutButton}" Content="配置翻译"/>
+        </WrapPanel>
+        <TextBlock x:Name="ReplayHint" Text="这是重看教学，设置保持不变。" FontSize="{DynamicResource Type.Caption}"
+                   Foreground="{DynamicResource Brush.TextSecondary}" Visibility="Collapsed"/>
+    </StackPanel>
+</UserControl>

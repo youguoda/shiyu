@@ -21,25 +21,19 @@ internal partial class BarWindow
     /// </summary>
     private void RunPreviewCommand(PreviewCommand command)
     {
-        // The panel inherits this window's DPI scale: before its first show it
-        // has no source of its own, and a default of 1.0 misplaces it on any
-        // scaled desk.
-        var scale = PresentationSource.FromVisual(this)?.CompositionTarget?.TransformToDevice
-            ?? Matrix.Identity;
-
         switch (command)
         {
             case PreviewCommand.Open when CardById(_previewPolicy.Card) is { } opening:
                 SetAsideIfPinned(opening);
                 EnsurePreview().ShowFor(opening, PlacementAnchor(AnchorFor(opening) ?? WindowRect()), slide: false,
-                    scaleX: scale.M11, scaleY: scale.M22, band: ZBandPolicy.FollowsHost(Topmost));
+                    band: ZBandPolicy.FollowsHost(Topmost));
                 RefreshEscapeHint();
                 break;
 
             case PreviewCommand.Retarget when CardById(_previewPolicy.Card) is { } moving:
                 SetAsideIfPinned(moving);
                 EnsurePreview().ShowFor(moving, PlacementAnchor(AnchorFor(moving) ?? WindowRect()), slide: true,
-                    scaleX: scale.M11, scaleY: scale.M22, band: ZBandPolicy.FollowsHost(Topmost));
+                    band: ZBandPolicy.FollowsHost(Topmost));
                 RefreshEscapeHint();
                 break;
 
@@ -196,10 +190,9 @@ internal partial class BarWindow
         }
 
         SetAsideIfPinned(card);
-        var scale = PresentationSource.FromVisual(this)?.CompositionTarget?.TransformToDevice ?? Matrix.Identity;
         var preview = EnsurePreview();
         preview.ShowFor(card, PlacementAnchor(AnchorFor(card) ?? WindowRect()), slide: false,
-            scaleX: scale.M11, scaleY: scale.M22, band: ZBandPolicy.FollowsHost(Topmost));
+            band: ZBandPolicy.FollowsHost(Topmost));
         if (!preview.IsPinned)
         {
             preview.TogglePin();

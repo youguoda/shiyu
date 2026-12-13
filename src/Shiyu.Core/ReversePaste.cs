@@ -11,33 +11,22 @@ public interface IReversePasteClipboard
     ClipboardBackup? Backup();
 
     /// <summary>把文字写上剪贴板。写不上给 false。</summary>
-    bool Write(string text);
+    bool Write(string text, uint? expectedSequence = null);
 
     uint SequenceNumber();
 
     /// <summary>把快照写回去。写不回去给 false。</summary>
-    bool Restore(ClipboardBackup backup);
+    bool Restore(ClipboardBackup backup, uint? expectedSequence = null);
 }
 
 /// <summary>等 <see cref="ReversePaste.RestoreDelay"/> 之后凭它决定还不还原。</summary>
 public sealed record PendingRestore(ClipboardBackup Backup, uint SequenceAfterWrite);
 
-public enum ReversePasteOutcome
-{
-    Pasted,
-
-    /// <summary>没有可贴的文字，什么都没碰。</summary>
-    NothingToPaste,
-
-    /// <summary>写不上剪贴板。</summary>
-    ClipboardUnavailable,
-
-    /// <summary>译文已经在剪贴板上，但 Ctrl+V 没发出去：留着译文，用户可以手动贴。</summary>
-    KeystrokeFailed,
-}
-
 /// <param name="Pending">只有贴出去了、而且有东西可还时才有。</param>
-public readonly record struct ReversePasteResult(ReversePasteOutcome Outcome, PendingRestore? Pending);
+public readonly record struct ReversePasteResult(PasteDelivery Delivery, PendingRestore? Pending)
+{
+    public PasteOutcome Outcome => Delivery.Outcome;
+}
 
 /// <param name="Restored">真的写回去了。裁决是 Restore 而这里是 false，说明写回失败了。</param>
 public readonly record struct SettleResult(RestoreVerdict Verdict, bool Restored);
@@ -45,8 +34,7 @@ public readonly record struct SettleResult(RestoreVerdict Verdict, bool Restored
 /// <summary>
 /// 反向输入框的回贴（票 43）：快照 → 写入译文 → 记序列号 → 发 Ctrl+V → 400ms 后有条件还原。
 ///
-/// 前台窗口的恢复（<c>ForegroundWindow</c>）在它之前、由界面做；发键复用窄条粘贴模式那条路
-/// （<see cref="SelectionCapture.PasteCurrentClipboard"/>——已经处理了修饰键残留）。
+/// 目标确认与剪贴板竞争经 <see cref="SelectionCapture.PasteTo"/>，与窄条、历史窗口一致。
 /// 窄条粘贴不还原，因为把内容留在剪贴板上是剪贴板管理器的本分；这里的结果只是"运输"，
 /// 不该占掉用户原来的剪贴板——除非用户开了「自动复制译文」，见 <see cref="Send"/> 的 keep。
 /// </summary>
@@ -58,44 +46,36 @@ public sealed class ReversePaste(IReversePasteClipboard clipboard, SelectionCapt
     /// </summary>
     public static readonly TimeSpan RestoreDelay = TimeSpan.FromMilliseconds(400);
 
+    public uint ClipboardSequence => clipboard.SequenceNumber();
+
     /// <param name="keep">
     /// 「自动复制译文」开着（用户需求 2026-10-05）：贴完之后译文留在剪贴板上，不安排还原——
     /// 此时它不再只是"运输"，而是用户要留下的东西。写入失败时的立刻还原照旧。
     /// </param>
-    public ReversePasteResult Send(string text, bool keep = false)
+    public ReversePasteResult Send(string text, IPasteTarget target, uint expectedSequence, bool keep = false)
     {
         if (string.IsNullOrWhiteSpace(text))
         {
-            return new ReversePasteResult(ReversePasteOutcome.NothingToPaste, null);
+            return new(new(PasteOutcome.NothingToPaste), null);
         }
 
-        // 快照在写入之前：写入就把用户的剪贴板覆盖了。
-        var backup = clipboard.Backup();
-
-        if (!clipboard.Write(text))
+        ClipboardBackup? backup = null;
+        var delivery = capture.PasteTo(target, expectedSequence, expected =>
         {
-            // 写入器是先清空再写的：失败时用户的剪贴板可能已经空了。"不管发生什么，
-            // 用户原来的剪贴板要还回去"（取词那条路的铁律），能还的立刻还。
-            if (backup is not null
-                && ClipboardRestore.Decide(backup, 0, 0) == RestoreVerdict.Restore)
-            {
-                clipboard.Restore(backup);
-            }
+            backup = clipboard.Backup();
+            return clipboard.Write(text, expected);
+        });
 
-            return new ReversePasteResult(ReversePasteOutcome.ClipboardUnavailable, null);
-        }
-
-        // 紧跟在写入之后、发键之前：键发出去以后，别的程序的写入就混进来了。
-        var sequence = clipboard.SequenceNumber();
-
-        if (!capture.PasteCurrentClipboard())
+        if (delivery.Outcome == PasteOutcome.ClipboardUnavailable && backup is not null)
         {
-            return new ReversePasteResult(ReversePasteOutcome.KeystrokeFailed, null);
+            // A failed write might already have cleared the clipboard. Use
+            // the same guarded restore as the delayed path, never a blind write.
+            Settle(new PendingRestore(backup, delivery.Sequence));
         }
 
-        return new ReversePasteResult(
-            ReversePasteOutcome.Pasted,
-            keep || backup is null ? null : new PendingRestore(backup, sequence));
+        var pending = delivery.Outcome == PasteOutcome.Pasted && !keep && backup is not null
+            ? new PendingRestore(backup, delivery.Sequence) : null;
+        return new(delivery, pending);
     }
 
     /// <summary>
@@ -112,8 +92,9 @@ public sealed class ReversePaste(IReversePasteClipboard clipboard, SelectionCapt
         var verdict = ClipboardRestore.Decide(
             pending.Backup, pending.SequenceAfterWrite, clipboard.SequenceNumber());
 
-        return verdict == RestoreVerdict.Restore
-            ? new SettleResult(verdict, clipboard.Restore(pending.Backup))
-            : new SettleResult(verdict, Restored: false);
+        if (verdict != RestoreVerdict.Restore) return new(verdict, false);
+        if (clipboard.Restore(pending.Backup, pending.SequenceAfterWrite)) return new(verdict, true);
+        return new(clipboard.SequenceNumber() != pending.SequenceAfterWrite
+            ? RestoreVerdict.SkipChangedSinceWrite : RestoreVerdict.Restore, false);
     }
 }

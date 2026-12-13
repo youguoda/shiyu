@@ -9,29 +9,34 @@
 # switch images, delete the pinned card, Esc in the edit box, double-click on
 # a zoomed image. Log: w|step=<name>|field=value..., last line done.
 #
+# -LocalInput checks in-window coordinates, pan and a programmatic window
+# move. Only the default desktop path can verify pointer drag and capture.
 # Checks: flow:* must be green; defect:* FAIL = the defect reproduces (the
 # known stale-state family this probe was built to pin down).
 #
 # ASCII only (see lib.ps1 header).
 
-param([string]$Exe = '')
+param([string]$Exe = '', [switch]$LocalInput)
 
 . (Join-Path $PSScriptRoot 'lib.ps1')
 
 if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
-if (Test-UserPresent) {
+if (-not $LocalInput -and (Test-UserPresent)) {
     Add-Check 'flow:preview-workbench' 'SKIP' 'user present - window drag probe stood down'
     return $script:Checks
 }
 
-$dataDir = Join-Path $env:TEMP 'shiyu-probe-run\preview-workbench'
+$command = if ($LocalInput) { 'preview-workbench-local' } else { 'preview-workbench' }
+$dataDir = Join-Path $env:TEMP ("shiyu-probe-run\$command-" + [guid]::NewGuid().ToString('N'))
 & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
-$log = Join-Path $dataDir 'preview-workbench.log'
-Remove-Item $log -ErrorAction SilentlyContinue
+$log = Join-Path $dataDir "$command.log"
 
-$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'preview-workbench' -ExtraEnv @{ SHIYU_FAKE_BACKEND = '1' }
+$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd $command -ExtraEnv @{
+    SHIYU_FAKE_BACKEND = '1'
+    SHIYU_PROBE_CLIPBOARD = '0'
+}
 try {
     $deadline = (Get-Date).AddSeconds(90)
     while (-not (Test-Path $log) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
@@ -48,12 +53,13 @@ if (-not (Test-Path $log)) {
 }
 
 $steps = @{}
-$done = $false
+$raw = @(Get-Content $log -Encoding UTF8)
+$done = $raw[-1] -ceq 'done' -and @($raw -ceq 'done').Count -eq 1
 $errored = $false
-foreach ($line in Get-Content $log -Encoding UTF8) {
-    if ($line -eq 'done') { $done = $true }
+foreach ($line in $raw) {
     if ($line -match '^error\|') { $errored = $true }
     if ($line -match '^w\|step=([\w-]+)\|(.*)$') {
+        if ($steps.ContainsKey($Matches[1])) { $errored = $true }
         $fields = @{}
         foreach ($pair in $Matches[2].Split('|')) {
             $kv = $pair.Split('=', 2)
@@ -89,6 +95,42 @@ $f = Get-Step 'F-forced'
 $g = Get-Step 'G-esc-dblclick'
 
 # --- flow: the parts that already work ----------------------------------------
+
+if ($LocalInput) {
+    $ok = $done -and !$errored -and @($raw -cmatch '^local\|').Count -eq 1 -and
+        $raw -ccontains 'local|writes=0|pastes=0|pointer=False' -and $steps.ContainsKey('H-local-move') -and
+        !$steps.ContainsKey('H-window-drag')
+    Add-Check 'flow:workbench-local' $(if ($ok) { 'PASS' } else { 'FAIL' }) "memory clipboard and local coordinates; log=$log"
+    $ok = (Field $e 'panChanged' '?') -ceq 'True'
+    Add-Check 'flow:workbench-local-pan' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'panned before switching pictures'
+    $fine = Get-Step 'precision'
+    $ok = $fine.fine -ceq 'True' -and $fine.back -ceq 'True' -and $fine.double -ceq 'True' -and
+        $fine.restored -ceq 'True' -and $fine.n -ceq '1'
+    Add-Check 'flow:workbench-precision-wheel' $(if ($ok) { 'PASS' } else { 'FAIL' }) `
+        "8x15=$($fine.fine) layouts=$($fine.n) -120=$($fine.back) +240=$($fine.double) 4x-60=$($fine.restored)"
+    $minimum = Get-Step 'minimum'
+    $floor = ConvertTo-InvariantDouble (Field $minimum 'floor' '')
+    $grow = ConvertTo-InvariantDouble (Field $minimum 'grow' '')
+    $shrinkDrift = ConvertTo-InvariantDouble (Field $minimum 'shrinkDrift' '')
+    $growDrift = ConvertTo-InvariantDouble (Field $minimum 'growDrift' '')
+    $ok = [Math]::Abs($floor - 64) -le 2 -and [Math]::Abs($grow - 156.25) -le 2 -and
+        $shrinkDrift -ge 0 -and $shrinkDrift -le 2 -and $growDrift -ge 0 -and $growDrift -le 2
+    Add-Check 'flow:workbench-minimum-anchor' $(if ($ok) { 'PASS' } else { 'FAIL' }) `
+        "image width $floor to $grow DIP; center drift down=$shrinkDrift up=$growDrift DIP"
+    foreach ($corner in 'start','end') {
+        $step = Get-Step "corner-$corner"
+        $up = ConvertTo-InvariantDouble (Field $step 'up' '')
+        $back = ConvertTo-InvariantDouble (Field $step 'back' '')
+        $ok = $step.contained -ceq 'True' -and $step.scaled -ceq 'True' -and
+            $up -ge 0 -and $up -le 2 -and $back -ge 0 -and $back -le 2
+        Add-Check "flow:workbench-corner-$corner" $(if ($ok) { 'PASS' } else { 'FAIL' }) `
+            "inside=$($step.contained) pixels=$($step.scaled) anchor up=$up back=$back DIP"
+    }
+    $closing = Get-Step 'dismissing'
+    $ok = $closing.wheel -ceq 'False' -and $closing.square -ceq 'False' -and $closing.released -ceq 'True'
+    Add-Check 'flow:workbench-dismissing-input' $(if ($ok) { 'PASS' } else { 'FAIL' }) `
+        "late wheel=$($closing.wheel) square=$($closing.square) released=$($closing.released)"
+}
 
 $draft = Get-Step 'draft'
 $ok = (Field $draft 'safe' '?') -eq 'True' -and (Field $draft 'actionsVisible' '?') -eq 'True'
@@ -189,7 +231,7 @@ $ok = (Field $g 'square' '?') -eq 'True' -and (Field $g 'size' '?') -eq '112.0x1
 Add-Check 'defect:preview-dblclick-no-reset' $(if ($ok) { 'PASS' } else { 'FAIL' }) "double-click square: $(Field $g 'size' '?'), scale $gScale"
 
 # --- feature: the pinned preview drags by its body, and keeps its place -------
-$h = Get-Step 'H-window-drag'
+$h = if ($LocalInput) { Get-Step 'H-local-move' } else { Get-Step 'H-window-drag' }
 function Steps-XY([string]$Text) {
     if ($Text -eq '?') { return @() }
     return $Text -split ';'
@@ -202,11 +244,16 @@ $detail = 'no H-window-drag step line'
 if (($xy0.Count -eq 2) -and ($xy1.Count -eq 2)) {
     $dx = [int]$xy1[0] - [int]$xy0[0]
     $dy = [int]$xy1[1] - [int]$xy0[1]
-    $ok = ([math]::Abs($dx) -ge 20) -and ([math]::Abs($dy) -ge 15) -and (Field $h 'pressed' '?') -eq 'True' -and (Field $h 'moved' '?') -eq 'True'
-    $detail = "pinned preview moved ${dx};${dy} px, local pointer/capture/pan $(Field $h 'start' '?') -> $(Field $h 'move' '?')"
+    $ok = ([math]::Abs($dx) -ge 20) -and ([math]::Abs($dy) -ge 15) -and (Field $h 'pinned' '?') -eq 'True'
+    $detail = "pinned preview moved ${dx};${dy} px"
+    if (!$LocalInput) {
+        $ok = $ok -and (Field $h 'pressed' '?') -eq 'True' -and (Field $h 'moved' '?') -eq 'True'
+        $detail += ", local pointer/capture/pan $(Field $h 'start' '?') -> $(Field $h 'move' '?')"
+    }
 }
 $dragged = $ok
-Add-Check 'flow:preview-pin-drag' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+$moveCheck = if ($LocalInput) { 'flow:preview-pin-local-move' } else { 'flow:preview-pin-drag' }
+Add-Check $moveCheck $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
 $ok = $false
 $detail = 'no H-window-drag step line'
@@ -214,8 +261,8 @@ if (($xy1.Count -eq 2) -and ($xy2.Count -eq 2)) {
     $rx = [int]$xy2[0] - [int]$xy1[0]
     $ry = [int]$xy2[1] - [int]$xy1[1]
     $ok = $dragged -and ([math]::Abs($rx) -le 3) -and ([math]::Abs($ry) -le 3)
-    $detail = "re-show kept the dragged position (drift ${rx};${ry} px)"
+    $detail = "re-show kept the moved position (drift ${rx};${ry} px)"
 }
-Add-Check 'flow:preview-pin-drag-persists' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+Add-Check "$moveCheck-persists" $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
 return $script:Checks

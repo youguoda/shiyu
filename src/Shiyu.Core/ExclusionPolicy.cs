@@ -2,6 +2,15 @@ using System.Text.RegularExpressions;
 
 namespace Shiyu.Core;
 
+public enum ExclusionMatch { None, Marker, BuiltInApp, SourceApp, ContentPattern }
+
+/// <summary>No source name, sample, matched substring or pattern survives in the result.</summary>
+public readonly record struct ExclusionCheck(
+    ExclusionMatch Match, int PatternNumber = 0, int InvalidPatterns = 0, int TimedOutPatterns = 0)
+{
+    public bool Excluded => Match != ExclusionMatch.None;
+}
+
 /// <summary>
 /// Decides what never reaches the history.
 ///
@@ -65,39 +74,42 @@ public sealed class ExclusionPolicy
 
     public void Remove(ExclusionRule rule) => _rules.Remove(rule);
 
-    public bool Excludes(ClipboardSnapshot snapshot)
-        => snapshot.ExcludedByMarker || _rules.Any(rule => Matches(rule, snapshot));
+    public bool Excludes(ClipboardSnapshot snapshot) => Check(snapshot).Excluded;
 
-    private static bool Matches(ExclusionRule rule, ClipboardSnapshot snapshot) => rule.Kind switch
+    /// <summary>Stop at the same first hit for the recorder and the settings trial.</summary>
+    public ExclusionCheck Check(ClipboardSnapshot snapshot, CancellationToken cancellation = default)
     {
-        // Contains rather than equals: applications carry version numbers and
-        // suffixes in their process names, and under-matching here is the
-        // expensive direction.
-        ExclusionRuleKind.SourceApp =>
-            snapshot.SourceApp is not null
-            && snapshot.SourceApp.Contains(rule.Value, StringComparison.OrdinalIgnoreCase),
-
-        ExclusionRuleKind.ContentPattern => MatchesPattern(rule.Value, snapshot.Text),
-
-        _ => false,
-    };
-
-    private static bool MatchesPattern(string pattern, string text)
-    {
-        try
+        cancellation.ThrowIfCancellationRequested();
+        if (snapshot.ExcludedByMarker) return new(ExclusionMatch.Marker);
+        var pattern = 0;
+        var invalid = 0;
+        var timedOut = 0;
+        foreach (var rule in _rules)
         {
-            return Regex.IsMatch(text, pattern, RegexOptions.IgnoreCase, MatchTimeout);
+            cancellation.ThrowIfCancellationRequested();
+            if (rule.Kind == ExclusionRuleKind.SourceApp &&
+                snapshot.SourceApp?.Contains(rule.Value, StringComparison.OrdinalIgnoreCase) == true)
+            {
+                var match = Presets.Contains(rule) ? ExclusionMatch.BuiltInApp : ExclusionMatch.SourceApp;
+                return new(match, 0, invalid, timedOut);
+            }
+            if (rule.Kind != ExclusionRuleKind.ContentPattern) continue;
+            pattern++;
+            try
+            {
+                if (Regex.IsMatch(snapshot.Text, rule.Value, RegexOptions.IgnoreCase, MatchTimeout))
+                    return new(ExclusionMatch.ContentPattern, pattern, invalid, timedOut);
+            }
+            catch (ArgumentException)
+            {
+                // An invalid pattern cannot make every copy disappear.
+                invalid++;
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                timedOut++;
+            }
         }
-        catch (ArgumentException)
-        {
-            // The user mistyped the pattern. Excluding nothing is the safe
-            // reading: the alternative is a rule that quietly swallows
-            // everything the user copies.
-            return false;
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            return false;
-        }
+        return new(ExclusionMatch.None, 0, invalid, timedOut);
     }
 }

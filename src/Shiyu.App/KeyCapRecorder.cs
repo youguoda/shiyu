@@ -51,7 +51,7 @@ internal sealed class KeyCapRecorder
         _window = window;
         _changed = changed;
         _validate = validate ?? (_ => null);
-        Value = initial.Trim().Length == 0 ? null : initial.Trim();
+        Value = string.IsNullOrWhiteSpace(initial) ? null : initial.Trim();
 
         _plate.Cursor = Cursors.Hand;
         _plate.Padding = new Thickness(10, 6, 10, 6);
@@ -59,22 +59,29 @@ internal sealed class KeyCapRecorder
         _plate.SetResourceReference(Border.BorderBrushProperty, "Brush.Border");
         _plate.BorderThickness = new Thickness(1);
         _plate.SetResourceReference(Border.CornerRadiusProperty, "Radius.Control");
-        _plate.ToolTip = "点击后直接按下组合键（Esc 取消）";
+        _plate.ToolTip = "点击或按 Enter 后输入组合键（Esc 取消）";
+        _plate.Focusable = true;
+        _plate.SetResourceReference(FrameworkElement.FocusVisualStyleProperty, "FocusRing");
+        _plate.LostKeyboardFocus += (_, _) =>
+        {
+            if (_listening) EndCapture();
+        };
+        _plate.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key is not (Key.Enter or Key.Space) || e.IsRepeat || Keyboard.Modifiers != ModifierKeys.None) return;
+            e.Handled = true;
+            BeginCapture();
+        };
         _plate.Child = _chips;
         _plate.MouseLeftButtonDown += (_, e) =>
         {
             e.Handled = true;
+            _plate.Focus();
             BeginCapture();
         };
 
         _clear.SetResourceReference(FrameworkElement.StyleProperty, "FlyoutButton");
-        _clear.Click += (_, _) =>
-        {
-            Value = null;
-            Paint();
-            ShowError(null);
-            _changed(null);
-        };
+        _clear.Click += (_, _) => SetValue(null);
 
         _error.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
         _error.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Danger");
@@ -85,12 +92,23 @@ internal sealed class KeyCapRecorder
     /// <summary>当前组合键文本；null = 未设置。</summary>
     public string? Value { get; private set; }
 
+    /// <summary>录制、清除、提交失败后的还原都要同步键帽和冲突提示。</summary>
+    public void SetValue(string? value)
+    {
+        Value = value;
+        EndCapture();
+        ShowError(null);
+        _changed(value);
+    }
+
     /// <summary>是否正在等用户按键（宿主窗口据此把 Esc/Enter 让给录制器）。</summary>
     public bool IsListening => _listening;
 
     /// <summary>建出可视树（延迟到属性初始化之后）。</summary>
-    public FrameworkElement Build()
+    public FrameworkElement Build(string name)
     {
+        System.Windows.Automation.AutomationProperties.SetName(_plate, name + "快捷键，按 Enter 录制");
+        System.Windows.Automation.AutomationProperties.SetName(_clear, "清除" + name + "快捷键");
         var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         row.Children.Add(_plate);
         row.Children.Add(_clear);
@@ -120,9 +138,13 @@ internal sealed class KeyCapRecorder
 
     private void EndCapture()
     {
-        _listening = false;
-        _window.PreviewKeyDown -= OnWindowKeyDown;
-        _plate.SetResourceReference(Border.BorderBrushProperty, "Brush.Border");
+        if (_listening)
+        {
+            _listening = false;
+            _window.PreviewKeyDown -= OnWindowKeyDown;
+            _plate.SetResourceReference(Border.BorderBrushProperty, "Brush.Border");
+        }
+
         Paint();
     }
 
@@ -134,8 +156,13 @@ internal sealed class KeyCapRecorder
         }
 
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key == Key.Tab)
+        {
+            EndCapture();
+            return;
+        }
         if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift
-            or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin or Key.System)
+            or Key.LeftAlt or Key.RightAlt or Key.LWin or Key.RWin or Key.System || e.IsRepeat)
         {
             e.Handled = true;
             return;
@@ -187,10 +214,7 @@ internal sealed class KeyCapRecorder
             return;
         }
 
-        Value = combination;
-        ShowError(null);
-        Paint();
-        _changed(combination);
+        SetValue(combination);
     }
 
     private void Paint()

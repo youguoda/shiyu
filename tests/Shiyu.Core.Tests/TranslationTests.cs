@@ -184,6 +184,20 @@ public class TranslationSessionTests
     }
 
     [Fact]
+    public async Task A_transport_error_caused_by_stopping_keeps_the_partial_answer_without_an_error()
+    {
+        using var stop = new CancellationTokenSource();
+        var backend = new ScriptedBackend("received") { ThrowAfterPieces = new HttpRequestException("connection closed") };
+        var session = new TranslationSession(backend);
+        session.Updated += () => { if (session.Text.Length > 0) stop.Cancel(); };
+        await session.RunAsync(Request, stop.Token);
+        Assert.Equal(TranslationState.Cancelled, session.State);
+        Assert.Equal("received", session.Text);
+        Assert.Null(session.Failure);
+        Assert.Null(session.Error);
+    }
+
+    [Fact]
     public async Task A_late_result_from_a_backend_ignoring_stop_is_not_displayed()
     {
         using var cancel = new CancellationTokenSource();
@@ -248,6 +262,32 @@ public class TranslationEchoRetryTests
                 await Task.Yield();
             }
         }
+    }
+
+    [Fact]
+    public void A_manual_swap_after_echo_retry_reverses_the_actual_pair()
+    {
+        var request = new TranslationRequest("你好世界", "Chinese") { Template = PromptTemplates.Formal };
+        var retry = request.SwapDirection();
+        var back = retry.SwapDirection();
+        Assert.Equal(("Chinese", "English"), (retry.SourceLanguage, retry.TargetLanguage));
+        Assert.Equal(("English", "Chinese"), (back.SourceLanguage, back.TargetLanguage));
+        Assert.Same(request.Template, back.Template);
+    }
+
+    [Theory]
+    [InlineData("你好世界", null, "English", "Chinese")]
+    [InlineData("ありがとう", null, "Chinese", "Japanese")]
+    [InlineData("12345", null, "English", "Chinese")]
+    [InlineData("12345", null, "Chinese", "English")]
+    [InlineData("bonjour", "French", "Chinese", "French")]
+    public void Swapping_uses_the_named_or_displayed_source_instead_of_always_English(
+        string text, string? source, string target, string expected)
+    {
+        var swap = new TranslationRequest(text, target) { SourceLanguage = source }.SwapDirection();
+        Assert.Equal(target, swap.SourceLanguage);
+        Assert.Equal(expected, swap.TargetLanguage);
+        Assert.Equal(text, swap.Text);
     }
 
     [Fact]

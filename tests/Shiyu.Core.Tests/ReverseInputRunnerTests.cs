@@ -139,6 +139,72 @@ public class ReverseInputRunnerTests
         Assert.Equal("Hello", step.Paste);
     }
 
+    [Theory]
+    [InlineData("Translation: Friday\nNote: Do not deploy v2.1.")]
+    [InlineData("“Quote both parts.”")]
+    [InlineData("第一项\n注：第二项不可省略。")]
+    public async Task Free_translation_is_body_text_not_prompt_packaging(string translated)
+    {
+        var (session, run) = Running();
+        session.Enter();
+        var backend = new FreeEngineBackend(new ScriptedTranslator((_, _, _) => Task.FromResult(translated)),
+            ScriptedTranslator.Failing(), new FreeEngineHealth(TimeProvider.System), pieceDelay: () => TimeSpan.Zero);
+        var partials = new List<string>();
+        var outcome = await ReverseInputRunner.RunAsync(run, backend, (_, value) => partials.Add(value), CancellationToken.None);
+        var step = ReverseInputRunner.Deliver(session, outcome);
+        Assert.Equal(translated, partials[^1]);
+        Assert.Equal(translated, outcome.Text);
+        Assert.Equal(translated, step.Paste);
+    }
+
+    [Fact]
+    public async Task A_damaged_model_frame_cannot_commit_pending_Enter_even_when_done_follows()
+    {
+        var (session, run) = Running();
+        session.Enter();
+        const string partial = """{"choices":[{"delta":{"content":"Hel"}}]}""";
+        const string complete = """{"choices":[{"delta":{"content":"Hello"}}]}""";
+        var handler = new ScriptedHandler(call => call == 1
+            ? BackendTransport.Stream(partial, "{damaged", "[DONE]")
+            : BackendTransport.Stream(complete, "[DONE]"));
+        using var http = new HttpClient(handler);
+        using var backend = new OpenAiCompatibleBackend(BackendTransport.Configured(), http);
+        var failed = await ReverseInputRunner.RunAsync(run, backend, null, default);
+        Assert.Equal("Hel", failed.Text);
+        Assert.Null(ReverseInputRunner.Deliver(session, failed).Paste);
+        Assert.Equal(ReverseInputStatus.Failed, session.Status);
+        Assert.False(session.WantCommit);
+        Assert.Null(session.SettledOutput);
+        var retry = await ReverseInputRunner.RunAsync(session.Enter().Run!, backend, null, default);
+        Assert.Equal("Hello", ReverseInputRunner.Deliver(session, retry).Paste);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task A_short_fallback_cannot_commit_pending_Enter_and_a_complete_retry_keeps_the_note()
+    {
+        var clock = new TestClock(Start);
+        var session = new ReverseInputSession(clock);
+        session.Open(PromptTemplates.Standard);
+        session.TextChanged("周五\n注：不可部署。");
+        var run = session.Enter().Run!;
+        var handler = FreeEngineWeb.Routed((_, _, call) => call == 1
+            ? FreeEngineWeb.TencentTranslation("Friday")
+            : FreeEngineWeb.TencentTranslation("Friday", "Note: Do not deploy."));
+        using var client = new HttpClient(handler);
+        var backend = new FreeEngineBackend(ScriptedTranslator.Failing(), new TransmartTranslator(client),
+            new FreeEngineHealth(clock), pieceDelay: () => TimeSpan.Zero);
+        var failed = await ReverseInputRunner.RunAsync(run, backend, null, CancellationToken.None);
+        Assert.Null(ReverseInputRunner.Deliver(session, failed).Paste);
+        Assert.Equal(ReverseInputStatus.Failed, session.Status);
+        Assert.Null(session.SettledOutput);
+        Assert.False(session.WantCommit);
+        var retry = session.Enter().Run!;
+        var complete = await ReverseInputRunner.RunAsync(retry, backend, null, CancellationToken.None);
+        Assert.Equal("Friday\nNote: Do not deploy.", ReverseInputRunner.Deliver(session, complete).Paste);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
     [Fact]
     public async Task A_failed_run_is_delivered_as_failed()
     {
@@ -153,6 +219,25 @@ public class ReverseInputRunnerTests
 
         Assert.Equal(ReverseInputStatus.Failed, session.Status);
         Assert.IsType<TranslationFailedException>(session.Failure);
+    }
+
+    [Fact]
+    public async Task A_backend_timeout_clears_pending_enter_and_allows_a_fresh_retry()
+    {
+        var (session, run) = Running();
+        session.Enter();
+        var backend = new ScriptedBackend("partial") { ThrowAfterPieces = new TaskCanceledException() };
+        var outcome = await ReverseInputRunner.RunAsync(run, backend, null, CancellationToken.None);
+        var step = ReverseInputRunner.Deliver(session, outcome);
+
+        Assert.Equal(ReverseInputStatus.Failed, session.Status);
+        Assert.False(session.WantCommit);
+        Assert.False(session.Running);
+        Assert.Null(step.Paste);
+        Assert.Equal(TranslationErrorKind.Timeout, TranslationUserErrorMapper.Describe(outcome.Failure, outcome.Error).Kind);
+        var retry = session.Enter().Run;
+        Assert.NotNull(retry);
+        Assert.NotEqual(run.Seq, retry.Seq);
     }
 
     [Fact]

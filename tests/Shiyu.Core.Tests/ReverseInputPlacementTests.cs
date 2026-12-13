@@ -13,6 +13,21 @@ public class ReverseInputPlacementTests
     private const int Width = 520;
     private const int Gap = 20;
 
+    [Theory]
+    [InlineData(80, 1080, 80, false, 132, 52)]
+    [InlineData(80, 1080, 80, true, 236, 52)]
+    [InlineData(80, 1080, 106, true, 262, 52)]
+    [InlineData(400, 1080, 80, true, 400, 160)]
+    [InlineData(800, 300, 80, true, 284, 100)]
+    [InlineData(800, 232, 80, true, 216, 44)]
+    public void Keep_controls_and_a_scrollable_result_when_an_old_height_preference_is_too_short(
+        double preferred, double work, double fixedChrome, bool output, double maximum, double input)
+    {
+        var limits = ReverseInputPlacement.ComposeHeights(preferred, work, fixedChrome, output);
+        Assert.Equal(maximum, limits.Window);
+        Assert.Equal(input, limits.Input);
+    }
+
     [Fact]
     public void It_sits_below_the_caret_when_there_is_room()
     {

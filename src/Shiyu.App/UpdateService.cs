@@ -14,13 +14,13 @@ namespace Shiyu.App;
 /// </summary>
 internal sealed class UpdateService
 {
-    private readonly UpdateOrchestrator _orchestrator;
+    internal UpdateOrchestrator Orchestrator { get; }
     private readonly string _dataDirectory;
 
     public UpdateService(string dataDirectory, UpdateChannel? channel = null, HttpClient? http = null)
     {
         _dataDirectory = dataDirectory;
-        _orchestrator = new UpdateOrchestrator(
+        Orchestrator = new UpdateOrchestrator(
             http ?? HttpClients.Shared,
             dataDirectory,
             channel,
@@ -28,11 +28,12 @@ internal sealed class UpdateService
     }
 
     /// <summary>
-    /// 比较用的版本号：AssemblyVersion 的前三段。它存不下 -rc1 这类尾巴，
-    /// 恰好也是比较时想要的——0.9.0-rc1 在新老比较里就是 0.9.0。
+    /// 比较和展示共用带预发布尾巴的版本号：同号正式版必须能覆盖候选版。
     /// </summary>
-    public static UpdateVersion Current
-        => UpdateVersion.Parse(Assembly.GetEntryAssembly()?.GetName().Version?.ToString(3)) ?? new UpdateVersion();
+    public static UpdateVersion Current => UpdateVersion.Parse(CurrentDisplay) ?? AssemblyVersion;
+
+    private static UpdateVersion AssemblyVersion
+        => UpdateVersion.Parse(typeof(UpdateService).Assembly.GetName().Version?.ToString(3)) ?? new UpdateVersion();
 
     /// <summary>
     /// 给用户看的版本：InformationalVersion 带着 -rc1 尾巴（AssemblyVersion
@@ -43,11 +44,11 @@ internal sealed class UpdateService
     {
         get
         {
-            var informational = Assembly.GetEntryAssembly()
-                ?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            var informational = typeof(UpdateService).Assembly
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
                 ?.InformationalVersion;
             var text = informational?.Split('+')[0];
-            return text is { Length: > 0 } ? text : Current.Text;
+            return text is { Length: > 0 } ? text : AssemblyVersion.Text;
         }
     }
 
@@ -55,11 +56,7 @@ internal sealed class UpdateService
     private static readonly TimeSpan OldProcessTimeout = TimeSpan.FromSeconds(15);
 
     public Task<UpdateCheck> CheckAsync(CancellationToken cancel = default)
-        => _orchestrator.CheckAsync(cancel);
-
-    public Task<(bool Ok, string Error)> DownloadAsync(
-        ReleaseManifest release, IProgress<double>? progress, CancellationToken cancel)
-        => _orchestrator.DownloadAsync(release, progress, cancel);
+        => Orchestrator.CheckAsync(cancel);
 
     /// <summary>
     /// Starts the staged copy with the finalizer command and exits this
@@ -67,13 +64,13 @@ internal sealed class UpdateService
     /// the swap only happens once this process is gone, and only after a
     /// backup exists.
     /// </summary>
-    public void ApplyAndRestart()
+    public bool TryApplyAndRestart()
     {
         var stagedExe = Path.Combine(UpdateStaging.StagedDirectory(_dataDirectory), "Shiyu.App.exe");
         Trace($"apply: staged exists={File.Exists(stagedExe)}");
         if (!File.Exists(stagedExe))
         {
-            return;
+            return false;
         }
 
         // Trailing backslashes trimmed on purpose: BaseDirectory ends with
@@ -94,6 +91,7 @@ internal sealed class UpdateService
             using var finalizer = Process.Start(
                 new ProcessStartInfo(stagedExe, arguments) { UseShellExecute = false });
             Trace($"apply: finalizer pid={(finalizer is null ? "null" : finalizer.Id.ToString())}");
+            if (finalizer is null) return false;
         }
         catch (Exception failure)
         {
@@ -101,10 +99,11 @@ internal sealed class UpdateService
             // 从服务够到窗口——留给日志与托盘兜底去说。
             Log.Event(LogEvent.UpdateApplyFailed, failure, ("stage", 1));
             Trace("apply: start failed " + failure.Message);
-            return;
+            return false;
         }
 
         System.Windows.Application.Current.Shutdown();
+        return true;
     }
 
     private static void Trace(string line)
@@ -125,17 +124,18 @@ internal sealed class UpdateService
     /// <summary>
     /// The finalizer entry, run by the staged copy before any of the
     /// application starts: swap the install, restart the real application,
-    /// and never show a window. True when the arguments were a finalizer call
-    /// and the process should now exit.
+    /// and never show a window. Null means normal startup. Exit 0 only after
+    /// applying and launching, 1 for no swap, 2 for incomplete recovery and
+    /// 3 when installed successfully but the new process could not start.
     ///
     /// Arguments: <c>--finalize-update &lt;old pid&gt; &lt;install dir&gt; &lt;backup dir&gt; &lt;data dir&gt;</c>
     /// </summary>
-    public static bool TryRunFinalizer(string[] arguments)
+    public static int? TryRunFinalizer(string[] arguments)
     {
         if (arguments.Length != 5 || arguments[0] != "--finalize-update"
             || !int.TryParse(arguments[1], out var oldProcessId))
         {
-            return false;
+            return null;
         }
 
         var installDirectory = arguments[2];
@@ -152,37 +152,27 @@ internal sealed class UpdateService
 
         Trace($"finalize: outcome={outcome} staged={staged} install={installDirectory}");
 
-        if (outcome == ApplyOutcome.Applied)
+        if (outcome != ApplyOutcome.Applied)
+            return outcome == ApplyOutcome.RecoveryRequired ? 2 : 1;
+
+        try
         {
-            try
-            {
-                // Launched before the staging reset on purpose: the reset
-                // removes this process's own files, and everything after it
-                // must already be loaded. 打开即弃（O-43）。
-                using var restarted = Process.Start(new ProcessStartInfo(
-                    Path.Combine(installDirectory, "Shiyu.App.exe")) { UseShellExecute = true });
-            }
-            catch (Exception failure) when (
-                failure is System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                // expected: 新版本已装好，只是没能在这里代为启动——用户
-                // 手上仍有它可点。
-            }
-
-            try
-            {
-                // Everything except the staged directory this process runs
-                // from — that one is the relaunched application's first chore.
-                UpdateStaging.CleanAfterApply(dataRoot);
-            }
-            catch (Exception failure) when (
-                failure is IOException or UnauthorizedAccessException)
-            {
-                // expected: 暂存目录的残余是杂物，从来不是启动问题。
-            }
+            using var restarted = Process.Start(new ProcessStartInfo(
+                Path.Combine(installDirectory, "Shiyu.App.exe"))
+                { UseShellExecute = false, WorkingDirectory = installDirectory });
+            return restarted is null ? 3 : 0;
         }
-
-        return true;
+        catch (Exception failure) when (failure is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            Log.Event(LogEvent.UpdateApplyFailed, failure, ("stage", 4));
+            Trace($"finalize: launch failed {failure.GetType().Name}");
+            return 3;
+        }
+        finally
+        {
+            // Never delete the staged directory this process runs from.
+            UpdateStaging.CleanAfterApply(dataRoot);
+        }
     }
 
     private static bool WaitForExit(int processId, TimeSpan timeout)

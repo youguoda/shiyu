@@ -79,28 +79,30 @@ public sealed class BackupUi(
         var overwrite = AskImportMode(owner);
         if (overwrite is null)
         {
+            if (password.Bytes is not null) Array.Clear(password.Bytes);
             return;
         }
 
+        RunWithProgress(owner, "正在导入…",
+            report => BackupArchive.Import(dialog.FileName, store, imagesDirectory, overwrite.Value, password.Bytes, report),
+            outcome => ShowImportResult(owner, outcome, overwrite.Value));
+    }
 
-        RunWithProgress(owner, "正在导入…", report =>
-        {
-            var outcome = BackupArchive.Import(
-                dialog.FileName, store, imagesDirectory, overwrite.Value, password.Bytes, report);
-            return (outcome, overwrite.Value);
-        },
-        result =>
-        {
-            var (outcome, overwrite) = result;
-            var summary = overwrite
-                ? $"覆盖完成：导入 {outcome.Added} 条、{outcome.ImagesRestored} 张原图、{outcome.GroupsCreated} 个分组。"
-                : $"合并完成：新增 {outcome.Added} 条（{outcome.SkippedExisting} 条已有跳过），还原 {outcome.ImagesRestored} 张原图。";
+    // Only the settings write may be retried. Entries created while this
+    // dialog is open must never be subject to a second overwrite.
+    internal void ShowImportResult(Window owner, BackupImportResult outcome, bool overwrite)
+    {
+        var summary = overwrite
+            ? $"已导入 {outcome.Added} 条历史、{outcome.ImagesRestored} 张原图、{outcome.GroupsCreated} 个分组。"
+            : $"合并完成：新增 {outcome.Added} 条（{outcome.SkippedExisting} 条已有跳过），还原 {outcome.ImagesRestored} 张原图。";
 
-            if (outcome.SettingsJson is { } settings)
+        if (outcome.ImagesNotRestored > 0)
+            summary += $"\n有 {outcome.ImagesNotRestored} 张原图未能保存。请检查磁盘空间和图片目录权限，然后用同一备份「合并导入」补图。";
+
+        if (overwrite && outcome.SettingsJson is { } settings)
+        {
+            while (true)
             {
-                // Applied here, on the UI thread, after the import landed.
-                // The delegate answers null for applied, or the plain-words
-                // reason it kept the current settings instead.
                 string? refusal;
                 try
                 {
@@ -108,20 +110,26 @@ public sealed class BackupUi(
                 }
                 catch (Exception failure)
                 {
-                    // The import itself has landed; only the settings
-                    // stumbled, and the summary must not claim otherwise.
-                    Log.Event(LogEvent.BackupOperationFailed, failure, ("stage", 2));
-                    refusal = "条目已导入，但设置恢复没有完成。";
+                    // A subscriber can throw after saving. Do not promise a
+                    // rollback, retry automatically or log settings contents.
+                    Log.Event(LogEvent.BackupOperationFailed, ("stage", 2), ("code", failure.HResult));
+                    ContentDialog.Show(owner, "条目已导入，设置状态待确认",
+                        summary + "\n无法确认设置是否已生效，请在设置中核对。", new ContentDialogButton("知道了"));
+                    return;
                 }
-
-                if (refusal is { } because)
+                if (refusal is null)
                 {
-                    summary += "\n" + because;
+                    summary += "\n设置已恢复。";
+                    break;
                 }
+                if (ContentDialog.Show(owner, "条目已导入，设置未恢复",
+                    summary + "\n" + refusal + "\n解决问题后可以仅重试设置，不会再次覆盖历史。",
+                    new ContentDialogButton("保留当前设置", IsCancelFocus: true),
+                    new ContentDialogButton("仅重试设置", ContentDialogButtonStyle.Accent)) != 1) return;
             }
-
-            ContentDialog.Show(owner, "导入完成", summary, new ContentDialogButton("知道了"));
-        });
+        }
+        ContentDialog.Show(owner, outcome.ImagesNotRestored > 0 ? "条目已导入，部分原图未还原" : "导入完成",
+            summary, new ContentDialogButton("知道了"));
     }
 
     /// <summary>
@@ -134,7 +142,7 @@ public sealed class BackupUi(
         var answer = ContentDialog.Show(
             owner,
             "导入方式",
-            "合并：保留现有内容，只补进不重复的（按内容判断，不看时间）。\n覆盖：清空当前历史，换成备份里的内容（设置一并恢复）。",
+            "合并：保留现有内容和设置，只补进不重复的条目（按内容判断，不看时间）。\n覆盖：清空当前历史，换成备份里的内容。若备份包含设置，先检查再恢复，保留本机的数据位置和定期备份配置。",
             new ContentDialogButton("取消", ContentDialogButtonStyle.Standard, IsCancelFocus: true),
             new ContentDialogButton("合并导入"),
             new ContentDialogButton("覆盖导入", ContentDialogButtonStyle.Danger));
@@ -177,10 +185,10 @@ public sealed class BackupUi(
             Owner = owner,
             ResizeMode = ResizeMode.NoResize,
             ShowInTaskbar = false,
-            Background = (Brush)Application.Current.FindResource("Brush.Background"),
             FontFamily = (FontFamily)Application.Current.FindResource("Font.Ui"),
             FontSize = (double)Application.Current.FindResource("Type.Body"),
         };
+        window.SetResourceReference(Control.BackgroundProperty, "Brush.Background");
         window.SetResourceReference(TextElement.ForegroundProperty, "Brush.Text");
 
         var root = new StackPanel { Margin = new Thickness(14) };
@@ -213,10 +221,10 @@ public sealed class BackupUi(
         var hint = new TextBlock
         {
             Text = "两次输入不一致。",
-            Foreground = (Brush)Application.Current.FindResource("Brush.Danger"),
             Visibility = Visibility.Collapsed,
             Margin = new Thickness(0, 6, 0, 0),
         };
+        hint.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Danger");
         if (withConfirm)
         {
             root.Children.Add(hint);
@@ -320,46 +328,56 @@ public sealed class BackupUi(
             Owner = owner,
             ResizeMode = ResizeMode.NoResize,
             ShowInTaskbar = false,
-            Background = (Brush)Application.Current.FindResource("Brush.Background"),
             FontFamily = (FontFamily)Application.Current.FindResource("Font.Ui"),
             FontSize = (double)Application.Current.FindResource("Type.Body"),
         };
+        window.SetResourceReference(Control.BackgroundProperty, "Brush.Background");
         window.SetResourceReference(TextElement.ForegroundProperty, "Brush.Text");
 
         var root = new StackPanel { Margin = new Thickness(14) };
         var status = new TextBlock { Text = title, Margin = new Thickness(0, 0, 0, 8) };
         status.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
-        var bar = new ProgressBar { IsIndeterminate = true, Height = 6, Minimum = 0, Maximum = 100 };
         root.Children.Add(status);
-        root.Children.Add(bar);
+        root.Children.Add(BusyIndicator());
         window.Content = root;
 
         var progress = new Progress<string>(line => status.Text = line);
         window.Loaded += async (_, _) =>
         {
+            T result;
             try
             {
-                var result = await Task.Run(() => work(progress));
-                window.Close();
-                done(result);
+                result = await Task.Run(() => work(progress));
             }
             catch (BackupException failure)
             {
                 window.Close();
                 ContentDialog.Show(owner, "备份没有完成", failure.Message, new ContentDialogButton("知道了"));
+                return;
             }
             catch (Exception failure)
             {
-                // The import itself is transactional (O-03): whatever it
-                // wrote, it wrote all of it or none. This path is the none,
-                // so "nothing was touched" is the truth it says it is.
-                Log.Event(LogEvent.BackupOperationFailed, failure);
+                Log.Event(LogEvent.BackupOperationFailed, ("stage", 1), ("code", failure.HResult));
                 window.Close();
                 ContentDialog.Show(
-                    owner, "备份没有完成", "备份操作失败了，现有数据没有被动过。", new ContentDialogButton("知道了"));
+                    owner, "无法确认备份结果", "请保留备份文件，核对历史和原图后再决定是否重试。", new ContentDialogButton("知道了"));
+                return;
             }
+
+            // A failure showing the result cannot undo a completed operation.
+            window.Close();
+            done(result);
         };
 
         window.ShowDialog();
+    }
+
+    // 无进度百分比。关闭动画时保留步骤文字，不用静止的 0% 冒充进度。
+    internal static ProgressBar BusyIndicator()
+    {
+        var bar = new ProgressBar { Height = 6, Minimum = 0, Maximum = 100 };
+        bar.SetResourceReference(ProgressBar.IsIndeterminateProperty, "Motion.Allowed");
+        bar.SetResourceReference(UIElement.VisibilityProperty, "Motion.BusyVisibility");
+        return bar;
     }
 }

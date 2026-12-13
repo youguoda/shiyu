@@ -1,6 +1,7 @@
 #if DEBUG
 using System.Windows;
 using System.Windows.Input;
+using Shiyu.Core;
 using Shiyu.Windows;
 
 namespace Shiyu.App;
@@ -14,6 +15,10 @@ internal partial class PreviewWindow
         PinButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
 
     internal bool ProbePinned => Pinned;
+
+    internal bool ProbeBodyReleased => !IsVisible && _shown is null && CardId == 0
+        && FilesBody.Children.Count == 0 && _fileRows.Count == 0 && ImageHost.Source is null
+        && TextBody.Text.Length == 0 && EditHost.Text.Length == 0;
 
     internal bool ProbeMetaVisible => WhenText.IsVisible || KindText.IsVisible;
 
@@ -85,7 +90,19 @@ internal partial class PreviewWindow
 
     private readonly List<(double Resize, double Transform)> _zoomCosts = [];
 
-    partial void NoteZoomCost(double resizeMs, double transformMs) => _zoomCosts.Add((resizeMs, transformMs));
+    internal WheelTimeline? ProbeTimeline { get; set; }
+
+    partial void NoteResizeStart() => ProbeTimeline?.ResizeStarted();
+    partial void NoteResizeEnd(int width, int height) => ProbeTimeline?.ResizeFinished(width, height);
+
+    partial void NoteZoomCost(double resizeMs, double transformMs)
+    {
+        _zoomCosts.Add((resizeMs, transformMs));
+        // Only a committed layout counts. The pending target can already
+        // be clamped while the last resize or deferred shrink is outstanding.
+        if (ProbeTimeline is { } trace && _pendingWheel is null && _overflow >= 1
+            && NextWheelZoom(trace.Delta) is null) trace.ReachedEdge();
+    }
 
     /// <summary>缩放开销的读数：次数、改尺寸的平均/最大、换变换的最大（毫秒）。</summary>
     internal string ProbeZoomCosts()
@@ -103,6 +120,38 @@ internal partial class PreviewWindow
 
     /// <summary>框内还要放大的倍数（框停在上限之后才大于 1）。</summary>
     internal double ProbeOverflow => _overflow;
+
+    internal bool ProbeWheelIdle => _pendingWheel is null && _wheelFrame is not { IsEnabled: true } && _overflow >= 1;
+
+    internal async Task<string> ProbeDismissingImage()
+    {
+        // Run at the same point with or without Windows animations: the old
+        // card is already retired, but WPF still has a visible HWND.
+        var wheel = false;
+        var square = false;
+        Task? click = null;
+        void Ended()
+        {
+            if (!_takingDown || !IsVisible) return;
+            // Route through the registered WPF handler. Rejection must
+            // happen before the window asks for a pointer position.
+            ProbeWheel(120);
+            ProbeLocalWheel(ProbeBoxCenterOnScreen, 120);
+            wheel = !ProbeWheelIdle;
+            click = ProbeDoubleClickAsync(localInput: true);
+            square = _square;
+        }
+        TemporaryPreviewEnded += Ended;
+        try
+        {
+            TakeDown();
+            if (click is null) return "missing=True";
+            await click;
+            await ExpressionFlow.Wait(() => !IsVisible);
+            return $"wheel={wheel}|square={square}|released={ProbeBodyReleased && ProbeWheelIdle && !_square}";
+        }
+        finally { TemporaryPreviewEnded -= Ended; }
+    }
 
     internal bool ProbeSquare => _square;
 
@@ -148,10 +197,27 @@ internal partial class PreviewWindow
         get
         {
             var at = ScreenGeometry.CursorPosition();
-            var start = ImageHost.PointToScreen(new Point(0, 0));
-            var (width, height) = ProbeDisplayedPixels();
-            return FormattableString.Invariant($"{(at.X - start.X) / width * _natural.Width:F3};{(at.Y - start.Y) / height * _natural.Height:F3}");
+            return ProbeLocalAt(new Point(at.X, at.Y));
         }
+    }
+
+    internal string ProbeLocalAt(Point at)
+    {
+        var start = ImageHost.PointToScreen(new Point(0, 0));
+        var (width, height) = ProbeDisplayedPixels();
+        return FormattableString.Invariant($"{(at.X - start.X) / width * _natural.Width:F3};{(at.Y - start.Y) / height * _natural.Height:F3}");
+    }
+
+    // A private screen point, never a system cursor move or capture.
+    internal void ProbeLocalWheel(Point at, int delta)
+    {
+        if (NextWheelZoom(delta) is { } zoom)
+            QueueWheel(zoom, _square ? null : ImageHost.PointFromScreen(at));
+    }
+
+    internal void ProbeLocalPan(double dx, double dy)
+    {
+        if (_overflow > 1.001) PanImage(new Vector(dx, dy));
     }
 
     internal void ProbeWheel(int delta)
@@ -219,14 +285,17 @@ internal partial class PreviewWindow
     /// 双击动作只看系统提供的 ClickCount，不依赖真实光标位置。每次按下都要配对抬起，
     /// 否则遗留的捕获会影响下一行的拖动。
     /// </summary>
-    internal async Task ProbeDoubleClickAsync()
+    internal async Task ProbeDoubleClickAsync(bool localInput = false)
     {
-        this.RaiseEvent(new MouseButtonEventArgs(
-            InputManager.Current.PrimaryMouseDevice, Environment.TickCount, MouseButton.Left)
+        if (!localInput)
         {
-            RoutedEvent = UIElement.MouseLeftButtonDownEvent,
-        });
-        await ProbeReleaseAsync();
+            this.RaiseEvent(new MouseButtonEventArgs(
+                InputManager.Current.PrimaryMouseDevice, Environment.TickCount, MouseButton.Left)
+            {
+                RoutedEvent = UIElement.MouseLeftButtonDownEvent,
+            });
+            await ProbeReleaseAsync();
+        }
         var second = new MouseButtonEventArgs(
             InputManager.Current.PrimaryMouseDevice, Environment.TickCount, MouseButton.Left)
         {
@@ -276,7 +345,7 @@ internal partial class PreviewWindow
 
     internal bool ProbeCursorToScreen(double x, double y)
     {
-        var success = SetCursorPos((int)Math.Round(x), (int)Math.Round(y));
+        var success = BarWindow.SetCursorPos((int)Math.Round(x), (int)Math.Round(y));
         ProbeCursorError = success ? 0 : System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
         return success;
     }
@@ -297,7 +366,39 @@ internal partial class PreviewWindow
         await Task.Delay(30);
     }
 
-    [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
-    private static extern bool SetCursorPos(int x, int y);
+    internal void ProbeLocalMove()
+    {
+        var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        if (!WindowRects.TryGet(handle, out var before)) throw new InvalidOperationException();
+        var work = _monitor.Work;
+        var dx = before.Right + 60 <= work.Right ? 60 : -60;
+        var dy = before.Bottom + 40 <= work.Bottom ? 40 : -40;
+        var target = _monitor.Clamp(new(before.Left + dx, before.Top + dy), before.Width, before.Height);
+        TransientWindow.MoveTo(handle, target, _band);
+        FinishWorkbenchDrag(true);
+    }
+
+    // Move only the isolated preview. Test points are fractions of the
+    // image as laid out by WPF, never the desktop pointer.
+    internal Point ProbeCornerAnchor(bool bottomRight)
+    {
+        var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        if (!WindowRects.TryGet(handle, out var bounds)) throw new InvalidOperationException();
+        var work = _monitor.Work;
+        var target = bottomRight
+            ? new ScreenPoint(work.Right - bounds.Width, work.Bottom - bounds.Height)
+            : new ScreenPoint(work.Left, work.Top);
+        TransientWindow.MoveTo(handle, target, _band);
+        var fraction = bottomRight ? 0.35 : 0.65;
+        return ImageHost.PointToScreen(new Point(ImageHost.ActualWidth * fraction, ImageHost.ActualHeight * fraction));
+    }
+
+    internal bool ProbeInsideWorkArea()
+    {
+        var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
+        var work = _monitor.Work;
+        return WindowRects.TryGet(handle, out var bounds) && bounds.Left >= work.Left && bounds.Top >= work.Top
+            && bounds.Right <= work.Right && bounds.Bottom <= work.Bottom;
+    }
 }
 #endif

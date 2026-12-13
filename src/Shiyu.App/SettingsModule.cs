@@ -33,21 +33,27 @@ internal sealed class SettingsModule
 
         _window = new SettingsWindow(
             shell.SettingsStore,
-            new BackupUi(
-                shell.Store,
-                AppPaths.ImageDirectory,
-                includeKey => shell.Settings.ToBackupJson(includeKey),
-                RestoreSettingsFromBackup),
+            Backups(),
 
-            // 关于页的「检查更新」（§5.1）：与托盘菜单同一个手动入口；
-            // 「重新运行引导」的试一试信号经壳进来（票 25）。
+            // 关于页的「检查更新」与托盘菜单使用同一个手动入口。
             _ => shell.ShowUpdateWindow?.Invoke())
         {
             Shell = shell,
         };
+        _window.FollowRecording(shell.Recording);
         _window.Closed += (_, _) => _window = null;
         _window.Show();
         BringToFront(_window);
+    }
+
+    internal BackupUi Backups()
+    {
+        var shell = _shell!;
+        return new BackupUi(
+            shell.Store,
+            AppPaths.ImageDirectory,
+            includeKey => shell.Settings.ToBackupJson(includeKey),
+            RestoreSettingsFromBackup);
 
         /// <summary>
         /// A backup's settings land the way every write does: through the
@@ -65,7 +71,7 @@ internal sealed class SettingsModule
         {
             if (!AppSettings.TryParse(json, out var restored))
             {
-                return "条目已导入，但备份里的设置无法识别，已保留当前设置。";
+                return "备份里的设置无法识别，已保留当前设置。";
             }
 
             // A backup made without the key (the default, ADR-0011) must not
@@ -73,18 +79,16 @@ internal sealed class SettingsModule
             // history, not to log out of their translation service. The key
             // stays together with its origin (票 29): the backup may point at
             // another service, and then the old key simply goes unused.
-            restored = restored.KeepingKeyOf(_shell!.Settings).KeepingAutoBackupOf(_shell!.Settings);
-
+            var before = shell.Settings;
             try
             {
-                _shell!.SettingsStore.Update(_ => restored, AppPaths.SettingsFile);
+                shell.SettingsStore.Update(restored.ForRestoreOn, AppPaths.SettingsFile);
             }
-            catch (SettingsSaveException)
+            // Changed observers can save other settings after our commit.
+            // Only the unchanged snapshot makes this a safe retry.
+            catch (SettingsSaveException failure) when (ReferenceEquals(before, shell.Settings))
             {
-                // The store refused the change: memory and disk still hold the
-                // pre-import settings, so that is exactly what the
-                // summary should claim.
-                return "条目已导入，但设置没能写入磁盘，已保留当前设置。";
+                return "已保留当前设置。" + failure.Message;
             }
 
             return null;
@@ -155,6 +159,10 @@ internal sealed class SettingsModule
     /// <summary>探针命令 settings-more 的入口（评审 2026-10-16 F-15，见 SettingsWindow.ProbeMore）。</summary>
     internal async void ProbeMore()
     {
+        _shell!.TryUpdateSettings(s => s with
+        {
+            ExclusionRules = [new StoredExclusionRule(ExclusionRuleKind.ContentPattern, "^fixture-")],
+        });
         Show();
         for (var waited = 0; waited < 50 && _window is not { IsLoaded: true }; waited++)
         {

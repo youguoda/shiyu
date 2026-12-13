@@ -22,11 +22,8 @@
       caret, topmost, dragged by its background, resized by the grip; it
       stays after a paste only while pinned (用户需求 2026-10-10).
 
-      Structure follows the issue 02 spike: pinned cards live in their own
-      non-virtualized list STACKED above the scrolling region - visually
-      identical to overlaying them, without any scroll synchronization - and
-      the main list virtualizes with recycling so ten thousand entries scroll
-      on a handful of containers.
+      Two independent virtualized lists, pinned first. Both receive a finite
+      viewport even when a full page of pins precedes the newest normal row.
 
       Key-hint badges (ticket 14) sit inside the visuals they explain: hold
       Ctrl and every actionable icon swaps in place for the key that drives
@@ -260,7 +257,7 @@
         <!--
           Rows are plain; the card visuals live in the item template.
           栅格对称（§6.1）：主列表右侧有 6 DIP 滚动槽，行右距 2，视觉两侧
-          都是 8；置顶列表永不滚动，行距两侧 8。
+          都是 8；置顶列表在内容放不下时才显示自己的滚动条。
         -->
         <Style TargetType="{x:Type local:BarCardContainer}">
             <Setter Property="Background" Value="Transparent"/>
@@ -280,6 +277,101 @@
                BasedOn="{StaticResource {x:Type local:BarCardContainer}}">
             <Setter Property="Margin" Value="8,4"/>
         </Style>
+
+        <!-- Only instantiate the current kind's body. Collapsing the other two
+             still creates their bindings, image controls and file lists. -->
+        <DataTemplate x:Key="TextCardBody">
+            <DockPanel>
+                <Border DockPanel.Dock="Left" Width="44" Height="22" Margin="0,2,8,2"
+                        CornerRadius="{DynamicResource Radius.Thumb}"
+                        BorderBrush="{DynamicResource Brush.Border}" BorderThickness="1"
+                        Background="{Binding SwatchBrush}" Visibility="{Binding SwatchVisibility}"
+                        VerticalAlignment="Center"/>
+                <local:EntryBodyText x:Name="TextBody" Text="{Binding Face}"
+                    TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                    MaxHeight="{Binding TextMaxHeight}" FontSize="{DynamicResource Type.Content}"
+                    LineHeight="{DynamicResource Line.Content}" LineStackingStrategy="BlockLineHeight"
+                    Foreground="{DynamicResource Brush.Text}"/>
+            </DockPanel>
+        </DataTemplate>
+
+        <DataTemplate x:Key="ImageCardBody">
+            <!-- Padding keeps high-quality scaling from sampling a dark edge. -->
+            <Border x:Name="ImageBody" Height="{Binding ImageHeight}" ClipToBounds="True" Padding="1"
+                    CornerRadius="{DynamicResource Radius.Control}" Background="{DynamicResource Brush.SurfaceSubtle}">
+                <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+            </Border>
+        </DataTemplate>
+
+        <DataTemplate x:Key="FilesCardBody">
+            <StackPanel x:Name="FilesBody">
+                <Border Height="{Binding ImageHeight}" ClipToBounds="True" Padding="1"
+                        CornerRadius="{DynamicResource Radius.Control}" Background="{DynamicResource Brush.SurfaceSubtle}"
+                        Visibility="{Binding FilePreviewVisibility}" Margin="0,0,0,4">
+                    <Image Source="{Binding FilePreviewSource}" Stretch="UniformToFill"
+                           RenderOptions.BitmapScalingMode="HighQuality"/>
+                </Border>
+                <ItemsControl ItemsSource="{Binding FileRows}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <!-- Reserve room for the missing-path label before trimming the name. -->
+                            <DockPanel Margin="0,1" UseLayoutRounding="True">
+                                <Image Source="{Binding Icon}" Width="16" Height="16" Margin="0,0,6,0"
+                                       VerticalAlignment="Center" RenderOptions.BitmapScalingMode="HighQuality"
+                                       SnapsToDevicePixels="True"/>
+                                <TextBlock x:Name="RowDead" DockPanel.Dock="Right" Text="（路径不存在）"
+                                           FontSize="{DynamicResource Type.Caption}" Foreground="{DynamicResource Brush.Danger}"
+                                           Margin="6,0,0,0" VerticalAlignment="Center" Visibility="{Binding DeadVisibility}"/>
+                                <TextBlock x:Name="RowName" Text="{Binding Name}" FontSize="{DynamicResource Type.Body}"
+                                           Foreground="{DynamicResource Brush.Text}" TextTrimming="CharacterEllipsis"/>
+                            </DockPanel>
+                            <DataTemplate.Triggers>
+                                <DataTrigger Binding="{Binding Dead}" Value="True">
+                                    <Setter TargetName="RowName" Property="TextDecorations" Value="Strikethrough"/>
+                                    <Setter TargetName="RowName" Property="Foreground" Value="{DynamicResource Brush.TextTertiary}"/>
+                                </DataTrigger>
+                            </DataTemplate.Triggers>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+                <TextBlock FontSize="{DynamicResource Type.Caption}" Foreground="{DynamicResource Brush.TextTertiary}"
+                           Margin="0,2,0,0" Text="{Binding FileTail}"/>
+            </StackPanel>
+        </DataTemplate>
+
+        <!-- Only attach this template when there is a mark to show. A nested
+             presenter without an explicit template can inherit CardTemplate. -->
+        <ControlTemplate x:Key="CardMarks" TargetType="Control">
+            <Border Background="{DynamicResource Brush.Surface}" Padding="8,0,0,0">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="&#xE72E;" FontFamily="{DynamicResource Font.Icon}"
+                               FontSize="{DynamicResource Size.IconXs}"
+                               Foreground="{DynamicResource Brush.TextTertiary}"
+                               ToolTip="受删除保护：先取消收藏或置顶，或在设置中调整保护"
+                               Visibility="{Binding ProtectionVisibility}"/>
+                    <TextBlock Text="译" FontSize="{DynamicResource Type.Caption}"
+                               Foreground="{DynamicResource Brush.Accent}"
+                               ToolTip="拾语生成的译文，已关联原文条目"
+                               Visibility="{Binding TranslationVisibility}"/>
+                    <TextBlock Text="文" FontSize="{DynamicResource Type.Caption}"
+                               Foreground="{DynamicResource Brush.TextSecondary}"
+                               ToolTip="已认出图中的文字，可以直接搜索"
+                               Visibility="{Binding OcrBadgeVisibility}"/>
+                    <TextBlock Text="{Binding GroupBadge}" FontSize="{DynamicResource Type.Caption}"
+                               Foreground="{DynamicResource Brush.TextTertiary}"
+                               Margin="4,0,0,0"
+                               Visibility="{Binding GroupBadgeVisibility}"/>
+                    <TextBlock Text="&#xE735;" FontFamily="{DynamicResource Font.Icon}"
+                               FontSize="{DynamicResource Size.IconXs}"
+                               Foreground="{DynamicResource Brush.Accent}"
+                               Visibility="{Binding FavoriteVisibility}"/>
+                    <TextBlock Text="已置顶" FontSize="{DynamicResource Type.Caption}"
+                               Foreground="{DynamicResource Brush.TextTertiary}"
+                               Margin="6,0,0,0"
+                               Visibility="{Binding PinnedVisibility}"/>
+                </StackPanel>
+            </Border>
+        </ControlTemplate>
 
         <DataTemplate x:Key="CardTemplate" DataType="{x:Type local:BarCard}">
             <!--
@@ -340,6 +432,11 @@
                                            Foreground="{DynamicResource Brush.TextSecondary}"
                                            VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
+                            <local:SearchHintText Hits="{Binding SearchHits}" Fallback="{Binding ExpressionPreview}"
+                                                  Visibility="{Binding SearchVisibility}"
+                                                  Margin="4,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"
+                                                  FontSize="{DynamicResource Type.Caption}" TextTrimming="CharacterEllipsis"
+                                                  Foreground="{DynamicResource Brush.TextSecondary}"/>
                         </DockPanel>
                         <!-- 按住 Ctrl 时的数字键帽：浮在这一行的最左端，正好盖住图标那一格；图标关掉、
                              那一格收起时，照样浮在行首。浮层不占布局，显隐时什么都不挪。 -->
@@ -357,81 +454,8 @@
                          两次留下"空壳"实录（清内容不关框/禁用不关已开框）；
                          拖放教学迁至预览面板尾行（PreviewWindow.TeachText），
                          bar.card-tooltips 开关随之改控那一行。 -->
-                    <DockPanel Grid.Row="1">
-                        <Border DockPanel.Dock="Left" Width="44" Height="22" Margin="0,2,8,2"
-                                CornerRadius="{DynamicResource Radius.Thumb}"
-                                BorderBrush="{DynamicResource Brush.Border}" BorderThickness="1"
-                                Background="{Binding SwatchBrush}" Visibility="{Binding SwatchVisibility}"
-                                VerticalAlignment="Center"/>
-                        <local:EntryBodyText x:Name="TextBody" Text="{Binding Face}"
-                                   TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
-                                   MaxHeight="{Binding TextMaxHeight}"
-                                   FontSize="{DynamicResource Type.Content}"
-                                   LineHeight="{DynamicResource Line.Content}"
-                                   LineStackingStrategy="BlockLineHeight"
-                                   Foreground="{DynamicResource Brush.Text}"/>
-                        <!-- Padding=1：图贴满时高质量缩放在底缘会采样出一条 1px
-                             暗线（视觉走查 2026-10-03），一 DIP 缓冲隔开采样边。 -->
-                        <Border x:Name="ImageBody" Height="{Binding ImageHeight}"
-                                ClipToBounds="True" Padding="1"
-                                CornerRadius="{DynamicResource Radius.Control}"
-                                Background="{DynamicResource Brush.SurfaceSubtle}"
-                                Visibility="{Binding ImageVisibility}">
-                            <Image Source="{Binding Thumbnail}" Stretch="UniformToFill"
-                                   RenderOptions.BitmapScalingMode="HighQuality"/>
-                        </Border>
-                        <!-- Files: type icon per row, dead paths struck through
-                             and faded — a path that is gone says so in the
-                             list, not after a paste that produced nothing.
-                             A copy made only of pictures previews as one. -->
-                        <StackPanel x:Name="FilesBody" Visibility="{Binding FilesVisibility}">
-                            <Border Height="{Binding ImageHeight}"
-                                    ClipToBounds="True" Padding="1"
-                                    CornerRadius="{DynamicResource Radius.Control}"
-                                    Background="{DynamicResource Brush.SurfaceSubtle}"
-                                    Visibility="{Binding FilePreviewVisibility}"
-                                    Margin="0,0,0,4">
-                                <Image Source="{Binding FilePreviewSource}" Stretch="UniformToFill"
-                                       RenderOptions.BitmapScalingMode="HighQuality"/>
-                            </Border>
-                            <ItemsControl ItemsSource="{Binding FileRows}">
-                                <ItemsControl.ItemTemplate>
-                                    <DataTemplate>
-                                        <!-- DockPanel 而非水平 StackPanel（视觉走查 2026-10-01）：
-                                             StackPanel 里省略号拿不到宽，长文件名把"路径不存在"
-                                             推出卡片右缘。文件名占剩余宽，失效标记钉在右端。 -->
-                                        <DockPanel Margin="0,1" UseLayoutRounding="True">
-                                            <Image Source="{Binding Icon}" Width="16" Height="16"
-                                                   Margin="0,0,6,0" VerticalAlignment="Center"
-                                                   RenderOptions.BitmapScalingMode="HighQuality"
-                                                   SnapsToDevicePixels="True"/>
-                                            <TextBlock x:Name="RowDead" DockPanel.Dock="Right" Text="（路径不存在）"
-                                                       FontSize="{DynamicResource Type.Caption}"
-                                                       Foreground="{DynamicResource Brush.Danger}"
-                                                       Margin="6,0,0,0" VerticalAlignment="Center"
-                                                       Visibility="{Binding DeadVisibility}"/>
-                                            <TextBlock x:Name="RowName" Text="{Binding Name}"
-                                                       FontSize="{DynamicResource Type.Body}"
-                                                       Foreground="{DynamicResource Brush.Text}"
-                                                       TextTrimming="CharacterEllipsis"/>
-                                        </DockPanel>
-                                        <DataTemplate.Triggers>
-                                            <DataTrigger Binding="{Binding Dead}" Value="True">
-                                                <Setter TargetName="RowName" Property="TextDecorations"
-                                                        Value="Strikethrough"/>
-                                                <!-- 已失效的路径用次级色表达，不乘透明度（票 18/R6） -->
-                                                <Setter TargetName="RowName" Property="Foreground"
-                                                        Value="{DynamicResource Brush.TextTertiary}"/>
-                                            </DataTrigger>
-                                        </DataTemplate.Triggers>
-                                    </DataTemplate>
-                                </ItemsControl.ItemTemplate>
-                            </ItemsControl>
-                            <TextBlock FontSize="{DynamicResource Type.Caption}"
-                                       Foreground="{DynamicResource Brush.TextTertiary}"
-                                       Margin="0,2,0,0" Text="{Binding FileTail}"/>
-                        </StackPanel>
-                    </DockPanel>
+                    <ContentPresenter x:Name="Body" Grid.Row="1" Content="{Binding}"
+                                      ContentTemplate="{StaticResource TextCardBody}"/>
 
                     <!-- Watermarks: quiet, bottom-right, never in the way.
                          The star is a favourite; it never moves the card.
@@ -442,40 +466,10 @@
                          垫一块卡面色（2026-10-09）：内容字号调大后，正文最后一行常常一直
                          写到右缘、压在水印底下；垫块遮住字尾、左边留 8 DIP，水印始终读得清。
                          悬停/按下的状态层是兄弟层，盖在整张卡上，垫块随卡面一起变色。
-                         没有水印时 StackPanel 宽高为零，垫块也就不在了。 -->
-                    <Border Grid.Row="1" HorizontalAlignment="Right" VerticalAlignment="Bottom"
-                            Background="{DynamicResource Brush.Surface}" Padding="8,0,0,0">
-                    <StackPanel Orientation="Horizontal">
-                        <TextBlock Text="&#xE72E;" FontFamily="{DynamicResource Font.Icon}"
-                                   FontSize="{DynamicResource Size.IconXs}"
-                                   Foreground="{DynamicResource Brush.TextTertiary}"
-                                   ToolTip="受删除保护：先取消收藏或置顶，或在设置中调整保护"
-                                   Visibility="{Binding ProtectionVisibility}"/>
-                        <TextBlock Text="译" FontSize="{DynamicResource Type.Caption}"
-                                   Foreground="{DynamicResource Brush.Accent}"
-                                   ToolTip="拾语生成的译文，已关联原文条目"
-                                   Visibility="{Binding TranslationVisibility}"/>
-                        <!-- 图里的字（评审 2026-10-16 F-07）：认出过文字的截图，水印条上多一枚「文」；
-                             搜其中的词能搜到这张图。 -->
-                        <TextBlock Text="文" FontSize="{DynamicResource Type.Caption}"
-                                   Foreground="{DynamicResource Brush.TextSecondary}"
-                                   ToolTip="已认出图中的文字，可以直接搜索"
-                                   Visibility="{Binding OcrBadgeVisibility}"/>
-                        <TextBlock Text="{Binding GroupBadge}" FontSize="{DynamicResource Type.Caption}"
-                                   Foreground="{DynamicResource Brush.TextTertiary}"
-                                   Margin="4,0,0,0"
-                                   Visibility="{Binding GroupBadgeVisibility}"/>
-                        <!-- E735：与收藏动作同一字形（§4.6 字符换字形）。 -->
-                        <TextBlock Text="&#xE735;" FontFamily="{DynamicResource Font.Icon}"
-                                   FontSize="{DynamicResource Size.IconXs}"
-                                   Foreground="{DynamicResource Brush.Accent}"
-                                   Visibility="{Binding FavoriteVisibility}"/>
-                        <TextBlock Text="已置顶" FontSize="{DynamicResource Type.Caption}"
-                                   Foreground="{DynamicResource Brush.TextTertiary}"
-                                   Margin="6,0,0,0"
-                                   Visibility="{Binding PinnedVisibility}"/>
-                    </StackPanel>
-                    </Border>
+                         没有水印时连模板和里面的六个绑定都不创建。 -->
+                    <Control x:Name="Marks" Grid.Row="1" Template="{x:Null}"
+                             Focusable="False" IsTabStop="False"
+                             HorizontalAlignment="Right" VerticalAlignment="Bottom"/>
                 </Grid>
             </local:CardSurface>
 
@@ -492,17 +486,14 @@
                     Visibility="Collapsed" IsHitTestVisible="False"/>
             </Grid>
             <DataTemplate.Triggers>
-                <DataTrigger Binding="{Binding Kind}" Value="Image">
-                    <Setter TargetName="TextBody" Property="Visibility" Value="Collapsed"/>
-                    <Setter TargetName="FilesBody" Property="Visibility" Value="Collapsed"/>
+                <DataTrigger Binding="{Binding WatermarkVisibility}" Value="Visible">
+                    <Setter TargetName="Marks" Property="Template" Value="{StaticResource CardMarks}"/>
                 </DataTrigger>
-                <DataTrigger Binding="{Binding Kind}" Value="Text">
-                    <Setter TargetName="ImageBody" Property="Visibility" Value="Collapsed"/>
-                    <Setter TargetName="FilesBody" Property="Visibility" Value="Collapsed"/>
+                <DataTrigger Binding="{Binding Kind}" Value="Image">
+                    <Setter TargetName="Body" Property="ContentTemplate" Value="{StaticResource ImageCardBody}"/>
                 </DataTrigger>
                 <DataTrigger Binding="{Binding Kind}" Value="Files">
-                    <Setter TargetName="TextBody" Property="Visibility" Value="Collapsed"/>
-                    <Setter TargetName="ImageBody" Property="Visibility" Value="Collapsed"/>
+                    <Setter TargetName="Body" Property="ContentTemplate" Value="{StaticResource FilesCardBody}"/>
                 </DataTrigger>
                 <!-- hover 5% / pressed 9%（StateHover/StatePressed 令牌即此配比）。 -->
                 <DataTrigger Binding="{Binding IsMouseOver, ElementName=Card}" Value="True">
@@ -566,7 +557,7 @@
                          Click 机制被接管。 -->
                     <Button x:Name="BrandButton" Grid.Column="0" Padding="0" Margin="0,0,8,0"
                             Style="{DynamicResource IconButton}" Cursor="SizeAll"
-                            PreviewMouseLeftButtonDown="OnBrandPressed"
+                            PreviewMouseLeftButtonDown="OnBrandPressed" Click="OnBrandClicked"
                             AutomationProperties.Name="拖动窄条 / 打开历史"
                             ToolTip="按住拖动窄条；单击打开历史（全部记录，筛选与整理）">
                         <Border Width="24" Height="24"
@@ -577,6 +568,8 @@
                     </Button>
                     <Grid Grid.Column="1" Margin="0,0,8,0">
                         <TextBox x:Name="SearchBox" Style="{DynamicResource SearchBox}"
+                                 AutomationProperties.Name="搜索剪贴板历史"
+                                 AutomationProperties.HelpText="Ctrl+F 搜数字，F6 切换操作区"
                                  local:InputProps.Placeholder="搜索…"
                                  local:InputProps.RightGutter="28"
                                  PreviewMouseLeftButtonDown="OnSearchPressed"
@@ -685,7 +678,7 @@
                                 </Grid>
                             </ToggleButton>
                         </StackPanel>
-                        <Border Width="1" Height="16" Margin="8,8" Background="{DynamicResource Brush.Divider}"/>
+                        <Border Width="1" Height="16" Margin="3,8" Background="{DynamicResource Brush.Divider}"/>
                         <Grid x:Name="FavoriteHost">
                             <ToggleButton x:Name="FavoriteOnly" Style="{StaticResource StarToggleStyle}"
                                           Checked="OnFilterChanged" Unchecked="OnFilterChanged"
@@ -696,24 +689,26 @@
                                             VerticalAlignment="Center" Visibility="Collapsed"
                                             IsHitTestVisible="False"/>
                         </Grid>
-                        <Border Width="1" Height="16" Margin="8,8" Background="{DynamicResource Brush.Divider}"/>
+                        <Border Width="1" Height="16" Margin="3,8" Background="{DynamicResource Brush.Divider}"/>
+                    </StackPanel>
                         <!-- 标签 ghost 下拉（U-04）：替换 Aero2 ComboBox；Tab 循环照旧。
                              按住 Ctrl 时内容整组折起、只留键帽（视觉走查 2026-10-03：
                              帽盖在图标+箭头的复合脚印上会从两侧露出碎片——类型片
                              是"帽替字形"，这里同样让帽替整个内容）。 -->
-                        <Grid MaxWidth="112">
+                        <Grid Grid.Column="1" MaxWidth="112" HorizontalAlignment="Left">
                             <Button x:Name="TagFilter" Style="{StaticResource GhostDropdown}"
-                                    MinWidth="48" Click="OnTagFilterClicked"
+                                    MinWidth="32" Padding="4,0" Click="OnTagFilterClicked"
+                                    AutomationProperties.Name="标签筛选"
                                     ToolTip="标签筛选">
-                                <StackPanel x:Name="TagContent" Orientation="Horizontal">
-                                    <TextBlock Text="&#xE8EC;" FontFamily="{DynamicResource Font.Icon}"
+                                <DockPanel x:Name="TagContent">
+                                    <TextBlock DockPanel.Dock="Left" Text="&#xE8EC;" FontFamily="{DynamicResource Font.Icon}"
+                                               FontSize="{DynamicResource Size.IconS}" VerticalAlignment="Center"/>
+                                    <TextBlock DockPanel.Dock="Right" Text="&#xE70D;" FontFamily="{DynamicResource Font.Icon}"
                                                FontSize="{DynamicResource Size.IconS}" VerticalAlignment="Center"/>
                                     <TextBlock x:Name="TagName" Text="" MaxWidth="56"
                                                TextTrimming="CharacterEllipsis" Margin="6,0,4,0"
                                                VerticalAlignment="Center"/>
-                                    <TextBlock Text="&#xE70D;" FontFamily="{DynamicResource Font.Icon}"
-                                               FontSize="{DynamicResource Size.IconS}" VerticalAlignment="Center"/>
-                                </StackPanel>
+                                </DockPanel>
                             </Button>
                             <!-- Tab: cycle the tag filter. -->
                             <ContentControl x:Name="TagKeyBadge" Style="{DynamicResource KeyCap}"
@@ -721,19 +716,18 @@
                                             VerticalAlignment="Center" Visibility="Collapsed"
                                             IsHitTestVisible="False"/>
                         </Grid>
-                    </StackPanel>
                     <StackPanel Orientation="Horizontal" Grid.Column="2">
                         <Button x:Name="SubtypeButton"
                                 Style="{DynamicResource IconButton}" Click="OnSubtypeButtonClicked"
                                 AutomationProperties.Name="子类型筛选"
-                                ToolTip="按子类型筛选：链接 / 邮箱 / 颜色 / 路径">
+                                ToolTip="按子类型筛选：链接 / 邮箱 / 颜色 / 路径 / 双语表达 / 术语">
                             <TextBlock Text="&#xE71C;" FontFamily="{DynamicResource Font.Icon}"
                                        FontSize="{DynamicResource Size.IconS}"/>
                         </Button>
                         <!-- ✕ 只在有筛选时出现（§6.1）。 -->
                         <Button x:Name="ClearFilters" Visibility="Collapsed"
                                 Style="{DynamicResource IconButton}" Click="OnClearFilters"
-                                ToolTip="清除全部筛选">
+                                ToolTip="清除全部筛选" AutomationProperties.Name="清除全部筛选">
                             <TextBlock Text="&#xE711;" FontFamily="{DynamicResource Font.Icon}"
                                        FontSize="{DynamicResource Size.IconS}"/>
                         </Button>
@@ -747,6 +741,9 @@
           shows only its pile), the tag combo above is a label that stacks on
           top of whatever else is asked.
         -->
+        <TextBlock x:Name="RecordingNotice" DockPanel.Dock="Top" Visibility="Collapsed"
+                   FontSize="{DynamicResource Type.Caption}" Foreground="{DynamicResource Brush.TextSecondary}"
+                   TextWrapping="Wrap" Margin="12,0,12,5"/>
         <Border x:Name="GroupHostBorder" DockPanel.Dock="Top" Padding="8,0,8,6"
                 Visibility="Collapsed">
             <ScrollViewer x:Name="GroupHost" HorizontalScrollBarVisibility="Hidden"
@@ -757,6 +754,7 @@
                                   Style="{DynamicResource KindTab}"
                                   Click="OnGroupChipClicked" ToolTip="不看特定分组"/>
                     <ToggleButton x:Name="GroupOverflow" Content="⋯" Width="26"
+                                  AutomationProperties.Name="收起的分组"
                                   Style="{DynamicResource KindTab}"
                                   Click="OnGroupOverflowClicked" ToolTip="收起的分组"
                                   Visibility="Collapsed"/>
@@ -774,25 +772,6 @@
                     </Button>
                 </StackPanel>
             </ScrollViewer>
-        </Border>
-
-        <Border x:Name="PinnedHost" DockPanel.Dock="Top" Padding="8,6,8,0"
-                Visibility="Collapsed">
-            <StackPanel>
-                <TextBlock Text="置顶" FontSize="{DynamicResource Type.Caption}"
-                           Foreground="{DynamicResource Brush.TextTertiary}" Margin="2,0,0,3"/>
-                <!--
-                  The same container type as the main list: pinned cards need
-                  hover trays too, and an ItemsControl's bare presenters never
-                  run the tray configuration.
-                -->
-                <local:BarCardsList x:Name="PinnedList" ItemTemplate="{StaticResource CardTemplate}"
-                                    ItemContainerStyle="{StaticResource PinnedCardRow}"
-                                    FocusVisualStyle="{x:Null}"
-                                    Background="Transparent" BorderThickness="0"
-                                    HorizontalContentAlignment="Stretch"
-                                    ScrollViewer.HorizontalScrollBarVisibility="Disabled"/>
-            </StackPanel>
         </Border>
 
         <Border DockPanel.Dock="Bottom" Padding="8,4">
@@ -822,6 +801,30 @@
             </Grid>
         </Border>
 
+        <!-- Measure the footer first. A vertical StackPanel here would give
+             the list infinite height and materialize every pinned card. -->
+        <local:PinnedSection x:Name="PinnedHost" DockPanel.Dock="Top" Padding="8,6,8,0"
+                             ShareSpace="{Binding HasItems, ElementName=Cards}" Visibility="Collapsed">
+            <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="置顶" FontSize="{DynamicResource Type.Caption}"
+                           Foreground="{DynamicResource Brush.TextTertiary}" Margin="2,0,0,3"/>
+                <local:BarCardsList x:Name="PinnedList" ItemTemplate="{StaticResource CardTemplate}"
+                                    ItemContainerStyle="{StaticResource PinnedCardRow}"
+                                    AutomationProperties.Name="置顶记录"
+                                    FocusVisualStyle="{x:Null}"
+                                    Background="Transparent" BorderThickness="0"
+                                    HorizontalContentAlignment="Stretch"
+                                    ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                    ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                    ScrollViewer.ScrollChanged="OnCardsScrolled"
+                                    VirtualizingPanel.IsVirtualizing="True"
+                                    VirtualizingPanel.VirtualizationMode="Recycling"
+                                    VirtualizingPanel.ScrollUnit="Pixel"
+                                    VirtualizingPanel.CacheLength="1"
+                                    VirtualizingPanel.CacheLengthUnit="Item"/>
+            </DockPanel>
+        </local:PinnedSection>
+
         <!--
           The empty state explains WHY the list is empty — the filter that
           ate everything, or a history that is yet to begin — because "no
@@ -831,6 +834,8 @@
             <!-- 滚动条常驻占道（Visible，见 Controls.xaml 滚动条注释）：筛到只剩几张、再放开，
                  卡片宽度不跳。 -->
             <!-- 挑卡片时焦点在这里（用户需求 2026-10-22）：选中的卡片自己有高亮，整列不再套一圈虚线。 -->
+            <!-- Keep one neighbor on either side. A full page of offscreen
+                 cards also builds bindings and starts original image decodes. -->
             <local:BarCardsList x:Name="Cards" ItemTemplate="{StaticResource CardTemplate}"
                                 FocusVisualStyle="{x:Null}"
                                 Background="Transparent" BorderThickness="0"
@@ -842,7 +847,7 @@
                                 VirtualizingPanel.VirtualizationMode="Recycling"
                                 VirtualizingPanel.ScrollUnit="Pixel"
                                 VirtualizingPanel.CacheLength="1"
-                                VirtualizingPanel.CacheLengthUnit="Page"/>
+                                VirtualizingPanel.CacheLengthUnit="Item"/>
 
             <!-- 空态底透明（§6.1）：材质是一片连续的板，空态不是板上开洞。 -->
             <Border x:Name="EmptyHost" Visibility="Collapsed"

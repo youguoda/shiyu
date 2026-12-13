@@ -16,19 +16,17 @@ namespace Shiyu.App;
 /// the dozens-of-times-a-day quick reads; the full library window stays for
 /// the weekly tidy and is untouched by this.
 ///
-/// List structure follows the issue 02 spike: pinned cards stacked above the
-/// scrolling region (visually identical to overlaying, no scroll sync), main
-/// list virtualized with recycling so ten thousand entries live on a handful
-/// of containers.
+/// Pinned and regular history have independent recycling viewports. Keyboard
+/// shortcuts see one ordered sequence, pins first.
 /// </summary>
 internal partial class BarWindow : Window
 {
-    private static readonly TimeSpan SearchDelay = TimeSpan.FromMilliseconds(220);
+    private static readonly TimeSpan SearchDelay = TimeSpan.FromMilliseconds(120);
     private const string AnyTag = "全部";
 
     private readonly EntryStore _store;
     private readonly AppIconCache _icons;
-    private readonly WindowsClipboardWriter _clipboard;
+    private readonly IHistoryClipboard _clipboard;
     private readonly SelectionCapture _capture;
     private readonly FileTypeIcons _fileIcons;
 
@@ -78,6 +76,7 @@ internal partial class BarWindow : Window
     //     鼠标进细条展开、离开收回；全屏应用在前台时不展开。只对停在顶缘的
     //     窄条起作用；拖动只改位置，从不改开关（用户需求 2026-10-22）。 ----------
     private bool _edgeCollapsed;
+    private bool _compactStrip;
     private bool EdgeDockActive => _settings.BarEdgeDock && _settings.BarPinned;
 
     /// <summary>贴边真正生效：开关开着，窄条也停在顶缘（收着、滑到一半都算）。</summary>
@@ -91,8 +90,10 @@ internal partial class BarWindow : Window
             && RestsAtTopEdge(rect);
 
     /// <summary>顶缘按窗口底边所在屏的工作区算：收起时顶边在屏幕外，按顶边找屏会找错。</summary>
+    private static ScreenPoint StripPoint(ScreenRect rect) => new(rect.Left + rect.Width / 2, rect.Bottom - 1);
+
     private static bool RestsAtTopEdge(ScreenRect rect)
-        => BarPlacement.RestsAtTopEdge(rect.Top, ScreenGeometry.WorkAreaAt(new ScreenPoint(rect.Left, rect.Bottom - 1)).Top);
+        => BarPlacement.RestsAtTopEdge(rect.Top, ScreenGeometry.WorkAreaAt(StripPoint(rect)).Top);
 
     private const double DockedStrip = 3;
 
@@ -103,6 +104,7 @@ internal partial class BarWindow : Window
     {
         _stopSlide?.Invoke();
         _stopSlide = null;
+        Motion.Cancel(this);
     }
 
     /// <summary>窄条记着要贴回的那扇窗：品牌钮打开历史窗口时交给它（评审 2026-10-16 F-12「粘贴全部」）。</summary>
@@ -134,16 +136,21 @@ internal partial class BarWindow : Window
     /// <summary>头部的齿轮：打开设置。窗口只上报意愿，拥有者决定落到哪一页。</summary>
     public event Action? SettingsRequested;
 
+    // Debug cold-path timings only; neither calls nor labels exist in Release.
+    static partial void NoteColdPhase(string phase);
+
     public BarWindow(
         EntryStore store,
         AppIconCache icons,
-        WindowsClipboardWriter clipboard,
+        IHistoryClipboard clipboard,
         SelectionCapture capture,
         AppSettings settings,
         FileTypeIcons fileIcons,
         FileExistenceCache? fileProbe = null)
     {
+        NoteColdPhase("window");
         InitializeComponent();
+        NoteColdPhase("xaml");
 
         _store = store;
         _icons = icons;
@@ -160,29 +167,39 @@ internal partial class BarWindow : Window
             _searchDebounce.Stop();
             ApplyFilter();
         };
-        TextCompositionManager.AddPreviewTextInputStartHandler(SearchBox, (_, _) => _composingSearch = true);
+        TextCompositionManager.AddPreviewTextInputStartHandler(SearchBox, (_, _) => SetSearchComposition(true));
         // Esc 取消组字时可能只有一次空的 Update，没有后续 TextInput。
         TextCompositionManager.AddPreviewTextInputUpdateHandler(SearchBox, (_, e) =>
-            _composingSearch = e.TextComposition.CompositionText.Length != 0 || e.TextComposition.Text.Length != 0);
-        TextCompositionManager.AddPreviewTextInputHandler(SearchBox, (_, _) => _composingSearch = false);
-        SearchBox.LostKeyboardFocus += (_, _) => _composingSearch = false;
+            SetSearchComposition(e.TextComposition.CompositionText.Length != 0 || e.TextComposition.Text.Length != 0));
+        TextCompositionManager.AddPreviewTextInputHandler(SearchBox, (_, _) => SetSearchComposition(false));
+        SearchBox.LostKeyboardFocus += (_, _) => SetSearchComposition(false);
 
         // A resident window goes stale: copies keep arriving while it sits
         // open. The store says so now, the moment a write lands — the old
         // two-second count probe could only see the count, so a re-copied
         // entry Touching its way back to the top never showed (O-37).
-        _store.Changed += OnStoreChanged;
+        _storeRefresh = new StoreRefresh(store, Dispatcher,
+            selfWrite => RunRefresh(_refreshPolicy.StoreChanged(selfWrite)));
 
         // 临时预览随窄条隐藏；钉住的预览独立保留到明确关闭或宿主退出。
         IsVisibleChanged += (_, e) =>
         {
-            if (!(bool)e.NewValue)
+            if ((bool)e.NewValue)
             {
-                _preview?.TakeDown();
+                // Summon and dock restoration already loaded the real page.
+                // Direct Show() also needs a page, never an interim empty one.
+                if (!_storeRefresh.Active) LoadForShow();
+                return;
             }
+            _storeRefresh.End();
+            StopSlide();
+            _ocrRequest++;
+            _searchDebounce.Stop();
+            _preview?.TakeDown();
         };
         Closed += (_, _) =>
         {
+            _storeRefresh.End();
             _preview?.TakeDown();
             _preview?.Close();
             ClosePinnedPreviews();
@@ -223,7 +240,7 @@ internal partial class BarWindow : Window
         FavoriteOnly.ToolTip = $"只看收藏（{KeyMap.BadgeText("favorite-filter")}）";
         TagFilter.ToolTip = $"标签筛选（{KeyMap.BadgeText("tag")} 循环）";
         KindChipAll.ToolTip = $"全部（{KeyMap.BadgeText("kind")} 切换类型）";
-        SearchBox.ToolTip = "点击或按 Ctrl+F 可从数字开始搜索；Ctrl+数字按编号粘贴";
+        SearchBox.ToolTip = "点击或按 Ctrl+F 可从数字开始搜索；Ctrl+数字按编号粘贴。F6 切换操作区。\n用空格组合正文、表达原文、备注、来源和图片文字；双语表达默认贴译文。";
 
         PinnedList.ItemsSource = _pinned;
         Cards.ItemsSource = _cards;
@@ -241,9 +258,6 @@ internal partial class BarWindow : Window
                 ?.AddHook(NoteClickActivation);
 
         RestoreGeometry();
-        RefreshTagChoices();
-        RefreshGroups();
-        Rebuild();
     }
 
     /// <summary>New settings apply on the spot: density clamps change, hotkey label follows.</summary>
@@ -260,6 +274,9 @@ internal partial class BarWindow : Window
             || settings.BarCardTooltips != _settings.BarCardTooltips
             || settings.ShowSourceIcons != _settings.ShowSourceIcons
             || !settings.BarActions.SequenceEqual(_settings.BarActions);
+        var protectionChanged = settings.ProtectEntries != _settings.ProtectEntries
+            || settings.ProtectFavorites != _settings.ProtectFavorites
+            || settings.ProtectPinned != _settings.ProtectPinned;
         var pinChanged = settings.BarPinned != _settings.BarPinned;
         var edgeChanged = settings.BarEdgeDock != _settings.BarEdgeDock;
         var previewChanged = settings.PreviewOnHover != _settings.PreviewOnHover
@@ -306,9 +323,15 @@ internal partial class BarWindow : Window
             }
         }
 
-        if (affectsLayout)
+        // A hidden bar reloads on show. Rebuilding here could rehydrate
+        // released cards and start decodes for rows nobody can see.
+        if (affectsLayout && IsVisible)
         {
             Rebuild();
+        }
+        else if (protectionChanged)
+        {
+            foreach (var card in VisibleRows) card.ApplyProtection(settings);
         }
     }
 
@@ -335,6 +358,9 @@ internal partial class BarWindow : Window
     /// </summary>
     private void SyncPinChrome()
     {
+        System.Windows.Automation.AutomationProperties.SetName(PinToggle,
+            _settings.BarPinned ? "取消常驻钉住" : "常驻钉住窄条");
+        System.Windows.Automation.AutomationProperties.SetItemStatus(PinToggle, _settings.BarPinned ? "已钉住" : "未钉住");
         if (_settings.BarPinned)
         {
             PinGlyph.Text = "\uE841";
@@ -362,7 +388,7 @@ internal partial class BarWindow : Window
     /// 图里的字（评审 2026-10-16 F-07）：窄条自己不认字，问这一格——OcrModule 接的
     /// 「认过给存下的，没认过当场认」。没接上（探针实例）时「复制图中文字」说一声就作罢。
     /// </summary>
-    public Func<long, Task<string?>>? OcrTextOf { get; set; }
+    public Func<long, Task<OcrRead>>? OcrTextOf { get; set; }
 
     private void OnBrandClicked(object sender, RoutedEventArgs e) => LibraryRequested?.Invoke();
 
@@ -388,24 +414,21 @@ internal partial class BarWindow : Window
     /// </summary>
     private void ApplyEdgeDockAfterDrag(ScreenRect after)
     {
-        if (!RestsAtTopEdge(after))
-        {
-            return;
-        }
+        if (!IsVisible) return;
+        var monitor = ScreenGeometry.LayoutAround(after);
+        var atEdge = BarPlacement.RestsAtTopEdge(after.Top, monitor.Work.Top);
+        FitBar(monitor);
+        var origin = monitor.Clamp(new ScreenPoint(after.Left, after.Top),
+            monitor.PixelsX(Width), monitor.PixelsY(Height));
+        if (origin.X != after.Left || origin.Y != after.Top)
+            TransientWindow.MoveTo(new System.Windows.Interop.WindowInteropHelper(this).Handle,
+                origin, ZBandPolicy.FollowsHost(Topmost));
 
-        if (EdgeDockActive)
+        if (atEdge && EdgeDockActive)
         {
             // 从这一刻起它是常驻贴边的窄条，不再是一次呼出：留着呼出标记，鼠标进细条就弹不出来。
             _summoned = false;
             CollapseNow();   // 拖到顶缘的那一下就要缩进去——召出状态也不例外。
-            return;
-        }
-
-        var work = ScreenGeometry.WorkAreaAt(new ScreenPoint(after.Left, after.Bottom - 1));
-        if (after.Top < work.Top)
-        {
-            TransientWindow.MoveTo(new System.Windows.Interop.WindowInteropHelper(this).Handle,
-                new ScreenPoint(after.Left, work.Top), ZBandPolicy.FollowsHost(Topmost));
         }
     }
 
@@ -449,9 +472,16 @@ internal partial class BarWindow : Window
         // activates itself: after Activate the foreground is us and neither
         // query would ever answer again. An open bar may itself be the
         // foreground, which is never where a paste should go back to.
-        var stayPut = IsVisible;
         var foreground = ForegroundWindow.Current();
-        if (stayPut)
+        var anchor = IsVisible
+            ? (ScreenRect?)null
+            : ScreenGeometry.CaretBounds() ?? BarPlacement.Pointer(ScreenGeometry.CursorPosition());
+        SummonAt(foreground, anchor);
+    }
+
+    private void SummonAt(ForegroundWindow foreground, ScreenRect? anchor)
+    {
+        if (IsVisible)
         {
             NoteReturnTarget(foreground);
         }
@@ -459,10 +489,6 @@ internal partial class BarWindow : Window
         {
             _returnTo = foreground;
         }
-
-        var anchor = stayPut
-            ? (ScreenRect?)null
-            : ScreenGeometry.CaretBounds() ?? BarPlacement.Pointer(ScreenGeometry.CursorPosition());
 
         // 收在顶缘细条上的窄条也「开着」、不挪，但得整条出来——只拿焦点、还缩在顶缘，呼出就像没反应。
         // 呼出要快，不滑；贴完、Esc 再收回细条。
@@ -481,42 +507,41 @@ internal partial class BarWindow : Window
         _composingSearch = false;
         SetSearchIntent(false);
         _searchDebounce.Stop();
-        UpdateFilterChrome();
+
+        // Choose the footer before the first measure and the count query.
+        // A live undo/action message owns the slot; do not spend a hint on it.
+        var teach = !_feedbackHostOpen && _firstUseHints.ShowOnSummon;
+        if (teach) ShowFirstUseHint();
+        else DismissFirstUseHint();
+        NoteColdPhase("session");
 
         // Whatever changed while hidden was ignored for a reason: showing
         // again reads the world as it is now, in one go, from the newest
         // entry (the policy's Shown verdict, O-37). 会话从"全部历史"开始也
         // 意味着从最新的那条开始（验收 B2 实录 2026-10-05、用户实录 2026-10-04）。
-        RunRefresh(_refreshPolicy.Shown());
+        LoadForShow();
+        NoteColdPhase("reload");
         if (anchor is { } corner)
         {
             PlaceBeside(corner);
         }
 
-        ShowFocused();
-    }
-
-    /// <summary>The summon's tail: show at full opacity, take the keyboard, teach once.</summary>
-    private void ShowFocused()
-    {
+        NoteColdPhase("place");
         Show();
+        NoteColdPhase("show");
         TakeKeyboard();
-
-        // First-use teaching: the interactions are good but invisible — the
-        // footer mentions them for the first few summons, then never again.
-        if (FirstUseHints.ShowOnSummon)
-        {
-            FirstUseHints.RegisterSummon();
-            ShowFirstUseHint();
-        }
+        if (teach && IsVisible && _hintShowing) _firstUseHints.RegisterSummon();
     }
 
     /// <summary>Takes the foreground and aims the search box, its query selected so typing replaces it.</summary>
     private void TakeKeyboard()
     {
         Activate();
+        NoteColdPhase("activate");
         SearchBox.Focus();
+        NoteColdPhase("focus");
         SearchBox.SelectAll();
+        NoteColdPhase("select");
     }
 
     /// <summary>
@@ -558,29 +583,16 @@ internal partial class BarWindow : Window
     private void PlaceBeside(ScreenRect anchor)
     {
         var corner = new ScreenPoint(anchor.Left, anchor.Top);
-        var workArea = ScreenGeometry.WorkAreaAt(corner);
-
-        // The scale comes from the monitor itself (GetDpiForMonitor), not from
-        // WPF: on the first summon the PresentationSource does not exist yet,
-        // and its silent 1.0 fallback made Place see DIU-sized dimensions —
-        // no flip, no clamp, the bar's real bottom off the work area (ticket
-        // 30's screenshot probe).
-        var (scaleX, scaleY) = ScreenGeometry.ScaleAt(corner);
-
-        // Declared Width/Height, never Actual*: nothing has been laid out on
-        // the first summon, so the Actual values are 0.
-        var width = Width;
-        var height = Math.Min(Height, workArea.Height / scaleY);
-        var placed = BarPlacement.Place(
-            anchor,
-            (int)Math.Ceiling(width * scaleX),
-            (int)Math.Ceiling(height * scaleY),
-            workArea);
+        var monitor = ScreenGeometry.LayoutAt(corner);
+        FitBar(monitor);
+        var placed = BarPlacement.Place(anchor, monitor.PixelsX(Width), monitor.PixelsY(Height), monitor.Work);
 
         // The very first summon happens before the window was ever shown, when
         // the handle does not exist yet — asking for it creates the HWND.
         var helper = new System.Windows.Interop.WindowInteropHelper(this);
+        NoteColdPhase("placement");
         _ = helper.EnsureHandle();
+        NoteColdPhase("handle");
 
         // The band rides with every placement (验收缺陷 A): the raw move once
         // hard-inserted HWND_TOPMOST, so a bar whose setting said "not
@@ -620,7 +632,9 @@ internal partial class BarWindow : Window
         // exit either. For a 3-second tool, speed *is* the polish.
         DismissFirstUseHint();
         Hide();
-        _returnTo.Restore();
+        // A paste verifies its original target as part of delivery. Restoring
+        // here would lose the verdict and could reclaim a different foreground.
+        if (reason != BarHideReason.Pasted) _returnTo.Restore();
         RunRefresh(_refreshPolicy.Hidden(reason));
     }
 
@@ -688,7 +702,7 @@ internal partial class BarWindow : Window
     /// 调用方自行保证贴边已开启。</summary>
     private void CollapseNow()
     {
-        if (!IsVisible)
+        if (!IsVisible || _edgeCollapsed)
         {
             return;
         }
@@ -704,14 +718,26 @@ internal partial class BarWindow : Window
             return;
         }
 
-        var corner = new ScreenPoint(rect.Left, rect.Top);
-        var work = ScreenGeometry.WorkAreaAt(corner);
-        var (_, scaleY) = ScreenGeometry.ScaleAt(corner);
-        var strip = (int)Math.Round(DockedStrip * scaleY);
+        CollapseIntoStrip(handle, rect, ScreenGeometry.Displays());
+    }
+
+    private void CollapseIntoStrip(IntPtr handle, ScreenRect rect, IReadOnlyList<ScreenRect> displays)
+    {
+        var monitor = ScreenGeometry.LayoutAt(StripPoint(rect));
+        var strip = (int)Math.Round(DockedStrip * monitor.ScaleY);
 
         StopSlide();
+        _ocrRequest++;
+        _searchDebounce.Stop();
         _edgeCollapsed = true;
-        var targetTop = work.Top - (rect.Height - strip);
+        // 上方另有屏幕或任务栏时，不能把整窗历史移到那里。只保留可命中的外壳。
+        _compactStrip = monitor.NeedsCompactStrip(rect.Left, rect.Width, rect.Height - strip, displays);
+        if (_compactStrip)
+        {
+            Shell.Child.Visibility = Visibility.Collapsed;
+            Height = strip / monitor.ScaleY;
+        }
+        var targetTop = _compactStrip ? monitor.Work.Top : monitor.Work.Top - (rect.Height - strip);
         TransientWindow.MoveTo(handle, new ScreenPoint(rect.Left, targetTop),
             ZBandPolicy.FollowsHost(Topmost));
     }
@@ -723,7 +749,7 @@ internal partial class BarWindow : Window
     {
         StopSlide();
 
-        if (!UiAnimation.Allowed())
+        if (!Motion.Allowed)
         {
             TransientWindow.MoveTo(handle, new ScreenPoint(left, targetTop),
                 ZBandPolicy.FollowsHost(Topmost));
@@ -767,11 +793,17 @@ internal partial class BarWindow : Window
                 if (ReferenceEquals(_stopSlide, stop))
                 {
                     _stopSlide = null;
+                    Motion.Cancel(this);
                 }
             }
         };
         System.Windows.Media.CompositionTarget.Rendering += onFrame;
         _stopSlide = stop;
+        Motion.Track(this, () =>
+        {
+            StopSlide();
+            if (IsVisible) TransientWindow.MoveTo(handle, new ScreenPoint(left, targetTop), ZBandPolicy.FollowsHost(Topmost));
+        });
     }
 
     /// <summary>滑动的一帧：起滑后第几毫秒、挪窗花了多久（Debug 探针量节奏用；发布构建里不存在）。</summary>
@@ -781,13 +813,17 @@ internal partial class BarWindow : Window
     /// 顶缘不该把窄条滑到视频画面上。</summary>
     private void DockExpand()
     {
-        if (FullScreenOverlay.IsForeground())
+        var fullscreen = FullScreenOverlay.IsForeground();
+        NoteDockHover(fullscreen);
+        if (fullscreen)
         {
             return;
         }
 
         RestoreFromDock();
     }
+
+    partial void NoteDockHover(bool fullscreen);
 
     /// <summary>从细条回到工作区顶部，不问前台是谁。</summary>
     private void RestoreFromDock(bool animate = true)
@@ -798,8 +834,15 @@ internal partial class BarWindow : Window
             return;
         }
 
-        var corner = new ScreenPoint(rect.Left, rect.Top);
-        var work = ScreenGeometry.WorkAreaAt(corner);
+        var monitor = ScreenGeometry.LayoutAt(StripPoint(rect));
+        var work = monitor.Work;
+        if (_compactStrip)
+        {
+            _compactStrip = false;
+            FitBar(monitor);
+            Shell.Child.Visibility = Visibility.Visible;
+            animate = false;
+        }
         _edgeCollapsed = false;
         if (animate)
         {
@@ -822,15 +865,18 @@ internal partial class BarWindow : Window
             return;
         }
 
-        // 上次退出时停在别处（拖离了顶缘）的窄条不放回来：贴边只管停在顶缘的那一扇。窗口还没显示，
-        // 先建出句柄才读得到它按记住的几何摆在哪。
-        new System.Windows.Interop.WindowInteropHelper(this).EnsureHandle();
-        if (!RestsAtTopEdge())
-        {
-            return;
-        }
-
-        RunRefresh(_refreshPolicy.Shown());
+        // 新设置记住展开位置。兼容旧版把收起后的负坐标写盘的情况：
+        // 顶边不在显示器内时，按露出来的那几像素找屏。
+        if (_startupPosition is not { } origin) return;
+        var monitor = ScreenGeometry.LayoutAt(origin);
+        if (origin.Y < monitor.Work.Top)
+            monitor = ScreenGeometry.LayoutAt(origin with { Y = origin.Y + monitor.PixelsY(Height) - 1 });
+        if (!BarPlacement.RestsAtTopEdge(origin.Y, monitor.Work.Top)) return;
+        FitBar(monitor);
+        var at = monitor.Clamp(origin with { Y = monitor.Work.Top }, monitor.PixelsX(Width), monitor.PixelsY(Height));
+        var handle = new System.Windows.Interop.WindowInteropHelper(this).EnsureHandle();
+        WindowRects.ResizeLayered(handle, at.X, at.Y, monitor.PixelsX(Width), monitor.PixelsY(Height));
+        LoadForShow();
         ShowActivated = false;
         Show();
         ShowActivated = true;
@@ -840,7 +886,7 @@ internal partial class BarWindow : Window
     /// <summary>鼠标进窗：贴边收着就展开。</summary>
     private void OnDockMouseEnter(object sender, MouseEventArgs e)
     {
-        if (EdgeDockActive && _edgeCollapsed && !_summoned && !FullScreenOverlay.IsForeground())
+        if (EdgeDockActive && _edgeCollapsed && !_summoned)
         {
             DockExpand();
         }
@@ -944,8 +990,7 @@ internal partial class BarWindow : Window
     }
 
     /// <summary>
-    /// While hidden, the realised cards are the whole cost of the window —
-    /// thumbnails decoded, rows laid out — and none of it is doing anything.
+    /// While hidden, neither the cards nor the browser's pages are needed.
     /// Dropping them and trimming the working set costs a rebuild on the next
     /// summon, which Shown's Reload already does; recording never pauses,
     /// because the listener and the pipeline do not live here.
@@ -960,6 +1005,7 @@ internal partial class BarWindow : Window
         _cardBackfills.Invalidate();
         _pendingBackfills.Clear();
 
+        _browser.Release();
         _pinned.Clear();
         _cards.Clear();
         _selected = null;
@@ -970,52 +1016,50 @@ internal partial class BarWindow : Window
 
     // --- geometry ----------------------------------------------------------------
 
-    public double BarLeft => Left;
+    private ScreenPoint? _startupPosition;
 
-    public double BarTop => Top;
+    // 原设置文件的坐标单位是启动时的 DIP。存取均以主屏为基准，不能把副屏的局部
+    // 缩放乘到整个虚拟桌面的偏移上。收起时保存展开位置，不保存屏幕外的负坐标。
+    internal (double Left, double Top) SavedPosition()
+    {
+        if (!WindowRects.TryGet(new System.Windows.Interop.WindowInteropHelper(this).Handle, out var rect))
+            return (Left, Top);
+        var top = _edgeCollapsed || _stopSlide is not null ? ScreenGeometry.WorkAreaAt(StripPoint(rect)).Top : rect.Top;
+        var (sx, sy) = ScreenGeometry.ScaleAt(default);
+        return (rect.Left / sx, top / sy);
+    }
 
-    public double BarHeight => Height;
+    public double BarHeight { get; private set; }
 
-    public double BarWidth => Width;
+    public double BarWidth { get; private set; }
 
-    /// <summary>窄条的宽（用户需求 2026-10-28 起可拖右下角改）：窄到卡片动作排不下就不行，宽到半屏为止。</summary>
-    private const double MinBarWidth = 320;
+    // 换屏只改本次的实际尺寸。首选尺寸只由用户拖右下角修改。
+    private void FitBar(MonitorLayout monitor) => (Width, Height) = monitor.BarSize(BarWidth, BarHeight);
 
     private void RestoreGeometry()
     {
-        if (_settings.BarLeft is { } left)
+        BarWidth = Math.Max(320, _settings.BarWidth ?? Width);
+        BarHeight = Math.Max(320, _settings.BarHeight ?? Height);
+        var primary = ScreenGeometry.LayoutAt(default);
+        if (_settings.BarLeft is { } left && _settings.BarTop is { } top)
         {
-            Left = left;
+            var origin = new ScreenPoint((int)Math.Round(left * primary.ScaleX), (int)Math.Round(top * primary.ScaleY));
+            var monitor = ScreenGeometry.LayoutAt(origin);
+            FitBar(monitor);
+            if (origin.X + monitor.PixelsX(Width) > monitor.Work.Left && origin.X < monitor.Work.Right
+                && origin.Y + monitor.PixelsY(Height) > monitor.Work.Top && origin.Y < monitor.Work.Bottom)
+            {
+                _startupPosition = origin;
+                Left = left;
+                Top = top;
+                return;
+            }
         }
 
-        if (_settings.BarTop is { } top)
-        {
-            Top = top;
-        }
-
-        var work = SystemParameters.WorkArea;
-        Height = Math.Clamp(_settings.BarHeight ?? 620, 320, work.Height);
-        Width = Math.Clamp(_settings.BarWidth ?? Width, MinBarWidth, Math.Max(MinBarWidth, work.Width / 2));
-
-        // Strand check against the WHOLE virtual desktop, not the primary
-        // work area: the bar legitimately lives on either monitor of this
-        // dual-screen desk, and a primary-only check yanked it back every
-        // restart — the cross-screen disconnect the user reported. Two
-        // monitors at different scales make the DIU→physical mapping loose,
-        // so the containment test carries generous slack by design.
-        var vx = SystemParameters.VirtualScreenLeft;
-        var vy = SystemParameters.VirtualScreenTop;
-        var vw = SystemParameters.VirtualScreenWidth;
-        var vh = SystemParameters.VirtualScreenHeight;
-        var onScreen = Left + Width > vx && Left < vx + vw && Top + Height > vy && Top < vy + vh;
-
-        if (!onScreen)
-        {
-            // A monitor layout change between sessions can strand the bar off
-            // every screen; a stranded bar looks exactly like a broken hotkey.
-            Left = work.Right - Width - 16;
-            Top = work.Top + 16;
-        }
+        // 从未停靠或旧屏已移除。保留首选尺寸，下一次呼出再按锚点落位。
+        FitBar(primary);
+        Left = primary.Work.Right / primary.ScaleX - Width - 16;
+        Top = primary.Work.Top / primary.ScaleY + 16;
     }
 
     protected override void OnLocationChanged(EventArgs e)
@@ -1043,9 +1087,13 @@ internal partial class BarWindow : Window
     /// <summary>右下角拖把（用户需求 2026-10-28：原来只能改高）：宽高一起改，左上角不动。</summary>
     private void OnGripDrag(object sender, DragDeltaEventArgs e)
     {
-        var work = SystemParameters.WorkArea;
-        Height = Math.Clamp(Height + e.VerticalChange, 320, work.Height);
-        Width = Math.Clamp(Width + e.HorizontalChange, MinBarWidth, Math.Max(MinBarWidth, work.Width / 2));
+        if (!WindowRects.TryGet(new System.Windows.Interop.WindowInteropHelper(this).Handle, out var rect)) return;
+        var monitor = ScreenGeometry.LayoutAround(rect);
+        var (width, height) = monitor.BarSize(Width + e.HorizontalChange, Height + e.VerticalChange);
+        Width = Math.Min(width, Math.Max(320, (monitor.Work.Right - rect.Left) / monitor.ScaleX));
+        Height = Math.Min(height, Math.Max(320, (monitor.Work.Bottom - rect.Top) / monitor.ScaleY));
+        if (e.HorizontalChange != 0) BarWidth = Width;
+        if (e.VerticalChange != 0) BarHeight = Height;
     }
 
     // --- background dragging -------------------------------------------------
@@ -1087,6 +1135,11 @@ internal partial class BarWindow : Window
     private void PullOutForDrag()
     {
         StopSlide();
+        if (_edgeCollapsed)
+        {
+            RestoreFromDock(animate: false);
+            return;
+        }
 
         var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         if (!WindowRects.TryGet(handle, out var rect))
@@ -1094,7 +1147,7 @@ internal partial class BarWindow : Window
             return;
         }
 
-        var work = ScreenGeometry.WorkAreaAt(new ScreenPoint(rect.Left, rect.Bottom));
+        var work = ScreenGeometry.WorkAreaAt(StripPoint(rect));
         if (rect.Top >= work.Top)
         {
             return;

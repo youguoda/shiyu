@@ -78,6 +78,21 @@ public class ExportTests
     }
 
     [Fact]
+    public void An_explicit_expression_exports_both_sides_without_changing_ordinary_columns()
+    {
+        var entry = new Entry(1, "Do not release `v2.1`", "Shiyu", Noon)
+        {
+            Expression = new ExpressionInfo("不要发布 v2.1", "fixture", false),
+        };
+        var csv = Csv([entry]);
+        Assert.Contains("双语表达,Shiyu,\"原文：不要发布 v2.1\n译文：Do not release `v2.1`\"", csv);
+        var markdown = Markdown([entry with { Expression = entry.Expression with { IsTerm = true } }]);
+        Assert.Contains("术语", markdown);
+        Assert.Contains("不要发布 v2.1", markdown);
+        Assert.Contains("Do not release `v2.1`", markdown);
+    }
+
+    [Fact]
     public void Files_export_their_paths()
     {
         var files = new Entry(1, "a.txt 等 2 项", "Explorer", Noon)

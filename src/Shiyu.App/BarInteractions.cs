@@ -46,8 +46,22 @@ internal partial class BarWindow
             panel.Children.Add(MenuRow("编辑与解释…", string.Empty, false, () =>
             {
                 CloseCardMenu();
-                App.EditResult(card.Text, card.SourceApp);
+                App.EditResult(card.Text, card.SourceApp, card.Expression?.SourceApp);
             }));
+            if (card.Expression is { } pair)
+            {
+                panel.Children.Add(MenuRow("复制表达原文", string.Empty, false, () =>
+                {
+                    CloseCardMenu();
+                    var book = new ExpressionBook(_store, () => _settings.BuildExclusionPolicy(), TimeProvider.System);
+                    if (!VisibleRows.Contains(card) || !book.CanUse(card.Id, card.Text, pair))
+                    {
+                        ShowFeedback("表达已变化或命中排除规则，未复制");
+                        return;
+                    }
+                    ShowFeedback(_clipboard.SetText(pair.Original) ? "已复制原文" : "复制失败");
+                }));
+            }
         }
 
         foreach (var action in ActionsFor(card))
@@ -105,11 +119,8 @@ internal partial class BarWindow
     /// column renders from KeyMap（键位即数据，§5.2）——贴（Enter）与字母行
     /// 同一张表，改表即改菜单列。
     /// </summary>
-    private static string ShortcutFor(string action) => action switch
-    {
-        "paste" => KeyMap.Find("paste")?.Bar ?? string.Empty,
-        _ => BarKeys.TrayKey(action) ?? string.Empty,
-    };
+    private static string ShortcutFor(string action)
+        => KeyMap.HintKey(action, KeySurface.Bar) ?? string.Empty;
 
     private UIElement MenuRow(string label, string shortcut, bool danger, Action run)
     {
@@ -119,7 +130,7 @@ internal partial class BarWindow
             name.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Danger");
         }
 
-        var key = new TextBlock { Text = shortcut, MinWidth = 26, TextAlignment = TextAlignment.Right };
+        var key = new TextBlock { Text = shortcut, MinWidth = 26, Margin = new Thickness(8, 0, 0, 0), TextAlignment = TextAlignment.Right };
         key.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextTertiary");
         DockPanel.SetDock(key, Dock.Right);
 
@@ -128,6 +139,7 @@ internal partial class BarWindow
         content.Children.Add(name);
 
         var row = BarMenuButton(content, label);
+        if (shortcut.Length > 0) System.Windows.Automation.AutomationProperties.SetAcceleratorKey(row, shortcut);
         row.Click += (_, _) => run();
         return row;
     }
@@ -156,8 +168,9 @@ internal partial class BarWindow
     /// <summary>The one second-level menu: filing the card into a group.</summary>
     private UIElement GroupSubmenuItem(BarCard card)
     {
-        var label = new TextBlock { Text = "归组" };
-        var arrow = new TextBlock { Text = "▸", MinWidth = 26, TextAlignment = TextAlignment.Right };
+        var label = new TextBlock { Text = HoverActions.Name("group") };
+        var shortcut = ShortcutFor("group");
+        var arrow = new TextBlock { Text = $"{shortcut}  ▸", MinWidth = 26, TextAlignment = TextAlignment.Right };
         arrow.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextTertiary");
         DockPanel.SetDock(arrow, Dock.Right);
 
@@ -165,7 +178,8 @@ internal partial class BarWindow
         content.Children.Add(arrow);
         content.Children.Add(label);
 
-        var row = BarMenuButton(content, "归组");
+        var row = BarMenuButton(content, label.Text);
+        System.Windows.Automation.AutomationProperties.SetAcceleratorKey(row, shortcut);
 
         row.MouseEnter += (_, _) =>
         {
@@ -217,7 +231,7 @@ internal partial class BarWindow
         return row;
     }
 
-    private static Border ScrollableChoices(StackPanel items)
+    internal static Border ScrollableChoices(StackPanel items)
         => MenuSurface(new ScrollViewer
         {
             Content = items,
@@ -285,19 +299,15 @@ internal partial class BarWindow
 
         var scale = transform.TransformToDevice;
         var topLeft = content.PointToScreen(new Point(0, 0));
-        var width = content.ActualWidth * scale.M11;
-        var height = content.ActualHeight * scale.M22;
-        var work = ScreenGeometry.WorkAreaAt(new ScreenPoint((int)topLeft.X, (int)topLeft.Y));
-
-        if (topLeft.X + width > work.Right)
-        {
-            popup.HorizontalOffset -= (topLeft.X + width - work.Right) / scale.M11;
-        }
-
-        if (topLeft.Y + height > work.Bottom)
-        {
-            popup.VerticalOffset -= (topLeft.Y + height - work.Bottom) / scale.M22;
-        }
+        // 锚点归属的屏幕才是目标；菜单左上角可能已经越过任务栏或相邻屏。
+        var anchor = popup.PlacementTarget is FrameworkElement { IsVisible: true } target
+            ? target.PointToScreen(new Point(target.ActualWidth / 2, target.ActualHeight / 2))
+            : topLeft;
+        var work = ScreenGeometry.WorkAreaAt(new ScreenPoint((int)Math.Floor(anchor.X), (int)Math.Floor(anchor.Y)));
+        var monitor = new MonitorLayout(work, scale.M11, scale.M22);
+        var (dx, dy) = monitor.PopupDelta(topLeft.X, topLeft.Y, content.ActualWidth, content.ActualHeight);
+        if (dx != 0) popup.HorizontalOffset += dx;
+        if (dy != 0) popup.VerticalOffset += dy;
     }
 
     // --- interaction ---------------------------------------------------------
@@ -541,17 +551,7 @@ internal partial class BarWindow
     public IReadOnlyList<string> ActionsFor(BarCard card)
         => HoverActions.AvailableFor(
             HoverActions.Sanitise(_settings.BarActions), card.Kind, card.HasOriginal,
-            DeleteIsProtected(card));
-
-    /// <summary>
-    /// Favourites and pins, under their protection switches, have no delete
-    /// entry point at all. The single clear-eyed delete — un-star first —
-    /// stays available, so there is no "cannot delete at all" dead end.
-    /// </summary>
-    private bool DeleteIsProtected(BarCard card)
-        => _settings.ProtectEntries
-            && ((_settings.ProtectFavorites && card.Favorite)
-                || (_settings.ProtectPinned && card.IsPinned));
+            card.IsProtected);
 
     private void OnCardMouseEnter(object sender, MouseEventArgs e)
     {
@@ -625,10 +625,9 @@ internal partial class BarWindow
         foreach (var action in folded)
         {
             var captured = action;
-            var key = BarKeys.TrayKey(action);
             host.Children.Add(MenuRow(
                 HoverActions.Name(action),
-                key ?? string.Empty,
+                ShortcutFor(action),
                 HoverActions.IsDestructive(captured),
                 () =>
                 {
@@ -662,18 +661,20 @@ internal partial class BarWindow
             DismissFirstUseHint();
         }
 
-        FirstUseHints.RegisterAction();
+        _firstUseHints.RegisterAction();
 
         // L2 适时教学（§5.2）：只数鼠标路径（feedback 带按钮即鼠标触发）；
         // 第 3 次且从未提示过时拿到那句话，随动作自己的反馈一行说出。
-        _pendingKeyHint = feedback is not null ? MouseKeyHints.Note(id) : null;
+        _pendingKeyHint = feedback is not null ? _mouseKeyHints.Note(id) : null;
 
         switch (id)
         {
             case "copy":
-                SelfWrite(() => _store.BumpUse(card.Id));
-                if (CopyCard(card))
+                var sequence = _capture.ClipboardSequence;
+                if (VisibleRows.Contains(card) && _store.Get(card.Id) is { } payload && payload.Text == card.Text
+                    && payload.Expression == card.Expression && WriteCard(payload, sequence))
                 {
+                    SelfWrite(() => _store.BumpUse(card.Id));
                     Confirm(feedback, true);
                     ShowFeedback("已复制");
                 }
@@ -684,24 +685,13 @@ internal partial class BarWindow
                 break;
 
             case "plain":
-                // Strips every format: plain text and nothing else, so what
-                // lands carries no styling from where it came. Never offered
-                // for file entries — there is no plain form to strip.
-                SelfWrite(() => _store.BumpUse(card.Id));
-                if (_clipboard.SetText(card.Text))
-                {
-                    Confirm(feedback, true);
-                    ShowFeedback("已按纯文本复制");
-                }
-                else
-                {
-                    Confirm(feedback, false);
-                }
+                if (card.Kind == EntryKind.Text) PasteEntry(card, plain: true);
                 break;
 
             case "ocr":
                 // 图里的字（评审 2026-10-16 F-07）：认与读都在后台，回来再说结果。
-                _ = CopyImageTextAsync(card, feedback);
+                var beforeOcr = _capture.ClipboardSequence;
+                _ = CopyImageTextAsync(card, feedback, text => _clipboard.SetText(text, beforeOcr));
                 break;
 
             case "paste":
@@ -734,6 +724,10 @@ internal partial class BarWindow
                 {
                     ReloadData();
                 }
+                else
+                {
+                    _browser.RefreshMarkers(card.Id);
+                }
                 break;
 
             case "note":
@@ -747,7 +741,7 @@ internal partial class BarWindow
             case "delete":
                 // The keyboard path has no tray to hide; the guard answers
                 // for it what the hidden button answers for the mouse.
-                if (DeleteIsProtected(card))
+                if (card.IsProtected || !VisibleRows.Contains(card))
                 {
                     _pendingKeyHint = null;
                     return;
@@ -767,7 +761,16 @@ internal partial class BarWindow
                 var snapshot = _store.Get(card.Id);
                 var groupName = snapshot is null ? null : _store.GroupOf(snapshot)?.Name;
 
-                SelfWrite(() => _store.Delete(card.Id));
+                var deleted = false;
+                SelfWrite(() => deleted = _store.Delete(card.Id,
+                    keepFavorites: _settings.ProtectEntries && _settings.ProtectFavorites,
+                    keepPinned: _settings.ProtectEntries && _settings.ProtectPinned));
+                if (!deleted)
+                {
+                    ReloadData();
+                    ShowFeedback("条目已被保护或已移除，未执行删除");
+                    return;
+                }
                 _browser.Forget(card.Id);
                 RemoveCard(card);
                 UpdateFooter();
@@ -789,49 +792,59 @@ internal partial class BarWindow
         }
     }
 
-    /// <summary>
-    /// 「复制图中文字」（评审 2026-10-16 F-07）：认过的给存下的，没认过的当场认一次（认完也记进库，下次就是
-    /// 即时的）。认不出字、没接上认字的路，都说一声，不算失败。
-    /// </summary>
-    private async Task CopyImageTextAsync(BarCard card, Button? feedback)
+    private long _ocrRequest;
+
+    /// <summary>只有最近一次请求可以复制。识别仍可入库，但收窗、筛掉或新复制后不再写剪贴板。</summary>
+    private async Task CopyImageTextAsync(BarCard card, Button? feedback, Func<string, bool> write)
     {
-        string? text = null;
+        var request = ++_ocrRequest;
+        OcrRead result;
         try
         {
-            text = OcrTextOf is { } ask ? await ask(card.Id) : null;
+            var read = OcrTextOf?.Invoke(card.Id);
+            if (read is { IsCompleted: false }) ShowFeedback("正在识别图中文字…");
+            result = read is null ? new(null, "文字识别不可用") : await read;
         }
         catch (Exception failure)
         {
             // expected: 识别是锦上添花；图坏了只说一句，留一行日志。
             Log.Event(LogEvent.OcrFailed, failure, ("bar", 1));
+            result = new(null, "无法读取原图，请稍后重试");
         }
 
-        await Dispatcher.InvokeAsync(() =>
+        if (request != _ocrRequest || !IsVisible || _edgeCollapsed || !VisibleRows.Contains(card))
         {
-            if (string.IsNullOrWhiteSpace(text))
-            {
-                Confirm(feedback, false);
-                ShowFeedback("图上没有认出文字");
-                return;
-            }
+            return;
+        }
 
-            SelfWrite(() => _store.BumpUse(card.Id));
-            if (_clipboard.SetText(text))
-            {
-                Confirm(feedback, true);
-                ShowFeedback("已复制图中的文字");
-            }
-            else
-            {
-                Confirm(feedback, false);
-            }
+        if (string.IsNullOrWhiteSpace(result.Text))
+        {
+            Confirm(feedback, false);
+            ShowFeedback(result.Problem ?? "图上没有认出文字");
+            return;
+        }
 
-            if (_pendingKeyHint is { } hint)
-            {
-                _pendingKeyHint = null;
-                ShowFeedback(hint);
-            }
-        });
+        bool copied;
+        try
+        {
+            copied = write(result.Text);
+        }
+        catch (InvalidOperationException failure)
+        {
+            Log.Event(LogEvent.OcrFailed, failure, ("clipboard", 1));
+            copied = false;
+        }
+
+        if (!copied)
+        {
+            Confirm(feedback, false);
+            ShowFeedback("剪贴板已更改或被占用，未复制");
+            return;
+        }
+
+        SelfWrite(() => _store.BumpUse(card.Id));
+        Confirm(feedback, true);
+        ShowFeedback("已复制图中的文字");
     }
 
     /// <summary>The feedback row is one line: keep a deleted name honest to it.</summary>
@@ -848,13 +861,13 @@ internal partial class BarWindow
     /// and a plain one receives readable text. The formats come from the
     /// payload table on the spot — a listed card does not carry them (O-22).
     /// </summary>
-    private bool CopyCard(BarCard card)
+    private bool WriteCard(Entry entry, uint expected, bool plain = false)
     {
         // 图片复制图片本身（原图字节，PNG + DIB 双格式）；原图没了返回 false，
         // 由调用方说一声——占位标签「图片 宽×高」贴出去没有任何用处。
-        if (card.Kind == EntryKind.Image)
+        if (entry.Kind == EntryKind.Image)
         {
-            var path = _store.Get(card.Id)?.OriginalPath;
+            var path = entry.OriginalPath;
             if (path is not { Length: > 0 } || !File.Exists(path))
             {
                 return false;
@@ -862,7 +875,7 @@ internal partial class BarWindow
 
             try
             {
-                return _clipboard.SetImage(File.ReadAllBytes(path));
+                return _clipboard.SetImage(File.ReadAllBytes(path), expected);
             }
             catch (Exception failure)
             {
@@ -872,11 +885,10 @@ internal partial class BarWindow
             }
         }
 
-        return card.Files.Count > 0
-            ? _clipboard.SetFiles(card.Files)
-            : _store.Get(card.Id) is { } full && (full.Html is { Length: > 0 } || full.Rtf is { Length: > 0 })
-                ? _clipboard.SetRich(card.Text, full.Html, full.Rtf)
-                : _clipboard.SetText(card.Text);
+        if (entry.Kind == EntryKind.Files) return entry.Files.Count > 0 && _clipboard.SetFiles(entry.Files, expected);
+        return !plain && entry.Expression is null && (entry.Html is { Length: > 0 } || entry.Rtf is { Length: > 0 })
+            ? _clipboard.SetRich(entry.Text, entry.Html, entry.Rtf, expected)
+            : _clipboard.SetText(entry.Text, expected);
     }
 
     /// <summary>
@@ -951,115 +963,53 @@ internal partial class BarWindow
     /// Ctrl+V——前台还是窄条自己，按下去只会贴进搜索框；那就照「复制」办，
     /// 交给用户自己贴。
     /// </summary>
-    private void PasteEntry(BarCard card)
+    private void PasteEntry(BarCard card, bool plain = false) => PasteEntryTo(card, _returnTo, plain);
+
+    private void PasteEntryTo(BarCard card, IPasteTarget target, bool plain)
     {
+        var sequence = _capture.ClipboardSequence;
+        if (!VisibleRows.Contains(card) || _store.Get(card.Id) is not { } entry
+            || card.Text != entry.Text || card.Expression != entry.Expression)
+        {
+            ShowFeedback("条目已变化，请重新选择");
+            return;
+        }
+        if (entry.Kind == EntryKind.Image && !entry.HasOriginal)
+        {
+            ShowFeedback("原图已清理或丢失，无法粘贴");
+            return;
+        }
+        if (entry.Kind == EntryKind.Files && (entry.Files.Count == 0 || card.AllPathsDead))
+        {
+            ShowFeedback("原文件已移动或删除，无法粘贴");
+            return;
+        }
+
         if (_settings.BarPinned)
         {
             RunPreviewCommand(_previewPolicy.BarHidden());
-            if (!_returnTo.Restore())
-            {
-                SelfWrite(() => _store.BumpUse(card.Id));
-                if (CopyCard(card))
-                {
-                    ShowFeedback("原来的窗口找不到了，已复制——到要贴的地方按 Ctrl+V");
-                }
+        }
+        else
+        {
+            Dismiss(BarHideReason.Pasted);
+        }
 
-                return;
-            }
-
-            // 贴边的窄条贴完回到细条（「Esc、粘贴都算收回」）。贴边必先钉住，而钉住的窄条不走 Dismiss，
-            // 收回只能在这里做；呼出也就此结束，鼠标进出细条的规则才重新生效。
-            if (Docked)
+        var delivery = _capture.PasteTo(target, sequence, expected => WriteCard(entry, expected, plain));
+        if (delivery.Copied) SelfWrite(() => _store.BumpUse(card.Id));
+        if (delivery.Outcome == PasteOutcome.Pasted)
+        {
+            if (_settings.BarPinned && Docked)
             {
                 _summoned = false;
                 DockCollapse();
             }
-        }
-        else
-        {
-            if (!_returnTo.IsSomething)
-            {
-                _returnTo = ForegroundWindow.Current();
-            }
-
-            Dismiss(BarHideReason.Pasted);
-        }
-
-        // 要贴进的窗口以管理员身份运行（v3 票 30 / 评审 2026-10-16 F-03）：拾语发的 Ctrl+V 会被 Windows
-        // 静默吞掉，什么都没贴上。照「复制」办，说一声——用户自己按的 Ctrl+V 不受这个限制。钉住的窄条
-        // 还在眼前，就在条上说；收起了就由托盘说。
-        if (_returnTo.RunsElevated)
-        {
-            SelfWrite(() => _store.BumpUse(card.Id));
-            if (CopyCard(card))
-            {
-                const string notice = "目标程序以管理员身份运行，拾语无法直接粘贴；已复制到剪贴板，请按 Ctrl+V。";
-                if (_settings.BarPinned)
-                {
-                    ShowFeedback(notice);
-                }
-                else
-                {
-                    DeadDragNotice?.Invoke(notice);
-                }
-            }
-
+            Pasted?.Invoke();
             return;
         }
 
-        Pasted?.Invoke();
-
-        if (card.Files.Count > 0)
-        {
-            if (_clipboard.SetFiles(card.Files))
-            {
-                _capture.PasteCurrentClipboard();
-            }
-        }
-        else if (card.Kind == EntryKind.Image && card.HasOriginal)
-        {
-            // 图片贴图片本身（用户实录 2026-10-19：按 Enter 贴出去的是「图片 宽×高」标签）：
-            // 原图字节上剪贴板（PNG + DIB 双格式），Ctrl+V 进目标窗口。
-            SelfWrite(() => _store.BumpUse(card.Id));
-            var imagePath = _store.Get(card.Id)?.OriginalPath;
-            try
-            {
-                if (imagePath is { Length: > 0 } && _clipboard.SetImage(File.ReadAllBytes(imagePath)))
-                {
-                    _capture.PasteCurrentClipboard();
-                    return;
-                }
-            }
-            catch (Exception failure)
-            {
-                // expected: 原图读不出（被占用/损坏）——落进下面的说明，不贴标签。
-                Log.Event(LogEvent.OpenLinkFailed, failure, ("paste-image", 1));
-            }
-
-            var notice = "这张图片的原图已被清理或无法读取，无法粘贴。";
-            if (_settings.BarPinned)
-            {
-                ShowFeedback(notice);
-            }
-            else
-            {
-                DeadDragNotice?.Invoke(notice);
-            }
-        }
-        else if (_store.Get(card.Id) is { } full
-            && (full.Html is { Length: > 0 } || full.Rtf is { Length: > 0 }))
-        {
-            // The formats join the paste at the moment it happens; the card
-            // itself never carried them (O-22).
-            if (_clipboard.SetRich(card.Text, full.Html, full.Rtf))
-            {
-                _capture.PasteCurrentClipboard();
-            }
-        }
-        else
-        {
-            _capture.Paste(card.Text);
-        }
+        var notice = delivery.Feedback("到剪贴板");
+        if (IsVisible && !_edgeCollapsed && _undoPending is null) ShowFeedback(notice);
+        else DeadDragNotice?.Invoke(notice);
     }
 
     private void OpenOriginal(BarCard card)
@@ -1129,8 +1079,9 @@ internal partial class BarWindow
             Owner = this,
             ResizeMode = ResizeMode.NoResize,
             ShowInTaskbar = false,
-            Background = (Brush)FindResource("Brush.Background"),
         };
+        editor.SetResourceReference(BackgroundProperty, "Brush.Background");
+        editor.SetResourceReference(ForegroundProperty, "Brush.Text");
 
         var box = new TextBox
         {
@@ -1155,22 +1106,25 @@ internal partial class BarWindow
         var remove = new Button { Content = "删除备注", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(6, 0, 0, 0) };
         var cancel = new Button { Content = "取消", Padding = new Thickness(10, 4, 10, 4), Margin = new Thickness(6, 0, 0, 0) };
 
-        save.Click += (_, _) =>
+        void CommitNote(string? value)
         {
-            SelfWrite(() => _store.SetNote(card.Id, box.Text));
-            card.Note = string.IsNullOrWhiteSpace(box.Text) ? null : box.Text.Trim();
-            ApplyFace(card, hovered: false);
+            SelfWrite(() => _store.SetNote(card.Id, value));
+            if (!string.IsNullOrWhiteSpace(_browser.Query))
+            {
+                // 备注本身也参与匹配，改动后可能不再属于当前结果。
+                ReloadData();
+            }
+            else
+            {
+                _browser.RefreshMarkers(card.Id);
+                card.Note = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+                ApplyFace(card, hovered: false);
+            }
             editor.Close();
-        };
+        }
 
-        remove.Click += (_, _) =>
-        {
-            SelfWrite(() => _store.SetNote(card.Id, null));
-            card.Note = null;
-            ApplyFace(card, hovered: false);
-            editor.Close();
-        };
-
+        save.Click += (_, _) => CommitNote(box.Text);
+        remove.Click += (_, _) => CommitNote(null);
         cancel.Click += (_, _) => editor.Close();
 
         buttons.Children.Add(cancel);
@@ -1188,12 +1142,11 @@ internal partial class BarWindow
     }
 
     /// <summary>
-    /// Puts the right text in the face: the note when there is one, the
-    /// original while hovered. The note is the entry's public face because
-    /// what the user wrote is what the user remembers.
+    /// 浏览时以备注作卡面、悬停显示正文。搜索时命中行已说明备注，
+    /// 卡面直接显示实际要贴回的文字，避免误把备注当成待粘贴内容。
     /// </summary>
-    private void ApplyFace(BarCard card, bool hovered)
+    private static void ApplyFace(BarCard card, bool hovered)
     {
-        card.Face = card.Note is { Length: > 0 } && !hovered ? card.Note : card.Preview;
+        card.Face = card.Note is { Length: > 0 } && !hovered && card.SearchHits is null ? card.Note : card.Preview;
     }
 }

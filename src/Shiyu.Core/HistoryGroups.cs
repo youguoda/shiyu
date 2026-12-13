@@ -10,6 +10,8 @@ public static class HistoryGroups
 {
     public const string Pinned = "置顶";
 
+    public const string ExactMatch = "正文完全匹配";
+
     public const string Today = "今天";
 
     public const string Yesterday = "昨天";
@@ -29,32 +31,24 @@ public static class HistoryGroups
         var local = TimeZoneInfo.ConvertTime(utc, zone);
         var today = TimeZoneInfo.ConvertTime(now, zone).Date;
 
-        if (local.Date == today)
+        return (today - local.Date).Days switch
         {
-            return Today;
-        }
-
-        if (local.Date == today.AddDays(-1))
-        {
-            return Yesterday;
-        }
-
-        if (now - utc < TimeSpan.FromDays(7))
-        {
-            return ThisWeek;
-        }
-
-        return Earlier;
+            <= 0 => Today,
+            1 => Yesterday,
+            < 7 => ThisWeek,
+            _ => Earlier,
+        };
     }
 
-    /// <summary>组序：置顶在最前（页游标先排 pinned），其余按新到旧；未知键殿后。</summary>
+    /// <summary>与查询游标一致：置顶、正文完全匹配、日期由新到旧；空查询没有匹配组。</summary>
     public static int Rank(string key) => key switch
     {
         Pinned => 0,
-        Today => 1,
-        Yesterday => 2,
-        ThisWeek => 3,
-        Earlier => 4,
-        _ => 5,
+        ExactMatch => 1,
+        Today => 2,
+        Yesterday => 3,
+        ThisWeek => 4,
+        Earlier => 5,
+        _ => 6,
     };
 }

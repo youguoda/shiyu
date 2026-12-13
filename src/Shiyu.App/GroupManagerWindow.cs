@@ -34,7 +34,7 @@ internal sealed class GroupManagerWindow : Window
         ResizeMode = ResizeMode.NoResize;
         ShowInTaskbar = false;
         MinWidth = 380;
-        Background = (Brush)Application.Current.FindResource("Brush.Background");
+        SetResourceReference(BackgroundProperty, "Brush.Background");
         FontFamily = (FontFamily)Application.Current.FindResource("Font.Ui");
         FontSize = (double)Application.Current.FindResource("Type.Body");
 

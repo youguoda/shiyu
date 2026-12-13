@@ -1,7 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Documents;
-using System.Windows.Media;
 using Shiyu.Core;
 
 namespace Shiyu.App;
@@ -11,9 +10,10 @@ namespace Shiyu.App;
 /// changed, how far the download has come — and a plain sentence when
 /// something goes wrong, instead of a broken half-install.
 /// </summary>
-internal sealed class UpdateWindow : Window
+internal sealed partial class UpdateWindow : Window
 {
-    private readonly UpdateService _updates;
+    private readonly UpdateOrchestrator _updates;
+    private readonly Func<bool> _tryApply;
 
     private readonly TextBlock _currentLabel = new();
 
@@ -63,9 +63,12 @@ internal sealed class UpdateWindow : Window
     /// </summary>
     private readonly CancellationTokenSource _closing = new();
 
-    public UpdateWindow(UpdateService updates)
+    public UpdateWindow(UpdateService service) : this(service.Orchestrator, service.TryApplyAndRestart) { }
+
+    private UpdateWindow(UpdateOrchestrator updates, Func<bool> tryApply)
     {
         _updates = updates;
+        _tryApply = tryApply;
         Closed += (_, _) => _closing.Cancel();
 
         Title = "拾语 · 更新";
@@ -75,7 +78,7 @@ internal sealed class UpdateWindow : Window
         ResizeMode = ResizeMode.NoResize;
         ShowInTaskbar = false;
         MinWidth = 380;
-        Background = (Brush)FindResource("Brush.Background");
+        SetResourceReference(BackgroundProperty, "Brush.Background");
         FontSize = (double)FindResource("Type.Body");
 
         // R1（票 18）：隐式 TextBlock 样式已删，字体与文字色由窗口根继承。
@@ -127,9 +130,15 @@ internal sealed class UpdateWindow : Window
         {
             await action();
         }
+        catch (OperationCanceledException) when (_closing.IsCancellationRequested)
+        {
+            // expected: closing also cancels the short pause before restart.
+        }
         catch (Exception failure)
         {
             Log.Event(LogEvent.UpdateApplyFailed, failure, ("window", 1));
+            _staged = false;
+            _install.IsEnabled = false;
             _progress.Value = 0;
             _status.Text = "操作失败：" + failure.Message;
             _check.IsEnabled = true;
@@ -140,11 +149,18 @@ internal sealed class UpdateWindow : Window
     {
         _check.IsEnabled = false;
         _install.IsEnabled = false;
+        _install.Content = "下载并安装";
+        _release = null;
+        _staged = false;
+        _latestLabel.Text = "最新版本 未知";
+        _notes.Clear();
+        _progress.Value = 0;
         _status.Text = "正在检查…";
 
         try
         {
             var check = await _updates.CheckAsync(_closing.Token);
+            if (_closing.IsCancellationRequested) return;
             _release = check.Release;
 
             if (_release is null)
@@ -188,7 +204,7 @@ internal sealed class UpdateWindow : Window
             return;
         }
 
-        if (_release is null)
+        if (_release is not { } release)
         {
             return;
         }
@@ -198,30 +214,35 @@ internal sealed class UpdateWindow : Window
         _status.Text = "正在下载…";
         _progress.Value = 0;
 
-        var progress = new Progress<double>(fraction => _progress.Value = Math.Clamp(fraction, 0, 1));
+        var active = true;
+        var token = _closing.Token;
+        var progress = new Progress<double>(fraction =>
+        {
+            if (active && !token.IsCancellationRequested) _progress.Value = Math.Clamp(fraction, 0, 1);
+        });
+        // Hashing and extraction must not block the close gesture. Ignore
+        // progress still in the dispatcher queue after this transfer ends.
+        (bool ok, string error) result;
+        try { result = await Task.Run(() => _updates.DownloadAsync(release, progress, token), token); }
+        finally { active = false; }
+        if (token.IsCancellationRequested) return;
 
-        var (ok, error) = await _updates.DownloadAsync(_release, progress, _closing.Token);
-
-        if (!ok)
+        if (!result.ok)
         {
             _progress.Value = 0;
-            _status.Text = error + " 原版本不受影响。";
+            _status.Text = result.error + " 本次未安装。";
             _check.IsEnabled = true;
             return;
         }
 
         _staged = true;
+        _progress.Value = 1;
         _status.Text = "已就绪，重启完成更新。";
 
         // A beat so the sentence can be read, then the staged copy takes over —
         // unless the window was closed in that beat: closing means "not now".
-        var beat = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
-        beat.Tick += (_, _) =>
-        {
-            beat.Stop();
-            FinishInstall();
-        };
-        beat.Start();
+        await Task.Delay(600, token);
+        FinishInstall();
     }
 
     private void FinishInstall()
@@ -236,6 +257,10 @@ internal sealed class UpdateWindow : Window
             return;
         }
 
-        if (!_closing.IsCancellationRequested) _updates.ApplyAndRestart();
+        if (_closing.IsCancellationRequested || _tryApply()) return;
+        _staged = false;
+        _progress.Value = 0;
+        _status.Text = "安装程序未启动。请重新检查更新后再试，原版本仍可使用。";
+        _check.IsEnabled = true;
     }
 }

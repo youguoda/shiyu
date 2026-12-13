@@ -396,6 +396,35 @@ public class CaptureRestoreTests
     // ——热键弹「剪贴板正被其他程序占用」，拖选干脆不出徽标。
 
     [Fact]
+    public void A_copy_during_a_busy_read_is_neither_the_selection_nor_something_to_restore_over()
+    {
+        var (platform, capture) = Build(p => p.PutOnClipboard("old"));
+        platform.ReadBusyTimes = 1;
+        platform.UserCopy = (2, "newer");
+
+        var result = capture.Capture();
+
+        Assert.False(result.Succeeded);
+        Assert.Equal(CaptureRestore.Superseded, result.Restore);
+        Assert.Equal("newer", platform.CurrentClipboard);
+        Assert.Empty(platform.Restores);
+    }
+
+    [Fact]
+    public void A_new_copy_arriving_during_the_deferred_rewrite_also_supersedes_the_restore()
+    {
+        var (platform, capture) = Build(p => p.PutOnClipboard("old"));
+        platform.BeforeWrite = () => platform.PutOnClipboard("newer");
+
+        var deferred = capture.CaptureDeferRestore()!;
+
+        Assert.Equal("the selected words", deferred.Text);
+        Assert.Equal(CaptureRestore.Superseded, capture.Restore(deferred));
+        Assert.Equal("newer", platform.CurrentClipboard);
+        Assert.Empty(platform.Restores);
+    }
+
+    [Fact]
     public void An_answer_that_is_busy_for_a_moment_is_still_read()
     {
         var (platform, capture) = Build(p => p.PutOnClipboard("the user's own"));

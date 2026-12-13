@@ -2,9 +2,9 @@
 # overnight variant is driven with -Minutes 480 on an idle machine).
 #
 # The DEBUG command "soak" loops a mixed load - history writes, translation-log
-# writes, preview open/close every 5th cycle - sampling working set, private
-# bytes, GC and handles every 30 seconds into soak.log, ending with a "done"
-# line. The probe script judges the FIRST-to-LAST working-set drift.
+# writes, preview open/close every 5th cycle. -Idle keeps the bar unopened.
+# -LocalCopies cycles synthetic text, image and files through ClipboardPipeline
+# at 10 second intervals. No system clipboard. Samples every 30 s, no forced GC.
 #
 # Checks:
 #   - flow:soak-completes     the run reached its duration and logged done
@@ -14,58 +14,72 @@
 #
 # ASCII only (see lib.ps1 header).
 
-param([string]$Exe = '', [int]$Minutes = 5)
+param([string]$Exe = '', [ValidateRange(1,1440)][int]$Minutes = 5,
+    [switch]$Idle, [switch]$LocalCopies, [switch]$Software)
 
 . (Join-Path $PSScriptRoot 'lib.ps1')
+. (Join-Path $PSScriptRoot 'resource-samples.ps1')
 
+if ($Idle -and $LocalCopies) { throw 'choose -Idle or -LocalCopies, not both' }
+if (!$LocalCopies -and $Minutes -gt 600) { throw 'only the fixed-rate local copy test supports 24 hours' }
 if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
-$dataDir = Join-Path $env:TEMP 'shiyu-probe-run\soak'
+$load = if ($Idle) { 'idle' } elseif ($LocalCopies) { 'copies' } else { 'mixed' }
+$render = if ($Software) { 'software' } else { 'default' }
+$build = Get-ProbeBuild $Exe $render
+$dataDir = Join-Path $env:TEMP "shiyu-probe-run\soak-$load-$render-$([guid]::NewGuid().ToString('N'))"
 & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
 $log = Join-Path $dataDir 'soak.log'
-Remove-Item $log -ErrorAction SilentlyContinue
+$json = Join-Path $dataDir 'soak.json'
+Write-Host "Soak samples: $log"
 
-$env:SHIYU_PROBE_MINUTES = "$Minutes"
-$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'soak'
+$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'soak' -Text $load -ExtraEnv @{
+    SHIYU_PROBE_MINUTES = "$Minutes"
+    SHIYU_SOFTWARE_RENDER = $(if ($Software) { '1' } else { '0' })
+    SHIYU_PROBE_CLIPBOARD = '0'
+    SHIYU_FAKE_BACKEND = '1'
+}
 try {
-    $deadline = (Get-Date).AddSeconds($Minutes * 60 + 180)
-    while ((Get-Date) -lt $deadline) {
-        if ((Test-Path $log) -and (Select-String -Path $log -Pattern '^done' -ErrorAction SilentlyContinue)) { break }
-        Start-Sleep -Milliseconds 500
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $size = 0
+    while (!$p.HasExited -and !$p.WaitForExit(90000)) {
+        if ($clock.Elapsed.TotalSeconds -gt $Minutes * 60 + 180 -or !(Test-Path -LiteralPath $log)) {
+            throw 'soak timed out or never started'
+        }
+        $length = (Get-Item -LiteralPath $log).Length
+        if ($length -le $size) { throw 'no new samples in 90 seconds' }
+        $size = $length
     }
+    if ($p.ExitCode -ne 0) { throw "probe exit $($p.ExitCode)" }
+    $run = Read-ResourceRun $dataDir $load $Minutes $render
+    $run | Add-Member NoteProperty build $build
+    $run | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $json -Encoding UTF8
+} catch {
+    Add-Check 'flow:soak-completes' 'FAIL' "incomplete $load run: $($_.Exception.Message); $log"
+    Add-Check 'perf:soak-workingset' 'FAIL' 'no valid end-to-end measurement'
+    return $script:Checks
 } finally {
     if ($p) { Stop-ProbeApp $p }
 }
-Remove-Item Env:SHIYU_PROBE_MINUTES -ErrorAction SilentlyContinue
 
-if (-not (Test-Path $log)) {
-    Add-Check 'flow:soak-completes' 'FAIL' 'the command wrote no soak log'
-    Add-Check 'perf:soak-workingset' 'FAIL' 'no soak log'
-    return $script:Checks
-}
-
-$samples = @{}
-$order = @()
-foreach ($line in Get-Content $log -Encoding UTF8) {
-    if ($line -match '^sample\|tag=([\w-]+)\|t=([\d.]+)\|ws=(\d+)\|.*\|handles=(\d+)\|entries=(\d+)$') {
-        $samples[$Matches[1]] = @{ t = [double]$Matches[2]; ws = [int]$Matches[3]; handles = [int]$Matches[4]; entries = [int]$Matches[5] }
-        $order += $Matches[1]
+$first = $run.samples[0]
+$last = $run.samples[-1]
+Add-Check 'flow:soak-completes' 'PASS' "$load $render $Minutes min; samples=$($run.samples.Count) recorded=$($run.recorded) errors=$($run.errors); CPU $($run.cpuDeltaMs) ms; handles $($first.handles) -> $($last.handles); $json"
+Add-Check 'perf:soak-workingset' $(if ($run.driftMiB -gt 60) { 'FAIL' } else { 'PASS' }) "drift $($run.driftMiB) MiB (first $($first.wsMiB), last $($last.wsMiB)); 60 MiB screening limit only"
+if ($Idle) {
+    if ($Minutes -lt 60) { Add-Check 'perf:soak-idle-hour' 'SKIP' 'SMOKE: fewer than 60 minutes' }
+    else {
+        $hour = $run.samples[120].wsMiB
+        Add-Check 'perf:soak-idle-hour' $(if ($hour -le 120) { 'PASS' } else { 'FAIL' }) "one hour: $hour MiB, budget 120 MiB"
     }
-    if ($line -match '^done') { $done = $true }
 }
-
-if ($order.Count -lt 2) {
-    Add-Check 'flow:soak-completes' 'FAIL' "fewer than two samples recorded (done=$done)"
-    Add-Check 'perf:soak-workingset' 'FAIL' 'no samples'
-    return $script:Checks
+if ($LocalCopies) {
+    if ($Minutes -ne 1440) { Add-Check 'perf:soak-copies-day' 'SKIP' 'SMOKE: fewer than 24 hours' }
+    else {
+        $ok = 5*$last.wsMiB -le 6*$first.wsMiB
+        Add-Check 'perf:soak-copies-day' $(if ($ok) { 'PASS' } else { 'FAIL' }) "24 h local copies: growth $($run.growthPercent)%, budget 20%; not system clipboard"
+    }
 }
-
-$first = $samples[$order[0]]
-$last = $samples[$order[-1]]
-$wsDrift = $last['ws'] - $first['ws']
-$ok = $done -and ([math]::Abs($wsDrift) -le 60)
-Add-Check 'flow:soak-completes' 'PASS' "soak ran $($last['t']) min over $($order.Count) sample tags; entries $($last['entries'])"
-Add-Check 'perf:soak-workingset' $(if ([math]::Abs($wsDrift) -le 60) { 'PASS' } else { 'FAIL' }) "working-set drift ${wsDrift} MB (first $($first['ws']), last $($last['ws']))"
 
 return $script:Checks

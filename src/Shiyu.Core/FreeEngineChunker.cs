@@ -1,7 +1,9 @@
+using System.Globalization;
+
 namespace Shiyu.Core;
 
 /// <summary>一块要发给引擎的文本，与它后面紧跟的空白（块与块之间的分隔，原样保留）。</summary>
-internal sealed record TextChunk(string Text, string Separator);
+internal sealed record TextChunk(string Text, string Separator, bool HardCut);
 
 /// <summary>
 /// 切块的结果：开头的空白、若干块，块间的分隔记在块上。<see cref="Rebuild"/> 必须
@@ -37,17 +39,21 @@ internal static class FreeEngineChunker
 
     internal static ChunkPlan Split(string text, int firstChars = FirstChunkChars, int chunkChars = ChunkChars)
     {
+        // 一个完整的 Unicode 码点最多需要两个 UTF-16 单元。
+        ArgumentOutOfRangeException.ThrowIfLessThan(firstChars, 2);
+        ArgumentOutOfRangeException.ThrowIfLessThan(chunkChars, 2);
         var start = SkipWhitespace(text, 0);
         var prefix = text[..start];
+        var contentEnd = text.AsSpan().TrimEnd().Length;
         var chunks = new List<TextChunk>();
 
         while (start < text.Length)
         {
             var budget = chunks.Count == 0 ? firstChars : chunkChars;
-            var end = ChooseEnd(text, start, budget);
+            var (end, hardCut) = ChooseEnd(text, start, budget, contentEnd);
             var next = SkipWhitespace(text, end);
 
-            chunks.Add(new TextChunk(text[start..end], text[end..next]));
+            chunks.Add(new TextChunk(text[start..end], text[end..next], hardCut));
             start = next;
         }
 
@@ -61,7 +67,7 @@ internal static class FreeEngineChunker
     /// </summary>
     internal static string Between(string separator, string previousTranslation, string nextTranslation)
     {
-        if (separator.Contains('\n'))
+        if (separator.AsSpan().ContainsAny("\r\n\u0085\u2028\u2029"))
         {
             return separator;
         }
@@ -70,8 +76,8 @@ internal static class FreeEngineChunker
             || nextTranslation.Length == 0
             || char.IsWhiteSpace(previousTranslation[^1])
             || char.IsWhiteSpace(nextTranslation[0])
-            || IsUnspaced(previousTranslation[^1])
-            || IsUnspaced(nextTranslation[0]))
+            || TextBoundaries.IsUnspaced(TextBoundaries.Last(previousTranslation))
+            || TextBoundaries.IsUnspaced(TextBoundaries.First(nextTranslation)))
         {
             return string.Empty;
         }
@@ -79,24 +85,15 @@ internal static class FreeEngineChunker
         return separator.Length > 0 ? separator : " ";
     }
 
-    /// <summary>词与词之间不空格的文字：汉字、假名，以及中日文的标点与全角形式。</summary>
-    private static bool IsUnspaced(char c)
-        => (int)c is (>= 0x3000 and <= 0x30FF)
-            or (>= 0x3400 and <= 0x4DBF)
-            or (>= 0x4E00 and <= 0x9FFF)
-            or (>= 0xF900 and <= 0xFAFF)
-            or (>= 0xFF00 and <= 0xFFEF);
-
     /// <summary>
     /// 从 <paramref name="start"/> 起的一块，文本部分的结束位置（不含）。剩余的部分（去掉
     /// 末尾空白）放得下预算就整块拿走；否则在预算内挑最靠后的断点。
     /// </summary>
-    private static int ChooseEnd(string text, int start, int budget)
+    private static (int End, bool HardCut) ChooseEnd(string text, int start, int budget, int contentEnd)
     {
-        var contentEnd = TrimEnd(text, start);
         if (contentEnd - start <= budget)
         {
-            return contentEnd;
+            return (contentEnd, false);
         }
 
         var limit = start + budget;
@@ -118,15 +115,15 @@ internal static class FreeEngineChunker
         // 句末：在预算之内最靠后的一个；断点在句末标点（及其后的收尾引号括号）之后。
         for (var k = start; k < limit && k < contentEnd; k++)
         {
-            if (!IsSentenceEnder(text[k]))
+            if (!TextBoundaries.IsEnder(text[k]))
             {
                 continue;
             }
 
-            var after = k + 1;
-            while (after < contentEnd && IsCloser(text[after]))
+            var after = k + StringInfo.GetNextTextElementLength(text, k);
+            while (after < limit && TextBoundaries.IsCloser(text[after]))
             {
-                after++;
+                after += StringInfo.GetNextTextElementLength(text, after);
             }
 
             var settled = IsAlwaysEnder(text[k]) || after >= contentEnd || char.IsWhiteSpace(text[after]);
@@ -138,26 +135,21 @@ internal static class FreeEngineChunker
 
         if (paragraphCut > start)
         {
-            return paragraphCut;
+            return (paragraphCut, false);
         }
 
         if (sentenceCut > start)
         {
-            return sentenceCut;
+            return (sentenceCut, false);
         }
 
         if (spaceCut > start)
         {
-            return spaceCut;
+            return (spaceCut, false);
         }
 
-        // 一整段没有任何断点：硬切在预算上，但不拆开一对代理项。
-        if (limit < text.Length && char.IsLowSurrogate(text[limit]) && char.IsHighSurrogate(text[limit - 1]))
-        {
-            limit--;
-        }
-
-        return limit > start ? limit : start + (char.IsHighSurrogate(text[start]) && start + 1 < text.Length ? 2 : 1);
+        // 没有词界，译文拼接时也不能凭空补一个空格。
+        return (TextBoundaries.Fit(text, start, budget), true);
     }
 
     private static int SkipWhitespace(string text, int from)
@@ -170,23 +162,11 @@ internal static class FreeEngineChunker
         return from;
     }
 
-    /// <summary>从 <paramref name="start"/> 起，最后一个非空白字符之后的位置。</summary>
-    private static int TrimEnd(string text, int start)
-    {
-        var end = text.Length;
-        while (end > start && char.IsWhiteSpace(text[end - 1]))
-        {
-            end--;
-        }
-
-        return end;
-    }
-
     private static bool RunHasNewline(string text, int runStart)
     {
         for (var i = runStart; i < text.Length && char.IsWhiteSpace(text[i]); i++)
         {
-            if (text[i] == '\n')
+            if (TextBoundaries.IsLineBreak(text[i]))
             {
                 return true;
             }
@@ -195,11 +175,6 @@ internal static class FreeEngineChunker
         return false;
     }
 
-    private static bool IsSentenceEnder(char c) => c is '.' or '!' or '?' or '。' or '！' or '？' or '…';
-
     /// <summary>全角句末标点无条件算句末；拉丁的要看后面是不是空白。</summary>
     private static bool IsAlwaysEnder(char c) => c is '。' or '！' or '？' or '…';
-
-    /// <summary>句末标点后面可以紧跟的收尾：引号与括号。</summary>
-    private static bool IsCloser(char c) => c is '"' or '\'' or ')' or ']' or '”' or '’' or '」' or '』' or '）' or '】' or '》';
 }

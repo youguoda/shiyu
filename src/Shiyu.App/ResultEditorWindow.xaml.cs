@@ -15,23 +15,33 @@ internal partial class ResultEditorWindow : Window
     internal sealed record Actions(
         Func<string, bool> Copy,
         Func<ExclusionPolicy> Exclusions,
-        Func<string?> ModelName,
-        Func<IStreamingModel> Model,
+        Func<AppSettings?> Settings,
+        Func<AppSettings, IStreamingModel> Model,
         Action Configure);
 
+    private sealed record Target(string Url, string Model)
+    {
+        public string Label => $"{KeyOrigin.Of(Url)} · {Model}";
+        public static Target? From(AppSettings? settings) => settings is { Backend.IsConfigured: true }
+            && KeyOrigin.IsServiceAddress(settings.BackendBaseUrl)
+            ? new(settings.BackendBaseUrl.TrimEnd('/'), settings.BackendModel) : null;
+    }
+
     private readonly Actions _actions;
-    private readonly string? _sourceApp;
+    private readonly IReadOnlyList<string?> _sourceApps;
     private readonly ResultTrail _trail;
+    private Target? _destination;
+    private (Target Target, ResultDraft Page)? _pendingDestination;
     private bool _discardConfirmed;
     private bool _restoring;
     private CancellationTokenSource? _running;
     private bool _closed;
 
-    internal ResultEditorWindow(string text, string? sourceApp, Actions actions)
+    internal ResultEditorWindow(string text, IReadOnlyList<string?> sourceApps, Actions actions)
     {
         InitializeComponent();
         _actions = actions;
-        _sourceApp = sourceApp;
+        _sourceApps = sourceApps;
         Editor.Text = text;
         _trail = new ResultTrail(Editor.Text);
         InputProps.SetPlaceholder(Editor, "粘贴或输入内容，可编辑后选择其中一段进行解释");
@@ -102,7 +112,13 @@ internal partial class ResultEditorWindow : Window
     {
         var busy = _running is not null;
         var selection = Editor.SelectionLength > 0;
-        var model = _actions.ModelName();
+        var model = busy ? _destination : Target.From(_actions.Settings());
+        _destination ??= model;
+        if (_pendingDestination is { } pending && (model != pending.Target || Snapshot() != pending.Page))
+        {
+            _pendingDestination = null;
+            Status.Text = "目标或选区已变化，未发送";
+        }
         Heading.Text = busy ? "正在解释" : _trail.Label(_trail.Current);
         Previous.Visibility = _trail.Parent < 0 ? Visibility.Collapsed : Visibility.Visible;
         Previous.IsEnabled = !busy;
@@ -112,10 +128,14 @@ internal partial class ResultEditorWindow : Window
         Configure.Visibility = model is null && !busy ? Visibility.Visible : Visibility.Collapsed;
         Destination.Text = model is null
             ? "解释需要自备模型，编辑和复制可离线使用"
-            : $"解释模型：{model} · 仅在主动解释时发送";
+            : $"{(model == _destination ? "解释模型" : "新目标")}：{model.Label}";
         Copy.Content = selection ? "复制选中" : "复制全文";
         Copy.IsEnabled = Editor.Text.Length > 0;
-        Explain.Content = busy ? "停止" : selection ? "解释选中" : "解释全文";
+        Explain.Content = busy ? "停止" : _pendingDestination.HasValue ? "确认发送" : selection ? "解释选中" : "解释全文";
+        Explain.ToolTip = busy ? "停止解释，保留收到的文字（Esc）"
+            : model is null ? "先配置自备模型，仍可在本地编辑和复制"
+            : _pendingDestination.HasValue ? $"确认发送到 {model.Label}（Esc 取消）"
+            : "仅解释选中文字；没有选区时解释当前页全文（Ctrl+Enter）";
         Explain.IsEnabled = busy || (model is not null && !string.IsNullOrWhiteSpace(
             selection ? Editor.SelectedText : Editor.Text));
     }
@@ -151,7 +171,7 @@ internal partial class ResultEditorWindow : Window
     private void Navigate(int index)
     {
         if (_running is not null || index < 0 || index == _trail.Current) return;
-        _trail.Capture(Snapshot());
+        _trail.Capture(Snapshot(), Editor.VerticalOffset);
         _trail.Navigate(index);
         RestoreCurrentPage();
         Status.Text = "已恢复文字与选区";
@@ -168,6 +188,7 @@ internal partial class ResultEditorWindow : Window
         Editor.Select(page.SelectionStart, page.SelectionLength);
         _restoring = false;
         Editor.Focus();
+        Editor.ScrollToVerticalOffset(_trail.VerticalOffset);
         Refresh();
     }
 
@@ -201,6 +222,13 @@ internal partial class ResultEditorWindow : Window
             e.Handled = true;
             Stop();
         }
+        else if (e.Key == Key.Escape && _pendingDestination.HasValue)
+        {
+            e.Handled = true;
+            _pendingDestination = null;
+            Refresh();
+            Status.Text = "已取消，未发送";
+        }
     }
 
     private async void OnExplain(object sender, RoutedEventArgs e)
@@ -217,7 +245,7 @@ internal partial class ResultEditorWindow : Window
     private void Stop()
     {
         _running?.Cancel();
-        Finish("已停止");
+        Finish("已停止", incomplete: true);
     }
 
     internal void StopIfRunning()
@@ -225,7 +253,7 @@ internal partial class ResultEditorWindow : Window
         if (_running is not null) Stop();
     }
 
-    private void Finish(string message)
+    private void Finish(string message, bool incomplete = false)
     {
         _running = null;
         Editor.IsReadOnly = false;
@@ -236,7 +264,7 @@ internal partial class ResultEditorWindow : Window
         }
         else
         {
-            _trail.AddAnswer(Editor.Text);
+            _trail.AddAnswer(Editor.Text, incomplete);
         }
 
         Status.Text = message;
@@ -245,22 +273,36 @@ internal partial class ResultEditorWindow : Window
 
     private async Task ExplainAsync()
     {
-        if (_running is not null || _closed || _actions.ModelName() is null)
+        if (_running is not null || _closed || CloseChoice.IsVisible) return;
+        var settings = _actions.Settings();
+        if (settings is null || Target.From(settings) is not { } target)
         {
+            Refresh();
             return;
         }
 
         var page = Snapshot();
-        var request = page.Explanation(_actions.Exclusions(), _sourceApp);
+        var request = page.ExplanationFor(_actions.Exclusions(), _sourceApps);
         if (request is null)
         {
+            _pendingDestination = null;
+            Refresh();
             Status.Text = "内容为空或命中排除规则，未发送";
             return;
         }
 
+        if (target != _destination && _pendingDestination != (target, page))
+        {
+            _pendingDestination = (target, page);
+            Refresh();
+            Status.Text = $"目标已变化，确认后发送{(page.SelectionLength > 0 ? "选中内容" : "全文")} · Esc 取消";
+            return;
+        }
+        _destination = target;
+        _pendingDestination = null;
         using var run = new CancellationTokenSource();
         _running = run;
-        _trail.Capture(page);
+        _trail.Capture(page, Editor.VerticalOffset);
         Editor.IsReadOnly = true;
         Editor.IsUndoEnabled = false;
         Editor.Text = string.Empty;
@@ -269,7 +311,7 @@ internal partial class ResultEditorWindow : Window
 
         try
         {
-            var model = _actions.Model();
+            var model = _actions.Model(settings);
             await Task.Run(async () =>
             {
                 // 不复用翻译的回声换向和清洗逻辑。按节拍追加，避免每个 token 重建整段文本。
@@ -309,9 +351,10 @@ internal partial class ResultEditorWindow : Window
                 Finish(string.IsNullOrWhiteSpace(Editor.Text) ? "没有收到解释，已返回" : "可编辑或选词继续解释");
             }
         }
-        catch (OperationCanceledException) when (run.IsCancellationRequested)
+        catch (Exception failure) when (run.IsCancellationRequested
+            && failure is OperationCanceledException or System.IO.IOException or System.Net.Http.HttpRequestException or TranslationFailedException)
         {
-            // 停止或关窗已处理；迟到的请求不能覆盖新一轮。
+            // expected: 停止或关窗也可能关闭底层读流，不覆盖新一轮或记录为故障。
         }
         catch (Exception failure)
         {
@@ -319,7 +362,7 @@ internal partial class ResultEditorWindow : Window
             if (!_closed && _running == run)
             {
                 var error = TranslationUserErrorMapper.Describe(failure, failure.Message);
-                Finish(error.Kind == TranslationErrorKind.Other ? "解释失败，请重试" : error.Title);
+                Finish(error.Kind == TranslationErrorKind.Other ? "解释失败，请重试" : error.Title, incomplete: true);
             }
         }
     }

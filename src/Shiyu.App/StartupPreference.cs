@@ -21,14 +21,16 @@ internal static class StartupPreference
     public static void Apply(AppSettings settings)
     {
 #if !DEBUG
-        var path = Environment.ProcessPath ?? string.Empty;
-        if (StartupRegistration.IsEnabled() == settings.StartWithWindows
-            && (!settings.StartWithWindows || StartupRegistration.PointsAt(path)))
-        {
-            return;
-        }
-
-        StartupRegistration.Set(settings.StartWithWindows, path);
+        Reconcile(settings.StartWithWindows, Environment.ProcessPath, StartupRegistration.IsEnabled(),
+            StartupRegistration.PointsAt, StartupRegistration.Set);
 #endif
+    }
+
+    internal static bool Reconcile(bool wanted, string? path, bool enabled,
+        Func<string, bool> pointsAt, Func<bool, string, bool> set)
+    {
+        if (wanted && string.IsNullOrWhiteSpace(path)) return false;
+        if (wanted == enabled && (!wanted || pointsAt(path!))) return true;
+        return set(wanted, path ?? string.Empty);
     }
 }

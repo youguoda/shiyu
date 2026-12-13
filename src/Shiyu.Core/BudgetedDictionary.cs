@@ -14,19 +14,29 @@ public sealed class BudgetedDictionary(IDictionaryApi inner, TimeSpan? budget = 
 
     public async Task<DictionaryCard?> LookupAsync(string word, CancellationToken cancellation = default)
     {
-        using var window = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        window.CancelAfter(budget ?? DefaultBudget);
+        if (cancellation.IsCancellationRequested) return null;
 
+        var limit = budget ?? DefaultBudget;
+        using var window = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        window.CancelAfter(limit);
+
+        DictionaryCard? result;
         try
         {
-            return await inner.LookupAsync(word, window.Token);
+            result = await inner.LookupAsync(word, window.Token);
         }
-        catch (Exception)
+        catch (Exception failure)
         {
-            // expected: 含预算到期的 OperationCanceledException——静默放弃
-            // 是预算这条腿的契约。
-            return null;
+            DictionaryLog.Failure(inner, failure, window.Token);
+            result = null;
         }
+
+        if (cancellation.IsCancellationRequested) return null;
+        if (!window.IsCancellationRequested) return result;
+
+        // 内层只看得见链接令牌，已按取消静默退出。只有这里能区分预算耗尽和整轮撤销。
+        DictionaryLog.Failure(inner, new TimeoutException($"词典查询超出 {limit.TotalMilliseconds} ms 预算。"), cancellation);
+        return null;
     }
 
     /// <summary>

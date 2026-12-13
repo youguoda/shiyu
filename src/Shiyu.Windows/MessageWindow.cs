@@ -22,6 +22,8 @@ public sealed class MessageWindow : IDisposable
     /// assembly's own business.
     /// </summary>
     public const uint SettingChangeMessage = NativeMethods.WmSettingChange;
+    public const uint SystemColorChangeMessage = 0x0015; // WM_SYSCOLORCHANGE
+    public const uint ThemeChangedMessage = 0x031A; // WM_THEMECHANGED
 
     /// <summary>
     /// Raised for every message. A handler that sets <c>Handled</c> stops the
@@ -113,6 +115,10 @@ public sealed class WindowMessage(uint id, IntPtr wParam, IntPtr lParam)
     public uint Id { get; } = id;
     public IntPtr WParam { get; } = wParam;
     public IntPtr LParam { get; } = lParam;
+
+    // WM_TIMECHANGE or WM_POWERBROADCAST with PBT_APMRESUMECRITICAL,
+    // PBT_APMRESUMESUSPEND or PBT_APMRESUMEAUTOMATIC. Observe, never consume.
+    public bool ClockOrResume => Id == 0x001E || Id == 0x0218 && WParam.ToInt64() is 6 or 7 or 18;
 
     public bool Handled { get; private set; }
     public IntPtr Result { get; private set; }

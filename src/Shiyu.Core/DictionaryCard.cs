@@ -38,6 +38,7 @@ public sealed record DictionaryCard(
 /// <summary>
 /// 词典端口。查不到、超预算、网络坏、响应烂——对外一律是 null：词典卡
 /// 是锦上添花，“没有卡”是它唯一允许的失败形态，永远不该变成报错。
+/// 调用方取消也返回 null，但必须终止整条回退链。
 /// </summary>
 public interface IDictionaryApi
 {
@@ -51,4 +52,24 @@ public interface IDictionaryApi
 public interface IDictionaryEnricher
 {
     Task<DictionaryCard?> EnrichAsync(DictionaryCard card, CancellationToken cancellation = default);
+}
+
+/// <summary>由最了解超时来源的那一层记一次，预算外壳和端口使用相同的诊断编号。</summary>
+internal static class DictionaryLog
+{
+    public static void Failure(IDictionaryApi source, Exception failure, CancellationToken cancellation)
+    {
+        // 中断读流也可能报 IO 错；反过来，HTTP 自己超时也会抛 TaskCanceledException。
+        if (cancellation.IsCancellationRequested) return;
+
+        var leg = source switch
+        {
+            FreeDictionaryApi => 0,
+            LlmDictionaryApi => 1,
+            LocalDictionary => 3,
+            LocalFirstDictionary => 4, // 例句
+            _ => -1,
+        };
+        Log.Event(LogEvent.DictionaryLookupFailed, failure, ("leg", leg));
+    }
 }

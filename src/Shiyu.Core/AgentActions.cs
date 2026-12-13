@@ -191,6 +191,14 @@ public sealed class AgentRun(IStreamingModel model)
     {
         _pieces.Clear();
         Error = null;
+        LastRequest = null;
+
+        if (cancellation.IsCancellationRequested)
+        {
+            State = TranslationState.Cancelled;
+            Updated?.Invoke();
+            return;
+        }
 
         if (selected.Count == 0)
         {
@@ -204,14 +212,16 @@ public sealed class AgentRun(IStreamingModel model)
             AgentActions.SystemPrompt(kind),
             AgentActions.BuildContent(selected));
 
-        LastRequest = request;
         State = TranslationState.Streaming;
         Updated?.Invoke();
 
         try
         {
+            cancellation.ThrowIfCancellationRequested();
+            LastRequest = request;
             await foreach (var piece in model.StreamAsync(request, cancellation))
             {
+                cancellation.ThrowIfCancellationRequested();
                 if (piece.Length == 0)
                 {
                     continue;
@@ -221,11 +231,18 @@ public sealed class AgentRun(IStreamingModel model)
                 Updated?.Invoke();
             }
 
+            cancellation.ThrowIfCancellationRequested();
             State = TranslationState.Finished;
+        }
+        catch (Exception failure) when (TranslationCancellation.IsCallerStop(cancellation, failure))
+        {
+            // expected: the request was stopped; keep the pieces already accepted.
+            State = TranslationState.Cancelled;
         }
         catch (OperationCanceledException)
         {
-            State = TranslationState.Cancelled;
+            State = TranslationState.Failed;
+            Error = "模型请求超时，请稍后重试。";
         }
         catch (TranslationFailedException failure)
         {

@@ -24,7 +24,13 @@ public sealed record ProviderPreset(
     string ApiKeyUrl,
     JsonObject? ExtraBody,
     double? MaxTemperature = null,
-    bool SendTemperature = true);
+    bool SendTemperature = true)
+{
+    /// <summary>预设、真实翻译与测速共同判断，手改模型不沿用不兼容的字段。</summary>
+    public bool Matches(string baseUrl, string model)
+        => baseUrl.TrimEnd('/') == BaseUrl.TrimEnd('/')
+           && (model.Trim() == DefaultModel || AltModels.Contains(model.Trim(), StringComparer.Ordinal));
+}
 
 /// <summary>
 /// 服务商预设清单（票 08 / ADR-0009）。前四家进默认下拉——大陆直连、
@@ -110,17 +116,7 @@ public static class ProviderPresets
     public static ProviderPreset? ResolveFor(AppSettings settings)
     {
         var preset = Find(settings.BackendPresetId);
-        if (preset is null)
-        {
-            return null;
-        }
-
-        var model = settings.BackendModel.Trim();
-        return settings.BackendBaseUrl.TrimEnd('/') == preset.BaseUrl.TrimEnd('/')
-            && (model == preset.DefaultModel
-                || preset.AltModels.Contains(model, StringComparer.Ordinal))
-            ? preset
-            : null;
+        return preset?.Matches(settings.BackendBaseUrl, settings.BackendModel) == true ? preset : null;
     }
 }
 

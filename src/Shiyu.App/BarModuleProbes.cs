@@ -118,7 +118,7 @@ internal sealed partial class BarModule
         }
 
         // Row keys, not labels: the probe scripts stay ASCII.
-        log.AppendLine("tray|rows=" + string.Join(",", TrayModule.MenuRows(shell.Settings)
+        log.AppendLine("tray|rows=" + string.Join(",", TrayModule.MenuRows(shell.SettingsStore)
             .Where(row => row.Key.Length > 0)
             .Select(row => row.Key)));
 
@@ -201,45 +201,6 @@ internal sealed partial class BarModule
         File.WriteAllText(Path.Combine(directory, "bar-pin.log"), log.ToString());
     }
 
-    /// <summary>
-    /// 探针命令 summon-timing（评审 2026-10-16 F-21：复测热路径——ADR-0006 定义的真正指标）：进程常驻时，按下快速
-    /// 粘贴到窄条可见、列表排好（界面线程闲下来）要多久。轻量模式开（隐藏即清卡片、收紧内存，下一次重建）与关
-    /// 各量 20 次（先空跑一次），每次之间收起并停 400 ms，让轻量化做完。写下 P50 / P95 / 最大值（毫秒）。
-    /// </summary>
-    internal async void ProbeSummonTiming()
-    {
-        var shell = _shell!;
-        var log = new StringBuilder();
-        foreach (var lightweight in new[] { true, false })
-        {
-            shell.TryUpdateSettings(settings => settings with { LightweightWhenHidden = lightweight, BarPinned = false });
-            await Task.Delay(300);
-
-            var times = new List<double>();
-            for (var run = 0; run <= 20; run++)
-            {
-                var watch = System.Diagnostics.Stopwatch.StartNew();
-                ShowQuickPaste();
-                await Dispatcher.Yield(DispatcherPriority.ContextIdle);
-                var elapsed = watch.Elapsed.TotalMilliseconds;
-                if (run > 0)
-                {
-                    times.Add(elapsed);
-                }
-
-                _bar?.Dismiss();
-                await Task.Delay(400);
-            }
-
-            times.Sort();
-            double At(double share) => times[Math.Min(times.Count - 1, (int)Math.Ceiling(share * times.Count) - 1)];
-            log.AppendLine(FormattableString.Invariant(
-                $"{(lightweight ? "lightweight" : "steady")}|runs={times.Count}|p50={At(0.5):F0}|p95={At(0.95):F0}|max={times[^1]:F0}"));
-        }
-
-        log.AppendLine("done");
-        File.WriteAllText(Path.Combine(DebugOverrides.ProbeDirectory!, "summon-timing.log"), log.ToString());
-    }
     /// <summary>探针命令 preview-pin 的窄条一段（见 BarWindow.ProbePreviewPin）。</summary>
     internal async Task<string> ProbePreviewPin()
         => _bar is null ? "preview|bar-missing\n" : await _bar.ProbePreviewPin();
@@ -257,8 +218,13 @@ internal sealed partial class BarModule
         => _bar is null ? "multipin|bar-missing\n" : await _bar.ProbeMultiPinAsync();
 
     /// <summary>探针命令 preview-zoom-perf 的窄条一段（见 BarWindow.ProbeZoomPerfAsync）。</summary>
-    internal async Task<string> ProbeZoomPerf()
-        => _bar is null ? "zoom|bar-missing\n" : await _bar.ProbeZoomPerfAsync();
+    internal async Task<string> ProbeZoomPerf(bool localInput)
+    {
+        if (_bar is null) return "zoom|bar-missing\n";
+        using var copies = localInput && DebugOverrides.ProbeText is "mixed" or "mixed-trace"
+            ? new App.ZoomCopyLoad(_shell!) : null;
+        return await _bar.ProbeZoomPerfAsync(localInput, copies);
+    }
 
     /// <summary>探针命令 preview-decode-cost 的窄条一段（见 BarWindow.ProbeDecodeCostAsync）。</summary>
     internal async Task<string> ProbeDecodeCost()

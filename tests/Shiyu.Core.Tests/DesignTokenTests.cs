@@ -16,6 +16,32 @@ public class DesignTokenTests
         => name == "Light" ? DesignTokens.Light : DesignTokens.Dark;
 
     [Theory]
+    [InlineData("#FF000000", "#FFFFFFFF", "#FF00FFFF", "#FF000000")]
+    [InlineData("#FFFFFFFF", "#FF000000", "#FF000080", "#FFFFFFFF")]
+    [InlineData("#FF111111", "#FFFFFF80", "#FF222288", "#FFFFFFFF")]
+    public void Contrast_theme_uses_system_pairs_even_when_highlight_would_be_unreadable_as_ink(
+        string window, string text, string highlight, string highlightText)
+    {
+        var colors = new ContrastColors(window, text, highlight, highlightText).Palette().Colors;
+        Assert.Equal(DesignTokens.Slots.Order(), colors.Keys.Order());
+        foreach (var slot in new[] { "Background", "Surface", "SurfaceMaterial", "SurfaceInput", "SurfaceSubtle", "LayerFlyout" })
+            Assert.Equal(window, colors[slot]);
+        foreach (var slot in new[] { "Text", "TextSecondary", "TextTertiary", "FocusOuter", "StrokeStrong", "Accent" })
+            Assert.Equal(text, colors[slot]);
+        foreach (var slot in new[] { "AccentFill", "AccentHover", "AccentPressed", "AccentFloating" })
+            Assert.Equal(highlight, colors[slot]);
+        Assert.Equal(highlightText, colors["TextOnAccent"]);
+        Assert.Equal(window, colors["FocusInner"]);
+        Assert.True(Contrast(colors["SwitchThumb"], colors["StrokeStrong"]) >= 3);
+        foreach (var (fg, bg) in DesignTokens.ReadablePairs)
+            Assert.True(Contrast(colors[fg], colors[bg]) >= 4.5, $"{fg}/{bg}");
+        foreach (var (stroke, bg) in DesignTokens.NonTextPairs)
+            Assert.True(Contrast(colors[stroke], colors[bg]) >= 3, $"{stroke}/{bg}");
+        Assert.Equal("#FF1A66DB", DesignTokens.Light.Colors["Accent"]);
+        Assert.Equal("#FF4C8DFF", DesignTokens.Dark.Colors["Accent"]);
+    }
+
+    [Theory]
     [MemberData(nameof(Palettes))]
     public void A_theme_defines_exactly_the_agreed_slots(string theme)
     {

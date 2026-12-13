@@ -1,5 +1,6 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Controls;
 using Shiyu.Core;
 
 namespace Shiyu.App;
@@ -46,37 +47,71 @@ internal static class ExportUi
                 onlySelected = answer == 1;
             }
 
-            var dialog = new Microsoft.Win32.SaveFileDialog
-            {
-                Title = $"导出{what}",
-                Filter = ExportFile.Filter,
-                FileName = ExportFile.DefaultName(what, DateTime.Now),
-            };
-            if (dialog.ShowDialog(owner) != true)
-            {
-                return;
-            }
-
-            var path = dialog.FileName;
-            var format = ExportFile.FormatAt(dialog.FilterIndex);
-            var written = await Task.Run(() => WriteFile(path, format, onlySelected ? selection : everything, write));
-            tell($"已导出 {written} 条到 {Path.GetFileName(path)}。");
+            var source = onlySelected ? selection : everything;
+            await SaveAsync(owner, what, (writer, format) => write(writer, source(), format), tell);
         }
         catch (Exception failure)
         {
             Log.Event(LogEvent.BackupOperationFailed, failure, ("export", 1));
-            tell(failure is IOException or UnauthorizedAccessException
-                ? "导出没能完成：写不进那个位置，换个文件夹再试。"
-                : "导出没能完成，详情在日志里。");
+            tell(FailureMessage(failure));
         }
     }
 
+    internal static LogExportScope? ChooseLogScope(Window owner, LogExportPlan plan)
+    {
+        if (plan.AllCount == 0 || plan.FilteredCount == 0) return null;
+        var body = new StackPanel();
+        var what = plan.VocabularyOnly ? "生词本" : "翻译记录";
+        void Add(LogExportScope scope, string label)
+        {
+            var option = new RadioButton
+            {
+                Content = label, Tag = scope, IsChecked = body.Children.Count == 0,
+                Margin = new Thickness(0, 4, 0, 8), VerticalContentAlignment = VerticalAlignment.Center,
+            };
+            option.SetResourceReference(Control.ForegroundProperty, "Brush.Text");
+            body.Children.Add(option);
+        }
+        if (plan.SelectedCount > 0) Add(LogExportScope.Selected, $"仅选中的 {plan.SelectedCount} 条记录");
+        if (plan.FilteredCount is { } matches) Add(LogExportScope.Filtered, $"匹配搜索的全部 {matches} 条记录");
+        var all = plan.VocabularyOnly ? "整个生词本" : "全部翻译记录";
+        Add(LogExportScope.All, $"{all}（{plan.AllCount} 条记录{(plan.FilteredCount is null ? "" : "，忽略搜索")}）");
+        if (plan.VocabularyOnly)
+        {
+            var note = new TextBlock { Text = "相同词头仅保留所选范围内最新的一条。CSV 可导入 Anki。" };
+            note.SetResourceReference(FrameworkElement.StyleProperty, "ContentDialogBody");
+            body.Children.Add(note);
+        }
+        var answer = ContentDialog.Show(owner, $"导出{what}", body,
+            new ContentDialogButton("取消", IsCancelFocus: true), new ContentDialogButton("选择文件…"));
+        return answer == 1 && body.Children.OfType<RadioButton>().FirstOrDefault(r => r.IsChecked == true)?.Tag
+            is LogExportScope scope ? scope : null;
+    }
+
+    internal static async Task SaveAsync(Window owner, string what, Func<TextWriter, ExportFormat, int> write,
+        Action<string> tell, string unit = "条")
+    {
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = $"导出{what}",
+            Filter = ExportFile.Filter,
+            FileName = ExportFile.DefaultName(what, DateTime.Now),
+        };
+        if (dialog.ShowDialog(owner) != true) return;
+
+        var path = dialog.FileName;
+        var format = ExportFile.FormatAt(dialog.FilterIndex);
+        var written = await Task.Run(() => WriteFile(path, format, write));
+        tell($"已导出 {written} {unit}到 {Path.GetFileName(path)}。");
+    }
+
+    internal static string FailureMessage(Exception failure)
+        => failure is IOException or UnauthorizedAccessException
+            ? "导出没能完成：写不进那个位置，换个文件夹再试。"
+            : "导出没能完成，详情在日志里。";
+
     /// <summary>先写到旁边、写完再换上：中途出错不留半个文件，也不毁掉同名的旧文件。</summary>
-    private static int WriteFile<T>(
-        string path,
-        ExportFormat format,
-        Func<IEnumerable<T>> source,
-        Func<TextWriter, IEnumerable<T>, ExportFormat, int> write)
+    internal static int WriteFile(string path, ExportFormat format, Func<TextWriter, ExportFormat, int> write)
     {
         var staging = path + ".partial";
         try
@@ -84,7 +119,7 @@ internal static class ExportUi
             int count;
             using (var writer = new StreamWriter(staging, append: false, ExportFile.EncodingFor(format)))
             {
-                count = write(writer, source(), format);
+                count = write(writer, format);
             }
 
             File.Move(staging, path, overwrite: true);

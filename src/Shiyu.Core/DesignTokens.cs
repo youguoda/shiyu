@@ -108,6 +108,7 @@ public static class DesignTokens
 
     /// <summary>承担"识别控件"的描边（输入框底边、开关关态），须过非文本 3:1。</summary>
     public const string StrokeStrong = "StrokeStrong";
+    public const string SwitchThumb = "SwitchThumb";
 
     /// <summary>分隔线 = Border 的 50% 透明度——不需要新颜色，只需要一档轻。</summary>
     public const string Divider = "Divider";
@@ -116,6 +117,9 @@ public static class DesignTokens
     public const string TextSecondary = "TextSecondary";
     public const string TextTertiary = "TextTertiary";
     public const string Accent = "Accent";
+    // A system highlight is paired with its own text colour. It is not
+    // necessarily readable as an icon or link on the window background.
+    public const string AccentFill = "AccentFill";
     public const string AccentHover = "AccentHover";
     public const string AccentPressed = "AccentPressed";
     public const string AccentFloating = "AccentFloating";
@@ -148,9 +152,9 @@ public static class DesignTokens
     public static readonly string[] Slots =
     [
         Background, Surface, SurfaceInput, SurfaceSubtle, SurfaceMaterial, LayerFlyout,
-        StateHover, StatePressed, Border, CardStroke, StrokeStrong, Divider,
+        StateHover, StatePressed, Border, CardStroke, StrokeStrong, SwitchThumb, Divider,
         Text, TextSecondary, TextTertiary,
-        Accent, AccentHover, AccentPressed, AccentFloating, TextOnAccent,
+        Accent, AccentFill, AccentHover, AccentPressed, AccentFloating, TextOnAccent,
         AccentSubtle, Selected, Danger, DangerSubtle, TextOnDanger,
         FocusOuter, FocusInner, Success, Caution, Brand,
     ];
@@ -193,7 +197,7 @@ public static class DesignTokens
         (Text, SurfaceMaterial),
         (TextSecondary, SurfaceMaterial),
 
-        (TextOnAccent, Accent),
+        (TextOnAccent, AccentFill),
         (TextOnAccent, AccentHover),
         (TextOnAccent, AccentPressed),
         (Danger, Background),
@@ -215,6 +219,7 @@ public static class DesignTokens
     public static readonly (string Stroke, string Background)[] NonTextPairs =
     [
         (StrokeStrong, Surface),
+        (SwitchThumb, StrokeStrong),
         (FocusOuter, Background),
     ];
 
@@ -231,6 +236,7 @@ public static class DesignTokens
         [Border] = "#FFD0D7DE",
         [CardStroke] = "#0F000000",
         [StrokeStrong] = "#FF848D97",
+        [SwitchThumb] = "#FF1F2328",
         [Divider] = "#80D0D7DE",
         [Text] = "#FF1F2328",
         [TextSecondary] = "#FF57606A",
@@ -238,6 +244,7 @@ public static class DesignTokens
         // 4.59:1，让上面新入表的 (TextTertiary, SurfaceSubtle) 过 AA。
         [TextTertiary] = "#FF5E6C77",
         [Accent] = "#FF1A66DB",
+        [AccentFill] = "#FF1A66DB",
         [AccentHover] = "#FF2A6FD8",
         [AccentPressed] = "#FF1557C4",
         [AccentFloating] = "#EE1A66DB",
@@ -267,11 +274,13 @@ public static class DesignTokens
         [Border] = "#FF3D444D",
         [CardStroke] = "#19FFFFFF",
         [StrokeStrong] = "#FF768390",
+        [SwitchThumb] = "#FFE6E8EB",
         [Divider] = "#803D444D",
         [Text] = "#FFE6E8EB",
         [TextSecondary] = "#FFB5BCC4",
         [TextTertiary] = "#FF9BA4AD",
         [Accent] = "#FF4C8DFF",
+        [AccentFill] = "#FF4C8DFF",
         [AccentHover] = "#FF669DFF",
         [AccentPressed] = "#FF3B7DF2",
         [AccentFloating] = "#EE4C8DFF",
@@ -304,6 +313,9 @@ public static class DesignTokens
     /// without a version branch anywhere in the interface code.
     /// </summary>
     public const string FamilyIcon = "Segoe Fluent Icons, Segoe MDL2 Assets";
+
+    /// <summary>Selectable Unicode symbols (e.g. task boxes), not private UI glyphs.</summary>
+    public const string FamilySymbol = "Segoe UI Symbol, Segoe UI";
 
     // --- typography v2（票 19 / ADR-0012：控件回 14，内容字号交给用户）-----------
     // 旧 Font*（Hint/Caption/Secondary/Body/BodyLarge）与 Icon*（Small/Medium/Large）

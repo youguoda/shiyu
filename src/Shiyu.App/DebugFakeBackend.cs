@@ -29,10 +29,11 @@ internal sealed class DebugStreamingBackend : ITranslationBackend
         var piece = 0;
         for (var at = 0; at < Answer.Length; piece++)
         {
-            var due = TimeSpan.FromSeconds((double)piece / PiecesPerSecond);
-            if (due > clock.Elapsed)
+            cancellation.ThrowIfCancellationRequested();
+            var remaining = TimeSpan.FromSeconds((double)piece / PiecesPerSecond) - clock.Elapsed;
+            if (remaining > TimeSpan.Zero)
             {
-                await Task.Delay(due - clock.Elapsed, cancellation);
+                await Task.Delay(remaining, cancellation);
             }
 
             var length = Math.Min(random.Next(3, 10), Answer.Length - at);
@@ -83,6 +84,7 @@ internal sealed class DebugFakeBackend : ITranslationBackend
         TranslationRequest request,
         [EnumeratorCancellation] CancellationToken cancellation)
     {
+        cancellation.ThrowIfCancellationRequested();
         yield return Prefix;
 
         // 让出一拍：流式的形状（先出前缀、再出正文）与真实后端一致。
@@ -104,6 +106,7 @@ internal sealed class DebugFakeDictionary : IDictionaryApi
 
     public Task<DictionaryCard?> LookupAsync(string word, CancellationToken cancellation = default)
     {
+        if (cancellation.IsCancellationRequested) return Task.FromCanceled<DictionaryCard?>(cancellation);
         Interlocked.Increment(ref _lookups);
         return Task.FromResult<DictionaryCard?>(
             new DictionaryCard(word, "/probe/", [new DictionarySense("n.", ["probe sense"], [], [])]));

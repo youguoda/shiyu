@@ -52,24 +52,24 @@ public sealed class WindowsReversePasteClipboard(MessageWindow window, WindowsCl
         return null;
     }
 
-    public bool Write(string text) => writer.SetText(text);
+    public bool Write(string text, uint? expectedSequence = null) => writer.SetText(text, expectedSequence);
 
     public uint SequenceNumber() => NativeMethods.GetClipboardSequenceNumber();
 
-    public bool Restore(ClipboardBackup backup)
+    public bool Restore(ClipboardBackup backup, uint? expectedSequence = null)
     {
         if (backup.Files.Count > 0)
         {
-            return writer.SetFiles(backup.Files);
+            return writer.SetFiles(backup.Files, expectedSequence);
         }
 
         if (backup.Text is { } text)
         {
-            return writer.SetRich(text, backup.Html, backup.Rtf);
+            return writer.SetRich(text, backup.Html, backup.Rtf, expectedSequence);
         }
 
         // 原来就是空的：还原就是清空，而不是写一个空字符串。
-        return backup.Empty && writer.Clear();
+        return backup.Empty && writer.Clear(expectedSequence);
     }
 
     /// <summary>要求剪贴板已打开。</summary>

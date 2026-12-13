@@ -11,8 +11,14 @@ namespace Shiyu.Core;
 /// </summary>
 public readonly record struct PageCursor(int Pinned, long CreatedAtMs, long Id)
 {
+    // 不能查库补这一位：翻页前上一页的末条可能已经被删。
+    internal bool IsExactSearchHit { get; init; }
+
     public static PageCursor Of(Entry entry)
-        => new(entry.IsPinned ? 1 : 0, entry.CreatedAt.ToUnixTimeMilliseconds(), entry.Id);
+        => new(entry.IsPinned ? 1 : 0, entry.CreatedAt.ToUnixTimeMilliseconds(), entry.Id)
+        {
+            IsExactSearchHit = entry.IsExactSearchHit,
+        };
 }
 
 /// <summary>
@@ -120,22 +126,60 @@ public sealed partial class EntryStore : IDisposable
             Directory.CreateDirectory(directory);
         }
 
+        return Connect(databasePath, SqliteOpenMode.ReadWriteCreate);
+    }
+
+    // Startup has already selected the directory. Opening an existing library
+    // must never create the directory or silently open a replacement database.
+    internal static EntryStore OpenExisting(string databasePath)
+        => Connect(databasePath, SqliteOpenMode.ReadWrite, validate: true);
+
+    internal static EntryStore CreateLibrary(string databasePath, Action<SqliteConnection>? configure = null)
+    {
+        // Build beside the target. A full disk during schema creation cannot
+        // leave a half-initialised history.db that would be mistaken for history.
+        var stage = databasePath + ".new-" + Guid.NewGuid().ToString("N");
+        using (new FileStream(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { }
+        try
+        {
+            // No pooling: the last SQLite close checkpoints the WAL before rename.
+            using (Connect(stage, SqliteOpenMode.ReadWrite, configure: configure)) { }
+            if (File.Exists(stage + "-wal") && new FileInfo(stage + "-wal").Length != 0)
+                throw new IOException("未能完成新库写入。");
+            File.Move(stage, databasePath, overwrite: false);
+        }
+        finally
+        {
+            foreach (var suffix in new[] { "", "-wal", "-shm", "-journal" })
+                File.Delete(stage + suffix);
+        }
+        return OpenExisting(databasePath);
+    }
+
+    private static EntryStore Connect(string databasePath, SqliteOpenMode mode, bool validate = false,
+        Action<SqliteConnection>? configure = null)
+    {
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = databasePath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
+            Mode = mode,
+            Pooling = false,
         }.ToString());
-        connection.Open();
-
-        var store = new EntryStore(connection);
-        store.CreateSchema();
-        return store;
+        try
+        {
+            connection.Open();
+            if (validate && DataLocation.CheckDatabase(connection) is { } error) throw new InvalidDataException(error);
+            configure?.Invoke(connection);
+            var store = new EntryStore(connection);
+            store.CreateSchema();
+            return store;
+        }
+        catch
+        {
+            connection.Dispose();
+            throw;
+        }
     }
-
-    /// <summary>
-    /// The shape the code expects. Bumped whenever a migration is added below.
-    /// </summary>
-    private const int SchemaVersion = 17;
 
     /// <summary>
     /// The columns every list path reads: everything except the payloads that
@@ -146,7 +190,8 @@ public sealed partial class EntryStore : IDisposable
     /// </summary>
     private const string NarrowColumns = """
         id, text, source_app, created_at, kind, original_path, pinned, sub_type,
-        files, favorite, note, use_count, group_id, translated_from, image_width, image_height, ocr_text
+        files, favorite, note, use_count, group_id, translated_from, image_width, image_height, ocr_text,
+        expression_original, expression_app, expression_term
         """;
 
     /// <summary>
@@ -159,543 +204,10 @@ public sealed partial class EntryStore : IDisposable
         """;
 
     /// <summary>
-    /// What <see cref="EntrySubtype.None"/> is stored as. A value rather than
-    /// NULL, so "classified, nothing specific" and "not yet classified" are
-    /// different rows: the NULLs are exactly the ones an older build left
-    /// behind, and once the migration has filled them, plain text is never
-    /// rescanned on startup again (O-22).
-    /// </summary>
-    private const string SubtypeSentinel = "None";
-
-    /// <summary>
     /// Joins tag names into one column. A unit separator, because it cannot
     /// occur in a tag the user typed — a comma very much can.
     /// </summary>
     private const char TagSeparator = '';
-
-    private void CreateSchema()
-    {
-        // WAL keeps readers from blocking the writer and leaves the database
-        // consistent if the process is killed — the history must survive that.
-        Execute("PRAGMA journal_mode = WAL;");
-
-        // Off by default in SQLite, and without it the cascade that removes an
-        // entry's tags when the entry goes would silently not happen.
-        Execute("PRAGMA foreign_keys = ON;");
-        Execute("""
-            CREATE TABLE IF NOT EXISTS entries (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                text        TEXT    NOT NULL,
-                source_app  TEXT    NULL,
-                created_at  INTEGER NOT NULL
-            );
-            """);
-        Execute("CREATE INDEX IF NOT EXISTS idx_entries_created_at ON entries (created_at DESC);");
-
-        Migrate();
-    }
-
-    /// <summary>
-    /// Brings an older database up to date in place.
-    ///
-    /// The history is the point of this application, so migrations only ever
-    /// add: a user who upgrades must find everything they had, not an empty
-    /// list and no explanation.
-    /// </summary>
-    private void Migrate()
-    {
-        var from = ReadSchemaVersion();
-
-        if (from < 2)
-        {
-            // Text entries predate images, so they default to kind 0 and carry
-            // no thumbnail or original — exactly what an existing row means.
-            Execute("ALTER TABLE entries ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;");
-            Execute("ALTER TABLE entries ADD COLUMN thumbnail BLOB NULL;");
-            Execute("ALTER TABLE entries ADD COLUMN original_path TEXT NULL;");
-        }
-
-        if (from < 3)
-        {
-            Execute("ALTER TABLE entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
-
-            // Tags are their own rows rather than a comma-separated column, so
-            // renaming one is a single update and filtering by one is an index
-            // lookup instead of a scan with string matching.
-            Execute("""
-                CREATE TABLE IF NOT EXISTS tags (
-                    id   INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL COLLATE NOCASE UNIQUE
-                );
-                """);
-            Execute("""
-                CREATE TABLE IF NOT EXISTS entry_tags (
-                    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
-                    tag_id   INTEGER NOT NULL REFERENCES tags(id)    ON DELETE CASCADE,
-                    PRIMARY KEY (entry_id, tag_id)
-                );
-                """);
-            Execute("CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags (tag_id);");
-        }
-
-        if (from < 4)
-        {
-            // One row per source application: its icon, or a tombstone saying
-            // none was found. A thousand entries share one cached copy, and an
-            // uninstalled application keeps showing what was extracted while
-            // it was still alive.
-            Execute("""
-                CREATE TABLE IF NOT EXISTS applications (
-                    name TEXT PRIMARY KEY,
-                    icon BLOB NULL
-                );
-                """);
-        }
-
-        if (from < 5)
-        {
-            // What a text entry is — link, email, colour, path — recorded at
-            // write time so lists and filters never re-derive it per row.
-            Execute("ALTER TABLE entries ADD COLUMN sub_type TEXT NULL;");
-        }
-
-        if (from < 6)
-        {
-            // The formatted forms of a rich copy, kept for pasting back with
-            // formatting. Existing rows have none, and stay as they are.
-            Execute("ALTER TABLE entries ADD COLUMN html TEXT NULL;");
-            Execute("ALTER TABLE entries ADD COLUMN rtf TEXT NULL;");
-        }
-
-        if (from < 7)
-        {
-            // A file copy's paths, newline-joined and capped. Existing rows
-            // have none, and stay as they are.
-            Execute("ALTER TABLE entries ADD COLUMN files TEXT NULL;");
-        }
-
-        if (from < 8)
-        {
-            // Organisation, not content: a favourite belongs to a collection
-            // without moving; a note is the entry's public face; a use count
-            // remembers how often the entry came back.
-            Execute("ALTER TABLE entries ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;");
-            Execute("ALTER TABLE entries ADD COLUMN note TEXT NULL;");
-            Execute("ALTER TABLE entries ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0;");
-        }
-
-        if (from < 9)
-        {
-            // Groups are vertical containment — "this entry belongs to that
-            // pile" — as against tags, which are horizontal labels for
-            // filtering. Deleting a group orphans nothing: the foreign key
-            // nulls the column and the entry simply returns to ungrouped.
-            Execute("""
-                CREATE TABLE IF NOT EXISTS groups (
-                    id       INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name     TEXT    NOT NULL,
-                    icon     TEXT    NULL,
-                    position INTEGER NOT NULL DEFAULT 0,
-                    hidden   INTEGER NOT NULL DEFAULT 0
-                );
-                """);
-            Execute("ALTER TABLE entries ADD COLUMN group_id INTEGER NULL REFERENCES groups(id) ON DELETE SET NULL;");
-            Execute("CREATE INDEX IF NOT EXISTS idx_entries_group ON entries (group_id);");
-        }
-
-        if (from < 10)
-        {
-            // A translation the user chose to keep, linked to the entry it
-            // came from. The link is a reference, not a leash: delete the
-            // original and the translation stays, merely unlinked.
-            Execute("ALTER TABLE entries ADD COLUMN translated_from INTEGER NULL REFERENCES entries(id) ON DELETE SET NULL;");
-        }
-
-        if (from < 11)
-        {
-            // The original image's pixel size, so the preview panel can pick
-            // its final size from the database without loading a thing. Rows
-            // that predate the column get theirs read back out of the
-            // thumbnail header — same aspect, and it is already in the row.
-            Execute("ALTER TABLE entries ADD COLUMN image_width INTEGER NOT NULL DEFAULT 0;");
-            Execute("ALTER TABLE entries ADD COLUMN image_height INTEGER NOT NULL DEFAULT 0;");
-            BackfillImageSizes();
-        }
-
-        if (from < 12)
-        {
-            // Every list path — Recent, Page, Find, Search — orders by this
-            // exact triple. Without the index each of those is a full scan
-            // plus a sort; with it, a page is an index walk that stops at the
-            // limit (O-22). It lives here rather than in CreateSchema because
-            // the last column of the triple only exists from version 9 on.
-            Execute("""
-                CREATE INDEX IF NOT EXISTS idx_entries_order
-                ON entries (pinned DESC, created_at DESC, id DESC);
-                """);
-
-            // One-time version of the subtype backfill that used to run on
-            // every open. Rows written since subtypes existed store a value at
-            // write time — 'None' when there is nothing more specific — so the
-            // only rows with a NULL are ones an older build left behind. This
-            // pass classifies those and stamps the rest, after which NULL never
-            // recurs and the every-startup rescan is gone (O-22).
-            BackfillSubtypesOnce();
-        }
-
-        if (from < 13)
-        {
-            // The wide payloads — thumbnails, HTML, RTF — leave the entries
-            // table for a side table keyed by the same id. In the old layout
-            // they sat before pinned and note in every record, so listing a
-            // page walked each row's overflow pages even though the list
-            // never wanted the payloads (O-22).
-            SplitBlobsIntoSideTable();
-        }
-
-        if (from < 14)
-        {
-            // The trigram full-text index that finally makes Chinese search
-            // indexable (O-22): the default tokeniser refuses to segment
-            // Chinese, which is why search was a LIKE scan for so long. A
-            // trigram index keeps substring semantics — every three-character
-            // window of the text is a token — so 剪贴板 finds 剪贴板历史
-            // exactly as LIKE did, without walking the table.
-            CreateFullTextIndex();
-        }
-
-        if (from < 15)
-        {
-            // 翻译记录（用户需求 2026-10-09）：翻译框与反向输入框的每次翻译一行，与剪贴板
-            // 条目分开——它们不进窄条，按自己的周期清空，删掉也不碰任何条目。
-            Execute("""
-                CREATE TABLE IF NOT EXISTS translation_log (
-                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                    original    TEXT    NOT NULL,
-                    translated  TEXT    NOT NULL,
-                    origin      TEXT    NOT NULL,
-                    template    TEXT    NOT NULL,
-                    created_at  INTEGER NOT NULL
-                );
-                """);
-            Execute("CREATE INDEX IF NOT EXISTS idx_translation_log_created_at ON translation_log (created_at DESC);");
-        }
-
-        // 生词本（评审 2026-10-16 F-09）：翻译记录多一列，存收进生词本时那张词典卡的要点（JSON）。按列在不在判断，
-        // 不按版本号：旧版拾语打开过新库会把 user_version 改回去，再回到新版时不能因为"列已存在"起不来。
-        if (from < 16 && !HasColumn("vocabulary", "translation_log"))
-        {
-            Execute("ALTER TABLE translation_log ADD COLUMN vocabulary TEXT NULL;");
-        }
-
-        // 图里的字（评审 2026-10-16 F-07）：条目多一列 ocr_text（NULL = 还没认过，空串 = 认过、没有字），全文索引
-        // 加这一列，复制过的截图搜其中的词也能搜到。同样按列在不在判断。
-        if (from < 17)
-        {
-            WidenFullTextIndex();
-        }
-
-        // translated_from 指向原条目、删原条目时置空（ON DELETE SET NULL）：没有索引时，每删一行 SQLite 都要扫一遍
-        // 全表找指向它的行——两万条的库按保留期清掉一万七千条要一分多钟（QA F-03，2026-10-23）。不看版本号：
-        // 旧版打开过的库也该有，IF NOT EXISTS 让它只建一次。
-        Execute("CREATE INDEX IF NOT EXISTS idx_entries_translated_from ON entries (translated_from);");
-
-        if (from != SchemaVersion)
-        {
-            Execute($"PRAGMA user_version = {SchemaVersion};");
-        }
-    }
-
-    /// <summary>
-    /// Fills <c>image_width</c>/<c>image_height</c> for image rows that have
-    /// neither, from the thumbnail's IHDR chunk. Idempotent by the WHERE
-    /// clause, so a database that arrives half-backfilled finishes the job on
-    /// the next open.
-    /// </summary>
-    private void BackfillImageSizes()
-    {
-        using var read = _connection.CreateCommand();
-        read.CommandText = "SELECT id, thumbnail FROM entries WHERE kind = 1 AND image_width = 0;";
-        var pending = new List<(long Id, int Width, int Height)>();
-
-        using (read)
-        {
-            using var reader = read.ExecuteReader();
-            while (reader.Read())
-            {
-                if (reader.GetValue(1) is byte[] { Length: > 0 } png
-                    && PngSize.Read(png) is { } size)
-                {
-                    pending.Add((reader.GetInt64(0), size.Width, size.Height));
-                }
-            }
-        }
-
-        if (pending.Count == 0)
-        {
-            return;
-        }
-
-        using var write = _connection.CreateCommand();
-        write.CommandText = """
-            UPDATE entries SET image_width = $w, image_height = $h WHERE id = $id;
-            """;
-        var id = write.CreateParameter();
-        id.ParameterName = "$id";
-        var width = write.CreateParameter();
-        width.ParameterName = "$w";
-        var height = write.CreateParameter();
-        height.ParameterName = "$h";
-        write.Parameters.AddRange([id, width, height]);
-
-        foreach (var (rowId, w, h) in pending)
-        {
-            id.Value = rowId;
-            width.Value = w;
-            height.Value = h;
-            write.ExecuteNonQuery();
-        }
-    }
-
-    /// <summary>
-    /// Classifies any rows recorded before subtypes existed, and stamps the
-    /// rest with the 'None' sentinel — see <see cref="SubtypeSentinel"/>.
-    ///
-    /// Runs once, from the migration that owns it, not on every open: the
-    /// every-open version re-selected all plain text forever because plain
-    /// text was stored as NULL and NULL was exactly what it looked for.
-    /// Interrupted mid-run it simply runs again — version 12 is only stamped
-    /// after the last row is non-NULL — so a killed upgrade finishes itself on
-    /// the next open.
-    /// </summary>
-    private void BackfillSubtypesOnce()
-    {
-        var updates = new List<(long id, string subtype)>();
-
-        // The reader is fully closed before any write: SQLite allows one
-        // statement at a time per connection, and a cursor held open across
-        // the update turns a routine backfill into a lock error.
-        using (var read = _connection.CreateCommand())
-        {
-            read.CommandText = "SELECT id, text FROM entries WHERE sub_type IS NULL AND kind = 0;";
-
-            using var reader = read.ExecuteReader();
-            while (reader.Read())
-            {
-                updates.Add((reader.GetInt64(0), SubtypeClassifier.Detect(reader.GetString(1)).ToString()));
-            }
-        }
-
-        if (updates.Count == 0)
-        {
-            return;
-        }
-
-        using var transaction = _connection.BeginTransaction();
-
-        using var update = _connection.CreateCommand();
-        update.Transaction = transaction;
-        update.CommandText = "UPDATE entries SET sub_type = $subtype WHERE id = $id;";
-        var subtypeParameter = update.CreateParameter();
-        subtypeParameter.ParameterName = "$subtype";
-        update.Parameters.Add(subtypeParameter);
-        var idParameter = update.CreateParameter();
-        idParameter.ParameterName = "$id";
-        update.Parameters.Add(idParameter);
-
-        foreach (var (id, subtype) in updates)
-        {
-            subtypeParameter.Value = subtype;
-            idParameter.Value = id;
-            update.ExecuteNonQuery();
-        }
-
-        transaction.Commit();
-    }
-
-    /// <summary>
-    /// Copies thumbnail/html/rtf from the entries table into
-    /// <c>entry_blobs</c>, then drops the old columns.
-    ///
-    /// The copy runs in batches, each its own transaction, so an upgrade of a
-    /// large history never holds one unbounded transaction open. Both
-    /// statements of a batch are keyed on "has a payload AND already has a
-    /// side-table row", which makes the whole pass idempotent: interrupted at
-    /// any point, the next open simply continues with the rows that still
-    /// carry payloads — version 13 is stamped only after the last one moved.
-    ///
-    /// The copy is pure SQL (INSERT…SELECT) rather than read-into-memory:
-    /// a batch of five hundred rich entries can be half a gigabyte, and the
-    /// per-batch payload never needs to exist in the process at all.
-    /// </summary>
-    private void SplitBlobsIntoSideTable()
-    {
-        Execute("""
-            CREATE TABLE IF NOT EXISTS entry_blobs (
-                entry_id  INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
-                thumbnail BLOB NULL,
-                html      TEXT NULL,
-                rtf       TEXT NULL
-            );
-            """);
-
-        // A database arriving here through the version ladder always has the
-        // three columns — version 2 added them long before this step runs. The
-        // guard is for the one shape that can arrive without them: a database
-        // whose version was set back by hand (tests simulate old versions that
-        // way), where there is simply nothing to move.
-        if (!HasColumn("thumbnail"))
-        {
-            return;
-        }
-
-        const int batch = 500;
-
-        while (true)
-        {
-            using var write = _connection.BeginTransaction();
-
-            long copied;
-            using (var copy = _connection.CreateCommand())
-            {
-                copy.Transaction = write;
-                copy.CommandText = $"""
-                    INSERT INTO entry_blobs (entry_id, thumbnail, html, rtf)
-                    SELECT id, thumbnail, html, rtf FROM entries
-                    WHERE (thumbnail IS NOT NULL OR html IS NOT NULL OR rtf IS NOT NULL)
-                      AND NOT EXISTS (SELECT 1 FROM entry_blobs b WHERE b.entry_id = entries.id)
-                    LIMIT {batch}
-                    RETURNING entry_id;
-                    """;
-                using var reader = copy.ExecuteReader();
-                copied = 0;
-                while (reader.Read())
-                {
-                    copied++;
-                }
-            }
-
-            using (var clear = _connection.CreateCommand())
-            {
-                clear.Transaction = write;
-                clear.CommandText = """
-                    UPDATE entries SET thumbnail = NULL, html = NULL, rtf = NULL
-                    WHERE (thumbnail IS NOT NULL OR html IS NOT NULL OR rtf IS NOT NULL)
-                      AND EXISTS (SELECT 1 FROM entry_blobs b WHERE b.entry_id = entries.id);
-                    """;
-                clear.ExecuteNonQuery();
-            }
-
-            write.Commit();
-
-            if (copied < batch)
-            {
-                break;
-            }
-        }
-
-        // Drop rather than abandon: a column left in the schema would keep
-        // collecting writes. DROP COLUMN hides the column but leaves its bytes
-        // in the file, so old rows would still pay the overflow-page walk —
-        // VACUUM rewrites every row through the new schema, which is what
-        // turns "narrow rows" from an aspiration into a property of the file.
-        // It runs once, here, outside any transaction, as VACUUM requires.
-        Execute("ALTER TABLE entries DROP COLUMN thumbnail;");
-        Execute("ALTER TABLE entries DROP COLUMN html;");
-        Execute("ALTER TABLE entries DROP COLUMN rtf;");
-        Execute("VACUUM;");
-    }
-
-    /// <summary>
-    /// The trigram full-text index over the entries' text, and the triggers
-    /// that keep it in step with every write path — including the ones inside
-    /// an import transaction, which is exactly why sync lives in triggers
-    /// rather than at call sites: a rollback rolls the index back with the
-    /// rows, and no future write path can forget it.
-    ///
-    /// External content (<c>content='entries'</c>): the text is stored once,
-    /// in the table that owns it; the index holds only the trigrams. The
-    /// 'delete' commands in the triggers hand FTS the old text because with
-    /// external content it cannot re-read what is already gone.
-    ///
-    /// The rebuild command repopulates from the content table in one atomic
-    /// statement, so a database that arrives mid-upgrade either has the whole
-    /// index or none of it, and the migration simply runs again.
-    /// </summary>
-    private void CreateFullTextIndex()
-    {
-        // 索引里有图里认出来的字（评审 2026-10-16 F-07），外部内容表按列名回 entries 取，列得先在。
-        if (!HasColumn("ocr_text"))
-        {
-            Execute("ALTER TABLE entries ADD COLUMN ocr_text TEXT NULL;");
-        }
-
-        Execute("""
-            CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
-                text,
-                ocr_text,
-                tokenize = 'trigram',
-                content = 'entries',
-                content_rowid = 'id');
-            """);
-
-        Execute("""
-            CREATE TRIGGER IF NOT EXISTS entries_fts_insert AFTER INSERT ON entries BEGIN
-                INSERT INTO entries_fts (rowid, text, ocr_text) VALUES (new.id, new.text, new.ocr_text);
-            END;
-            """);
-        Execute("""
-            CREATE TRIGGER IF NOT EXISTS entries_fts_delete AFTER DELETE ON entries BEGIN
-                INSERT INTO entries_fts (entries_fts, rowid, text, ocr_text) VALUES ('delete', old.id, old.text, old.ocr_text);
-            END;
-            """);
-        Execute("""
-            CREATE TRIGGER IF NOT EXISTS entries_fts_update AFTER UPDATE OF text, ocr_text ON entries BEGIN
-                INSERT INTO entries_fts (entries_fts, rowid, text, ocr_text) VALUES ('delete', old.id, old.text, old.ocr_text);
-                INSERT INTO entries_fts (rowid, text, ocr_text) VALUES (new.id, new.text, new.ocr_text);
-            END;
-            """);
-
-        Execute("INSERT INTO entries_fts (entries_fts) VALUES ('rebuild');");
-    }
-
-    /// <summary>
-    /// 全文索引从一列（text）换成两列（text、ocr_text）（评审 2026-10-16 F-07）：拆掉旧的表与三个触发器、照新样子
-    /// 重建、整表重灌。已经是两列的（旧版改回过版本号的库）不动——按索引里有没有那一列判断，不按版本号。
-    /// </summary>
-    private void WidenFullTextIndex()
-    {
-        if (HasColumn("ocr_text", "entries_fts"))
-        {
-            return;
-        }
-
-        Execute("DROP TRIGGER IF EXISTS entries_fts_insert;");
-        Execute("DROP TRIGGER IF EXISTS entries_fts_delete;");
-        Execute("DROP TRIGGER IF EXISTS entries_fts_update;");
-        Execute("DROP TABLE IF EXISTS entries_fts;");
-        CreateFullTextIndex();
-    }
-
-    private int ReadSchemaVersion()
-    {
-        using var command = _connection.CreateCommand();
-        command.CommandText = "PRAGMA user_version;";
-        var version = Convert.ToInt32(command.ExecuteScalar());
-
-        // A database created before versioning began still has the original
-        // three columns and reports zero; treat it as version 1.
-        return version == 0 && HasColumn("kind") ? 2 : Math.Max(version, 1);
-    }
-
-    private bool HasColumn(string name, string table = "entries")
-    {
-        using var command = _connection.CreateCommand();
-        command.CommandText = "SELECT COUNT(*) FROM pragma_table_info($table) WHERE name = $name;";
-        command.Parameters.AddWithValue("$table", table);
-        command.Parameters.AddWithValue("$name", name);
-        return Convert.ToInt32(command.ExecuteScalar()) > 0;
-    }
 
     public Entry Append(
         string text,
@@ -1011,9 +523,9 @@ public sealed partial class EntryStore : IDisposable
         return ReadEntries(command);
     }
 
-    /// <summary>Image entries whose original is older than the cutoff.</summary>
+    /// <summary>Oldest originals first. A sweep advances even past locked files that remain eligible.</summary>
     public IReadOnlyList<Entry> ImagesWithOriginalsBefore(
-        DateTimeOffset cutoff, int limit, bool keepFavorites = false, bool keepPinned = false)
+        DateTimeOffset cutoff, int limit, bool keepFavorites = false, bool keepPinned = false, PageCursor? after = null)
     {
         lock (_gate)
         {
@@ -1024,11 +536,14 @@ public sealed partial class EntryStore : IDisposable
                 FROM entries
                 WHERE kind = $kind AND original_path IS NOT NULL AND created_at < $cutoff
                   AND NOT ({ProtectedConditionFor(keepFavorites, keepPinned)})
-                ORDER BY created_at ASC
+                  AND (created_at, id) > ($afterTime, $afterId)
+                ORDER BY created_at ASC, id ASC
                 LIMIT $limit;
                 """;
             command.Parameters.AddWithValue("$kind", (int)EntryKind.Image);
             command.Parameters.AddWithValue("$cutoff", cutoff.ToUnixTimeMilliseconds());
+            command.Parameters.AddWithValue("$afterTime", after?.CreatedAtMs ?? long.MinValue);
+            command.Parameters.AddWithValue("$afterId", after?.Id ?? 0);
             command.Parameters.AddWithValue("$limit", limit);
 
             return ReadEntries(command);
@@ -1120,19 +635,20 @@ public sealed partial class EntryStore : IDisposable
                 SELECT {NarrowColumns},
                        {TagsColumn}
                 FROM entries
-                WHERE {TextContains(query, command)}
+                WHERE {TextContains(query, command)} OR {ExpressionContains("$original")}
                 ORDER BY pinned DESC, created_at DESC, id DESC
                 LIMIT $limit OFFSET $offset;
                 """;
             command.Parameters.AddWithValue("$limit", limit);
             command.Parameters.AddWithValue("$offset", offset);
+            command.Parameters.AddWithValue("$original", $"%{EscapeForLike(query)}%");
 
             return ReadEntries(command);
         }
     }
 
     /// <summary>
-    /// Finds entries matching every part of the filter, newest first.
+    /// 置顶在前；搜索时完整正文匹配排在其余命中前，各组内仍按时间倒序。
     ///
     /// One query rather than filtering a search in memory: combining a keyword
     /// with a date range has to narrow the whole history, not just whatever
@@ -1147,22 +663,24 @@ public sealed partial class EntryStore : IDisposable
 
             using var command = _connection.CreateCommand();
 
-            BuildFilterConditions(filter, command, conditions);
-            AddCursorCondition(command, conditions, after);
+            var query = BuildFilterConditions(filter, command, conditions);
+            var ranked = query is not null;
+            if (query is not null) command.Parameters.AddWithValue("$exact", query.Phrase);
+            AddCursorCondition(command, conditions, after, ranked);
 
             var where = conditions.Count == 0 ? string.Empty : "WHERE " + string.Join(" AND ", conditions);
 
             command.CommandText = $"""
-                SELECT {NarrowColumns},
+                SELECT {NarrowColumns}, {(ranked ? ExactHit + " AS exact_hit," : "")}
                        {TagsColumn}
                 FROM entries
                 {where}
-                ORDER BY pinned DESC, created_at DESC, id DESC
+                ORDER BY pinned DESC, {(ranked ? "exact_hit DESC," : "")} created_at DESC, id DESC
                 LIMIT $limit;
                 """;
             command.Parameters.AddWithValue("$limit", limit);
 
-            return ReadEntries(command);
+            return ReadEntries(command, ranked);
         }
     }
 
@@ -1193,16 +711,28 @@ public sealed partial class EntryStore : IDisposable
     /// <paramref name="command"/>. Shared by the paged reader and the counter
     /// so the two can never disagree about what a filter means.
     /// </summary>
-    private static void BuildFilterConditions(HistoryFilter filter, SqliteCommand command, List<string> conditions)
+    private static HistoryQuery? BuildFilterConditions(HistoryFilter filter, SqliteCommand command, List<string> conditions)
     {
-        if (!string.IsNullOrWhiteSpace(filter.Query))
+        var query = HistoryQuery.Parse(filter.Query);
+        if (query is not null)
         {
-            // The note is searchable alongside the text: "the brand blue one"
-            // has to find the entry whose content is a bare hex code. The
-            // note is short and unindexed, so it stays a LIKE either way —
-            // only the text has a trigram index worth consulting.
-            conditions.Add($"({TextContains(filter.Query, command)} OR note LIKE $notePattern ESCAPE '\\')");
-            command.Parameters.AddWithValue("$notePattern", $"%{EscapeForLike(filter.Query)}%");
+            // 每个词必须命中同一条记录中的任一字段。参数只按序号命名，用户文字不拼进 SQL。
+            for (var i = 0; i < query.Terms.Count; i++)
+            {
+                var term = query.Terms[i];
+                var match = TextContains(term, command, i);
+                var field = $"$field{i}";
+                command.Parameters.AddWithValue(field, $"%{EscapeForLike(term)}%");
+                // 只输入一个字母时，不让常见应用名淹没正文（例如 e 匹配 explorer）。
+                var source = term.Length > 1 ? $" OR source_app LIKE {field} ESCAPE '\\'" : "";
+                conditions.Add($"({match} OR {ExpressionContains(field)} OR note LIKE {field} ESCAPE '\\'{source})");
+            }
+        }
+
+        if (filter.Expressions is { } expression)
+        {
+            conditions.Add("expression_original IS NOT NULL");
+            if (expression == ExpressionFilter.Terms) conditions.Add("expression_term = 1");
         }
 
         if (filter.Favorite is { } favoriteOnly && favoriteOnly)
@@ -1258,6 +788,8 @@ public sealed partial class EntryStore : IDisposable
             conditions.Add("group_id = $group");
             command.Parameters.AddWithValue("$group", group);
         }
+
+        return query;
     }
 
     /// <summary>
@@ -1304,7 +836,9 @@ public sealed partial class EntryStore : IDisposable
     /// above it — which is what OFFSET does, every page, again. Nothing is
     /// added for the first page.
     /// </summary>
-    private static void AddCursorCondition(SqliteCommand command, List<string> conditions, PageCursor? after)
+    private const string ExactHit = "(pinned = 0 AND text = $exact COLLATE NOCASE)";
+
+    private static void AddCursorCondition(SqliteCommand command, List<string> conditions, PageCursor? after, bool ranked = false)
     {
         if (after is not { } cursor)
         {
@@ -1314,7 +848,15 @@ public sealed partial class EntryStore : IDisposable
         command.Parameters.AddWithValue("$cursorPinned", cursor.Pinned);
         command.Parameters.AddWithValue("$cursorCreatedAt", cursor.CreatedAtMs);
         command.Parameters.AddWithValue("$cursorId", cursor.Id);
-        conditions.Add("(pinned, created_at, id) < ($cursorPinned, $cursorCreatedAt, $cursorId)");
+        if (ranked)
+        {
+            command.Parameters.AddWithValue("$cursorExact", cursor.IsExactSearchHit ? 1 : 0);
+            conditions.Add($"(pinned, {ExactHit}, created_at, id) < ($cursorPinned, $cursorExact, $cursorCreatedAt, $cursorId)");
+        }
+        else
+        {
+            conditions.Add("(pinned, created_at, id) < ($cursorPinned, $cursorCreatedAt, $cursorId)");
+        }
     }
 
     public int Count()
@@ -1448,13 +990,16 @@ public sealed partial class EntryStore : IDisposable
     }
 
     /// <summary>Returns whether there was anything to delete.</summary>
-    public bool Delete(long id)
+    public bool Delete(long id) => Delete(id, keepFavorites: false, keepPinned: false);
+
+    /// <summary>Guard a bar action against marker changes since its card was drawn.</summary>
+    public bool Delete(long id, bool keepFavorites, bool keepPinned)
         => Write(() =>
         {
             lock (_gate)
             {
                 using var command = _connection.CreateCommand();
-                command.CommandText = "DELETE FROM entries WHERE id = $id;";
+                command.CommandText = $"DELETE FROM entries WHERE id = $id AND NOT ({ProtectedConditionFor(keepFavorites, keepPinned)});";
                 command.Parameters.AddWithValue("$id", id);
                 var removed = command.ExecuteNonQuery() > 0;
                 if (removed)
@@ -1557,17 +1102,18 @@ public sealed partial class EntryStore : IDisposable
     /// characters there is no trigram to match, and the narrow table is
     /// scanned the old way.
     /// </summary>
-    private static string TextContains(string query, SqliteCommand command)
+    private static string TextContains(string query, SqliteCommand command, int index = 0)
     {
-        if (query.Length >= 3)
+        // FTS5 trigram 数 Unicode 码点，不是 UTF-16 长度（例如「😀图」只有两个）。
+        if (query.EnumerateRunes().Take(3).Count() == 3)
         {
-            command.Parameters.AddWithValue("$ftsQuery", "\"" + query.Replace("\"", "\"\"") + "\"");
-            return "id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH $ftsQuery)";
+            command.Parameters.AddWithValue($"$ftsQuery{index}", "\"" + query.Replace("\"", "\"\"") + "\"");
+            return $"id IN (SELECT rowid FROM entries_fts WHERE entries_fts MATCH $ftsQuery{index})";
         }
 
         // 图里认出来的字（评审 2026-10-16 F-07）短到全文索引够不着时，同样逐行比。
-        command.Parameters.AddWithValue("$textPattern", $"%{EscapeForLike(query)}%");
-        return "(text LIKE $textPattern ESCAPE '\\' OR ocr_text LIKE $textPattern ESCAPE '\\')";
+        command.Parameters.AddWithValue($"$textPattern{index}", $"%{EscapeForLike(query)}%");
+        return $"(text LIKE $textPattern{index} ESCAPE '\\' OR ocr_text LIKE $textPattern{index} ESCAPE '\\')";
     }
 
     /// <summary>
@@ -1617,13 +1163,15 @@ public sealed partial class EntryStore : IDisposable
     /// list query carries no thumbnail and no formatted forms, and the caller
     /// that needs them asks <see cref="BlobsOf"/> or <see cref="Get"/>.
     /// </summary>
-    private static IReadOnlyList<Entry> ReadEntries(SqliteCommand command)
+    private static IReadOnlyList<Entry> ReadEntries(SqliteCommand command, bool ranked = false)
     {
         var entries = new List<Entry>();
         using var reader = command.ExecuteReader();
         while (reader.Read())
         {
-            entries.Add(ReadNarrowRow(reader, reader.FieldCount - 1));
+            var entry = ReadNarrowRow(reader, reader.FieldCount - 1);
+            entries.Add(ranked && reader.GetBoolean(reader.FieldCount - 2)
+                ? entry with { IsExactSearchHit = true } : entry);
         }
 
         return entries;
@@ -1680,6 +1228,8 @@ public sealed partial class EntryStore : IDisposable
             ImageWidth = reader.GetInt32(14),
             ImageHeight = reader.GetInt32(15),
             OcrText = reader.IsDBNull(16) ? null : reader.GetString(16),
+            Expression = reader.IsDBNull(17) ? null : new ExpressionInfo(reader.GetString(17),
+                reader.IsDBNull(18) ? null : reader.GetString(18), reader.GetBoolean(19)),
 
             // Joined in rather than fetched per row: a list of a hundred
             // entries would otherwise be a hundred extra queries.
@@ -1751,13 +1301,6 @@ public sealed partial class EntryStore : IDisposable
                 transaction.Dispose();
             }
         }
-    }
-
-    private void Execute(string sql)
-    {
-        using var command = _connection.CreateCommand();
-        command.CommandText = sql;
-        command.ExecuteNonQuery();
     }
 
     public void Dispose()

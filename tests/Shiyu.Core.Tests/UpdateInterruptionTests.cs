@@ -8,7 +8,7 @@ namespace Shiyu.Core.Tests;
 
 /// <summary>
 /// 更新中断的端到端语义（测试调研 P0-4）：截断的下载、校验和不符、缺签名资产——
-/// 每一种拒绝都要 (a) 如实报错、(b) 清空暂存区（没有半截安装包）。本地 HttpListener
+/// 每一种拒绝都要 (a) 如实报错、(b) 清空暂存区（没有半截安装包）。本地 TcpListener
 /// 扮演发布源；验签用测试自产的 ECDSA 密钥对（公钥经构造器注入，不碰内置公钥）。
 /// </summary>
 public class UpdateInterruptionTests : IDisposable
@@ -22,6 +22,17 @@ public class UpdateInterruptionTests : IDisposable
     private readonly byte[] _signature;
     private readonly byte[] _sha256Line;
     private readonly string _publicKeyPem;
+    private readonly HttpClient _http = new(new LocalOnly());
+
+    // A truncated zip triggers mirror failover. Never send even this synthetic
+    // URL to an external service, and do not use the machine's configured proxy.
+    private sealed class LocalOnly() : DelegatingHandler(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+            => request.RequestUri is { IsLoopback: true }
+                ? base.SendAsync(request, token)
+                : throw new HttpRequestException("No external mirrors in local tests.");
+    }
 
     public UpdateInterruptionTests()
     {
@@ -46,6 +57,7 @@ public class UpdateInterruptionTests : IDisposable
 
     public void Dispose()
     {
+        _http.Dispose();
         try { Directory.Delete(_dataDirectory, recursive: true); } catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
@@ -76,7 +88,7 @@ public class UpdateInterruptionTests : IDisposable
     {
         using var server = new ProbeSource(_zip, _signature, _sha256Line, truncateAt: 100);
         var orchestrator = new UpdateOrchestrator(
-            new HttpClient(), _dataDirectory, UpdateChannel.Default, _publicKeyPem);
+            _http, _dataDirectory, UpdateChannel.Default, _publicKeyPem);
 
         var (ok, error) = await orchestrator.DownloadAsync(Manifest(server.Prefix, truncate: true), null, CancellationToken.None);
 
@@ -90,7 +102,7 @@ public class UpdateInterruptionTests : IDisposable
     {
         using var server = new ProbeSource(_zip, _signature, Encoding.ASCII.GetBytes("0000000000000000000000000000000000000000000000000000000000000000  shiyu-win-x64.zip"), truncateAt: null);
         var orchestrator = new UpdateOrchestrator(
-            new HttpClient(), _dataDirectory, UpdateChannel.Default, _publicKeyPem);
+            _http, _dataDirectory, UpdateChannel.Default, _publicKeyPem);
 
         var (ok, error) = await orchestrator.DownloadAsync(Manifest(server.Prefix), null, CancellationToken.None);
 
@@ -104,7 +116,7 @@ public class UpdateInterruptionTests : IDisposable
     {
         using var server = new ProbeSource(_zip, _signature, _sha256Line, truncateAt: null);
         var orchestrator = new UpdateOrchestrator(
-            new HttpClient(), _dataDirectory, UpdateChannel.Default, _publicKeyPem);
+            _http, _dataDirectory, UpdateChannel.Default, _publicKeyPem);
 
         var (ok, error) = await orchestrator.DownloadAsync(Manifest(server.Prefix), null, CancellationToken.None);
 
@@ -119,7 +131,7 @@ public class UpdateInterruptionTests : IDisposable
     {
         using var server = new ProbeSource(_zip, _signature, _sha256Line, truncateAt: null);
         var orchestrator = new UpdateOrchestrator(
-            new HttpClient(), _dataDirectory, UpdateChannel.Default, _publicKeyPem);
+            _http, _dataDirectory, UpdateChannel.Default, _publicKeyPem);
 
         var (ok, error) = await orchestrator.DownloadAsync(Manifest(server.Prefix, withSignature: false), null, CancellationToken.None);
 
@@ -142,7 +154,7 @@ public class UpdateInterruptionTests : IDisposable
             _routes["/assets/shiyu-win-x64.zip.sha256"] = sha256;
             _truncate = truncateAt is not null;
 
-            _listener = System.Net.Sockets.TcpListener.Create(0);
+            _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
             Prefix = $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/";
             _ = Task.Run(ListenLoop);

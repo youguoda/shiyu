@@ -71,16 +71,28 @@ internal static class ContentDialog
 
         var surface = new Border();
         surface.SetResourceReference(FrameworkElement.StyleProperty, "ContentDialogSurface");
-        surface.Width = 440;
+        surface.MaxWidth = 440;
         surface.VerticalAlignment = VerticalAlignment.Center;
-        surface.Margin = new Thickness(24, 0, 24, 0);
+        surface.Margin = new Thickness(16, 8, 16, 8);
 
-        var panel = new StackPanel();
+        var panel = new Grid();
+        panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        panel.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        panel.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var heading = new TextBlock { Text = title, Margin = new Thickness(0, 0, 0, 12) };
+        var heading = new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) };
         heading.SetResourceReference(FrameworkElement.StyleProperty, "ContentDialogTitle");
         panel.Children.Add(heading);
 
+        // Reserve heading and actions before measuring the body. Large
+        // messages can scroll without pushing Cancel outside a short owner.
+        var scroll = body as ScrollViewer ?? new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+        };
+        Grid.SetRow(scroll, 1);
+        panel.Children.Add(scroll);
         if (body is string text)
         {
             var message = new TextBlock
@@ -91,22 +103,23 @@ internal static class ContentDialog
             };
             message.SetResourceReference(FrameworkElement.StyleProperty, "ContentDialogBody");
             message.SetResourceReference(TextBlock.LineHeightProperty, "Line.CaptionMulti");
-            panel.Children.Add(message);
+            scroll.Content = message;
         }
-        else if (body is FrameworkElement element)
+        else if (body is FrameworkElement element && element != scroll)
         {
             element.Margin = new Thickness(0, 0, 0, 4);
-            panel.Children.Add(element);
+            scroll.Content = element;
         }
 
-        var row = new StackPanel
+        var row = new WrapPanel
         {
-            Orientation = Orientation.Horizontal,
             HorizontalAlignment = HorizontalAlignment.Right,
-            Margin = new Thickness(0, 20, 0, 0),
+            Margin = new Thickness(0, 12, 0, 0),
         };
+        Grid.SetRow(row, 2);
 
         Button? cancelFocus = null;
+        Button? fallback = null;
         foreach (var (button, index) in buttons.Select((button, index) => (button, index)))
         {
             var captured = index;
@@ -115,14 +128,14 @@ internal static class ContentDialog
                 Content = button.Text,
                 Padding = new Thickness(16, 5, 16, 5),
                 MinWidth = 96,
-                Margin = new Thickness(0, 0, row.Children.Count == 0 ? 0 : 8, 0),
+                Margin = new Thickness(row.Children.Count == 0 ? 0 : 8, 8, 0, 0),
                 Cursor = Cursors.Hand,
             };
 
             switch (button.Style)
             {
                 case ContentDialogButtonStyle.Accent:
-                    view.SetResourceReference(Control.BackgroundProperty, "Brush.Accent");
+                    view.SetResourceReference(Control.BackgroundProperty, "Brush.AccentFill");
                     view.SetResourceReference(Control.ForegroundProperty, "Brush.TextOnAccent");
                     view.BorderThickness = new Thickness(0);
                     break;
@@ -138,6 +151,7 @@ internal static class ContentDialog
             {
                 cancelFocus = view;
             }
+            if (button.Style != ContentDialogButtonStyle.Danger) fallback = view;
 
             view.Click += (_, _) =>
             {
@@ -168,7 +182,7 @@ internal static class ContentDialog
 
         window.Loaded += (_, _) =>
         {
-            (cancelFocus ?? row.Children.OfType<Button>().Last()).Focus();
+            (cancelFocus ?? fallback)?.Focus();
         };
 
         window.Owner = owner;

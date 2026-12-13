@@ -64,6 +64,44 @@ public class TranslationHistoryTests
     }
 
     [Fact]
+    public void Saving_a_pair_finds_the_latest_text_source_beyond_the_first_200_and_ignores_a_pinned_duplicate()
+    {
+        using var bench = new Bench();
+        var pinned = bench.Store.Append("source", "notes", Noon.AddDays(-3));
+        bench.Store.SetPinned(pinned.Id, true);
+        var latest = bench.Store.Append("source", "editor", Noon.AddDays(-2));
+        bench.Store.AppendMany(Enumerable.Range(0, 210).Select(i => new NewEntry($"more {i}", "notes", Noon.AddHours(-1))));
+        bench.Store.AppendImage("source", [1], "missing.png", "test", Noon.AddMinutes(-1));
+
+        Assert.Equal(TranslationSave.Saved, bench.Pipeline.KeepTranslation("source", "answer"));
+        Assert.Equal(latest.Id, bench.Store.MostRecent()!.TranslatedFrom);
+        Assert.Equal(TranslationSave.AlreadyPresent, bench.Pipeline.KeepTranslation("source", "answer"));
+        Assert.Single(bench.Store.Search("answer", 10));
+    }
+
+    [Theory]
+    [InlineData("blocked input", "ordinary", "answer")]
+    [InlineData("input", "excluded-app", "answer")]
+    [InlineData("input", "ordinary", "blocked answer")]
+    public void Keeping_a_pair_rechecks_both_sides_against_current_rules(string original, string source, string translated)
+    {
+        using var bench = new Bench();
+        bench.Store.Append(original, source, Noon);
+        bench.Pipeline.UseExclusions(new ExclusionPolicy(
+            [ExclusionRule.ForContentPattern("^blocked"), ExclusionRule.ForSourceApp("excluded-app")]));
+        Assert.Equal(TranslationSave.Excluded, bench.Pipeline.KeepTranslation(original, translated));
+        Assert.Equal(1, bench.Store.Count());
+    }
+
+    [Fact]
+    public void An_unrecorded_selection_can_be_saved_without_inventing_a_source()
+    {
+        using var bench = new Bench();
+        Assert.Equal(TranslationSave.Saved, bench.Pipeline.KeepTranslation("from the screen", "answer"));
+        Assert.Null(Assert.Single(bench.Store.Recent(5)).TranslatedFrom);
+    }
+
+    [Fact]
     public void A_kept_translation_is_a_linked_entry()
     {
         using var bench = new Bench();
@@ -172,6 +210,169 @@ public class TranslationHistoryTests
     }
 
     [Fact]
+    public async Task A_deleted_original_cannot_receive_a_late_batch_result()
+    {
+        using var bench = new Bench();
+        var entry = bench.Store.Append("original", "fixture", Noon);
+        var model = new FakeModel { Reply = _ => { bench.Store.Delete(entry.Id); return "late"; } };
+        var batch = new TranslationBatch(bench.Store, bench.Pipeline, new ExclusionPolicy(), model, "Chinese");
+        var result = await batch.RunAsync([entry.Id]);
+        Assert.Equal(0, bench.Store.Count());
+        Assert.Equal(1, result.Skipped);
+        Assert.Equal(0, result.Failed);
+    }
+
+    [Fact]
+    public async Task A_reviewed_batch_keeps_order_and_reports_only_failed_sources_for_retry()
+    {
+        using var bench = new Bench();
+        var settings = new AppSettings();
+        var a = bench.Store.Append("ok", "test", Noon);
+        var b = bench.Store.Append("fail", "test", Noon);
+        var c = bench.Store.Append("empty", "test", Noon);
+        var plan = HistoryAiPlan.Create(settings, null, [c, a, b]);
+        var model = new FakeModel { Reply = text => text switch
+        {
+            "ok" => "done",
+            "empty" => " ",
+            _ => throw new TranslationFailedException("fixture"),
+        }};
+        var batch = new TranslationBatch(bench.Store, bench.Pipeline, new ExclusionPolicy(), model, "Chinese");
+        var result = await batch.RunReviewedAsync(plan, () => settings);
+        Assert.Equal(["empty", "ok", "fail"], model.Requests.Select(request => request.UserContent));
+        Assert.Equal(1, result.Translated);
+        Assert.Equal(2, result.Failed);
+        Assert.Equal([c.Id, b.Id], batch.FailedIds);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Changing_destination_or_exclusions_while_streaming_blocks_the_write_and_next_send(bool changeTarget)
+    {
+        using var bench = new Bench();
+        var settings = new AppSettings();
+        var a = bench.Store.Append("one", "test", Noon);
+        var b = bench.Store.Append("two", "test", Noon);
+        var plan = HistoryAiPlan.Create(settings, null, [a, b]);
+        var model = new FakeModel { Reply = _ =>
+        {
+            settings = changeTarget ? settings with { BackendModel = "other" }
+                : settings with { ExclusionRules = [new StoredExclusionRule(ExclusionRuleKind.SourceApp, "test")] };
+            return "late";
+        }};
+        var batch = new TranslationBatch(bench.Store, bench.Pipeline, new ExclusionPolicy(), model, "Chinese");
+        var result = await batch.RunReviewedAsync(plan, () => settings);
+        Assert.Single(model.Requests);
+        Assert.Equal(2, result.Skipped);
+        Assert.Empty(batch.FailedIds);
+        Assert.Equal(2, bench.Store.Count());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("{raw server text")]
+    [InlineData("""{"choices":[{"delta":{"content":false}}]}""")]
+    [InlineData("""{"error":{"message":"raw server text"}}""")]
+    [InlineData("""{"choices":[{"finish_reason":"length"}]}""")]
+    [InlineData("""{"choices":[{"finish_reason":"content_filter"}]}""")]
+    public async Task A_partial_model_stream_cannot_be_filed_as_a_complete_translation(string last)
+    {
+        using var bench = new Bench();
+        var original = bench.Store.Append("translate me", "test", Noon);
+        const string piece = """{"choices":[{"delta":{"content":"half"}}]}""";
+        var handler = new ScriptedHandler(_ => last.Length == 0
+            ? BackendTransport.Stream(piece) : BackendTransport.Stream(piece, last, "[DONE]"));
+        using var http = new HttpClient(handler);
+        using var backend = new OpenAiCompatibleBackend(BackendTransport.Configured(), http);
+        var batch = new TranslationBatch(bench.Store, bench.Pipeline, new ExclusionPolicy(), backend, "Chinese");
+        var result = await batch.RunAsync([original.Id]);
+        Assert.Equal(1, result.Failed);
+        Assert.Equal([original.Id], batch.FailedIds);
+        Assert.Equal(1, bench.Store.Count());
+        Assert.DoesNotContain("raw server text", result.FailureReason);
+    }
+
+    [Fact]
+    public async Task Explicit_stop_is_a_valid_completion_even_if_stream_ends_without_done()
+    {
+        using var bench = new Bench();
+        var original = bench.Store.Append("translate me", "test", Noon);
+        using var http = new HttpClient(new ScriptedHandler(_ =>
+            BackendTransport.Stream("""{"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}""")));
+        using var backend = new OpenAiCompatibleBackend(BackendTransport.Configured(), http);
+        var batch = new TranslationBatch(bench.Store, bench.Pipeline, new ExclusionPolicy(), backend, "Chinese");
+        var result = await batch.RunAsync([original.Id]);
+        Assert.Equal(1, result.Translated);
+        Assert.Empty(batch.FailedIds);
+    }
+
+    [Fact]
+    public async Task The_batch_stops_using_a_revoked_provider_while_an_answer_is_in_flight()
+    {
+        using var bench = new Bench();
+        var settings = new AppSettings { BackendBaseUrl = "https://fixture.invalid", BackendModel = "test" }.WithApiKey("synthetic");
+        var a = bench.Store.Append("first", "test", Noon);
+        var b = bench.Store.Append("next", "test", Noon);
+        var plan = HistoryAiPlan.Create(settings, null, [a, b]);
+        var model = new FakeModel { Reply = _ =>
+        {
+            settings = new AppSettings { BackendBaseUrl = "https://fixture.invalid", BackendModel = "test" };
+            return "late";
+        }};
+        var batch = new TranslationBatch(bench.Store, bench.Pipeline, new ExclusionPolicy(), model, "Chinese");
+        var result = await batch.RunReviewedAsync(plan, () => settings);
+        Assert.Single(model.Requests);
+        Assert.Equal(2, result.Skipped);
+        Assert.Equal(2, bench.Store.Count());
+    }
+
+    [Fact]
+    public async Task Cancelling_a_batch_discards_the_item_still_in_flight_even_if_the_model_returns()
+    {
+        using var bench = new Bench();
+        using var cancel = new CancellationTokenSource();
+        var a = bench.Store.Append("first", "test", Noon);
+        var b = bench.Store.Append("second", "test", Noon);
+        var c = bench.Store.Append("third", "test", Noon);
+        var model = new FakeModel
+        {
+            Reply = text =>
+            {
+                if (text == "second") cancel.Cancel();
+                return "answer: " + text;
+            },
+        };
+        var batch = new TranslationBatch(bench.Store, bench.Pipeline, new ExclusionPolicy(), model, "中文");
+        var result = await batch.RunAsync([a.Id, b.Id, c.Id], cancellation: cancel.Token);
+
+        Assert.Equal(1, result.Translated);
+        Assert.Equal(2, model.Requests.Count);
+        Assert.Equal(a.Id, Assert.Single(bench.Store.Recent(10), entry => entry.TranslatedFrom is not null).TranslatedFrom);
+    }
+
+    [Fact]
+    public async Task Stopping_a_batch_while_the_transport_closes_does_not_count_as_a_failed_item()
+    {
+        using var bench = new Bench();
+        using var stop = new CancellationTokenSource();
+        var item = bench.Store.Append("input", "test", Noon);
+        var model = new FakeModel
+        {
+            Reply = _ =>
+            {
+                stop.Cancel();
+                throw new HttpRequestException("connection closed");
+            },
+        };
+        var batch = new TranslationBatch(bench.Store, bench.Pipeline, new ExclusionPolicy(), model, "中文");
+        var outcome = await batch.RunAsync([item.Id], cancellation: stop.Token);
+        Assert.Equal(0, outcome.Failed);
+        Assert.Equal(0, outcome.Translated);
+        Assert.Equal(1, bench.Store.Count());
+    }
+
+    [Fact]
     public async Task Cancelling_midway_keeps_what_was_already_filed()
     {
         using var bench = new Bench();
@@ -245,6 +446,20 @@ public class TranslationHistoryTests
 
         Assert.Null(saved);
         Assert.Equal(1, bench.Store.Count());
+    }
+
+    [Fact]
+    public void Saving_an_answer_cannot_restore_a_removed_or_newly_excluded_source_in_its_note()
+    {
+        using var bench = new Bench();
+        var original = bench.Store.Append("original excerpt", "notes", Noon);
+        bench.Pipeline.UseExclusions(new ExclusionPolicy([ExclusionRule.ForSourceApp("notes")]));
+        Assert.Null(bench.Pipeline.RecordActionResult("summary", AgentActionKind.Summarise, [original]));
+        Assert.Equal(1, bench.Store.Count());
+        bench.Pipeline.UseExclusions(new ExclusionPolicy());
+        bench.Store.Delete(original.Id);
+        Assert.Null(bench.Pipeline.RecordActionResult("summary", AgentActionKind.Summarise, [original]));
+        Assert.Equal(0, bench.Store.Count());
     }
 
     [Fact]

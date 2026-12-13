@@ -35,6 +35,29 @@ public class ReverseInputSessionTests
     // --- 开窗 --------------------------------------------------------------------------
 
     [Fact]
+    public void Local_lookup_cancels_debounce_and_pending_commit_but_retains_a_completed_draft()
+    {
+        var (session, clock) = Open();
+        session.TextChanged("草稿");
+        session.PauseForLookup();
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Null(session.Tick().Run);
+        Assert.Equal("草稿", session.Text);
+        var pending = session.Enter().Run!;
+        Assert.True(session.WantCommit);
+        Assert.True(session.PauseForLookup().CancelRun);
+        Assert.False(session.WantCommit);
+        Assert.Null(session.Completed(pending.Seq, "late").Paste);
+        Assert.Null(session.SettledOutput);
+        var next = TypeAndRun(session, clock, "新草稿");
+        Finish(session, next, "new draft");
+        session.PauseForLookup();
+        Assert.Equal("新草稿", session.Text);
+        Assert.Equal("new draft", session.SettledOutput);
+        Assert.Null(session.TimeUntilTick());
+    }
+
+    [Fact]
     public void A_fresh_session_is_empty_and_runs_nothing()
     {
         var (session, clock) = Open();

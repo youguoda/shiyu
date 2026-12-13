@@ -102,6 +102,9 @@ public sealed record Entry(
     /// </summary>
     public long? TranslatedFrom { get; init; }
 
+    /// <summary>Only present after explicit opt-in. Text remains the paste target; the pair lives and dies with this entry.</summary>
+    public ExpressionInfo? Expression { get; init; }
+
     public IReadOnlyList<string> Tags { get; init; } = [];
 
     /// <summary>
@@ -109,6 +112,10 @@ public sealed record Entry(
     /// 搜截图里的词也搜得到。
     /// </summary>
     public string? OcrText { get; init; }
+
+    /// <summary>仅本次筛选的展示与翻页标记；不写入历史或备份。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsExactSearchHit { get; init; }
 
     /// <summary>False once retention has removed the original from disk.</summary>
     public bool HasOriginal => OriginalPath is { Length: > 0 } path && File.Exists(path);

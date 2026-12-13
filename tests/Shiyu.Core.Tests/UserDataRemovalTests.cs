@@ -28,6 +28,90 @@ public sealed class UserDataRemovalTests : IDisposable
     }
 
     [Fact]
+    public void A_pending_switch_is_never_permission_to_delete_the_destination()
+    {
+        var next = Path.Combine(_sandbox, "next");
+        var pending = Touch(Path.Combine(next, "history.db"));
+        var active = Touch(Path.Combine(Moved, "history.db"));
+        Touch(Path.Combine(DefaultRoot, "settings.json"));
+        var settings = new AppSettings
+        {
+            DataDirectoryOverride = next,
+            ActiveLibrary = new LibraryBinding(Moved, "old-folder", "old-db"),
+            PendingLibrary = new LibraryBinding(next, "new-folder", "new-db"),
+        };
+        var failed = UserDataRemoval.RemoveConfigured(DefaultRoot, settings,
+            path => path == Moved ? "old-folder" : path == active ? "old-db" : throw new InvalidOperationException());
+        Assert.Empty(failed);
+        Assert.True(File.Exists(pending));
+        Assert.False(File.Exists(active));
+        Assert.False(Directory.Exists(DefaultRoot));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_replaced_folder_or_database_stops_removal_before_any_file_is_deleted(bool folder)
+    {
+        var theirs = Touch(Path.Combine(Moved, "history.db"));
+        var settingsPath = Touch(Path.Combine(DefaultRoot, "settings.json"));
+        var settings = new AppSettings
+        {
+            DataDirectoryOverride = Moved,
+            ActiveLibrary = new LibraryBinding(Moved, "dir", "db"),
+        };
+        var failed = UserDataRemoval.RemoveConfigured(DefaultRoot, settings,
+            path => path == Moved ? (folder ? "new" : "dir") : (folder ? "db" : "new"));
+        Assert.NotEmpty(failed);
+        Assert.True(File.Exists(theirs));
+        Assert.True(File.Exists(settingsPath));
+    }
+
+    [Fact]
+    public void A_pending_subfolder_is_not_removed_recursively_with_the_default_root()
+    {
+        var next = Path.Combine(DefaultRoot, "other");
+        var pending = Touch(Path.Combine(next, "history.db"));
+        var active = Touch(Path.Combine(DefaultRoot, "history.db"));
+        var settings = new AppSettings
+        {
+            DataDirectoryOverride = next,
+            ActiveLibrary = new LibraryBinding(DefaultRoot, "dir", "db"),
+            PendingLibrary = new LibraryBinding(next, "other", "other-db"),
+        };
+        var failed = UserDataRemoval.RemoveConfigured(DefaultRoot, settings, path => path == active ? "db" : "dir");
+        Assert.NotEmpty(failed);
+        Assert.True(File.Exists(pending));
+        Assert.True(File.Exists(active));
+    }
+
+    [Fact]
+    public void An_unconfirmed_nested_library_is_not_deleted_as_update_staging()
+    {
+        var next = Path.Combine(Moved, "updates", "staged");
+        var pending = Touch(Path.Combine(next, "history.db"));
+        var active = Touch(Path.Combine(Moved, "history.db"));
+        var settings = new AppSettings
+        {
+            DataDirectoryOverride = next,
+            ActiveLibrary = new LibraryBinding(Moved, "dir", "db"),
+            PendingLibrary = new LibraryBinding(next, "other", "other-db"),
+        };
+        Assert.NotEmpty(UserDataRemoval.RemoveConfigured(DefaultRoot, settings, path => path == active ? "db" : "dir"));
+        Assert.True(File.Exists(pending));
+        Assert.True(File.Exists(active));
+    }
+
+    [Fact]
+    public void A_legacy_unidentified_foreign_file_is_not_removed_by_name()
+    {
+        var theirs = Touch(Path.Combine(Moved, "history.db"));
+        var settings = new AppSettings { DataDirectoryOverride = Moved };
+        Assert.NotEmpty(UserDataRemoval.RemoveConfigured(DefaultRoot, settings, _ => throw new InvalidOperationException()));
+        Assert.True(File.Exists(theirs));
+    }
+
+    [Fact]
     public void The_default_location_goes_entirely()
     {
         Touch(Path.Combine(DefaultRoot, "settings.json"));

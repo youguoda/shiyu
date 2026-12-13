@@ -12,9 +12,11 @@ namespace Shiyu.App;
 /// </summary>
 internal static class BarKeys
 {
+    internal const int NumberedRows = 10;
+
     /// <summary>Rows one to ten answer to 1-9 and 0.</summary>
     public static string? RowKey(int oneBased)
-        => oneBased >= 1 && oneBased <= 10 ? (oneBased == 10 ? "0" : oneBased.ToString()) : null;
+        => oneBased is >= 1 and <= NumberedRows ? (oneBased == NumberedRows ? "0" : oneBased.ToString()) : null;
 
     /// <summary>The tray button's letter, when it has one; null keeps its glyph.</summary>
     public static string? TrayKey(string actionId) => KeyMap.TrayKey(actionId);

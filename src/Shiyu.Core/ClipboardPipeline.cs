@@ -23,7 +23,7 @@ public sealed partial class ClipboardPipeline : IDisposable
     /// the ordering that matters — excluded content never reaches the badge —
     /// is settled in one place and can be tested.
     /// </summary>
-    public event Action<string>? BadgeDeserved;
+    public event Action<string, string?>? BadgeDeserved;
 
     /// <summary>
     /// Raised when an image could not be saved. The user is told rather than
@@ -85,34 +85,20 @@ public sealed partial class ClipboardPipeline : IDisposable
     /// </summary>
     public RecordingPause? Pause { get; set; }
 
-    /// <summary>
-    /// The fingerprint of the last recorded image, with the clipboard arrival
-    /// it was taken at. The same copy arrives more than once — an application
-    /// publishes its bitmap in several clipboard formats in turn, and each
-    /// publication raises its own notification — and collapsing the repeat
-    /// mirrors what the text path does.
-    ///
-    /// This lives here rather than in the monitor because the fingerprint
-    /// only exists after the decode, and the decode happens off the message
-    /// thread (O-36). That asynchrony is why the reset is expressed through
-    /// arrival numbers rather than nulling a field: the text that supersedes
-    /// an image may record while that image's decode is still running, and a
-    /// late write must not resurrect an image the user already moved past.
-    /// </summary>
-    private readonly object _imageStateGuard = new();
+    // The monitor delivers notifications serially. Decide adjacency here, not
+    // after decoding, when the database may be missing or past the neighbour.
+    private bool _lastWasImage;
+    private long _lastWallMs = long.MinValue;
+    private long _lastSortMs = long.MinValue;
 
-    private (long Arrival, long Fingerprint) _lastImage;
-
-    /// <summary>The arrival every non-image copy last superseded.</summary>
-    private long _lastNonImageArrival;
-
-    /// <summary>Every snapshot's arrival number, in clipboard order.</summary>
-    private long _arrivals;
+    // Only the serial image task chain reads or writes the fingerprint.
+    private long _lastImageFingerprint;
 
     private void OnClipboardChanged(ClipboardSnapshot snapshot)
     {
         // 暂停记录：照收通知，不留痕迹（评审 2026-10-16 F-06）。
-        if (Pause?.IsPaused(_clock.GetUtcNow()) == true)
+        var received = _clock.GetUtcNow();
+        if (Pause?.IsPaused(received) == true)
         {
             return;
         }
@@ -125,7 +111,16 @@ public sealed partial class ClipboardPipeline : IDisposable
             return;
         }
 
-        var arrival = System.Threading.Interlocked.Increment(ref _arrivals);
+        var files = snapshot.Files is { Count: > 0 } paths ? paths : null;
+        var image = files is null && _images is not null ? snapshot.Image : null;
+        if ((files is not null && !RecordFiles) || (image is not null && !RecordImages))
+        {
+            return;
+        }
+
+        var followsImage = _lastWasImage;
+        var at = ArrivalTime(received, image is not null);
+        _lastWasImage = image is not null;
 
         // The copy is now definitely going to be an entry, so this is the
         // moment to make sure its source application has a cached icon — the
@@ -133,76 +128,56 @@ public sealed partial class ClipboardPipeline : IDisposable
         // recording never depends on it.
         _icons?.Ensure(snapshot.SourceApp, snapshot.SourceExePath);
 
-        // A file copy: one entry for any number of files, like text and image
-        // before it. Identical repeats of the newest file list touch it rather
-        // than duplicating it.
-        if (snapshot.Files is { Count: > 0 } files)
+        if (image is not null)
         {
-            if (!RecordFiles)
-            {
-                return;
-            }
-
-            // Files supersede whatever image came before them, so the next
-            // image is judged fresh rather than against something long gone.
-            SupersedeImage(arrival);
-
-            var newest = _store.MostRecent();
-            if (newest is { Kind: EntryKind.Files } && newest.Files.SequenceEqual(files))
-            {
-                _store.Touch(newest.Id, _clock.GetUtcNow());
-                return;
-            }
-
-            _store.AppendFiles(files, snapshot.SourceApp, _clock.GetUtcNow());
-            Log.Event(LogEvent.ClipboardRecorded, ("kind", (int)EntryKind.Files), ("count", files.Count));
-            return;
-        }
-
-        if (snapshot.Image is { } image && _images is not null)
-        {
-            if (!RecordImages)
-            {
-                return;
-            }
-
-            // Chained rather than fired and forgotten, so two quick copies are
-            // recorded in the order they happened rather than whichever
-            // encodes faster.
             Idle = Idle.ContinueWith(
-                _ => RecordImage(image, snapshot.SourceApp, arrival),
+                _ => RecordImage(image, snapshot.SourceApp, at, followsImage),
                 TaskScheduler.Default).Unwrap();
             return;
         }
 
-        RecordText(snapshot, arrival);
+        // Synchronous copies must not wait behind an image. If one intervened,
+        // the newest database row cannot be evidence of a repeat.
+        var newest = followsImage ? null : _store.MostRecent();
+        if (files is not null)
+        {
+            if (newest is { Kind: EntryKind.Files } && newest.Files.SequenceEqual(files))
+            {
+                _store.Touch(newest.Id, at);
+                return;
+            }
+
+            _store.AppendFiles(files, snapshot.SourceApp, at);
+            Log.Event(LogEvent.ClipboardRecorded, ("kind", (int)EntryKind.Files), ("count", files.Count));
+            return;
+        }
+
+        RecordText(snapshot, at, newest);
     }
 
-    /// <summary>
-    /// Notes that a non-image copy arrived: later images are judged against
-    /// nothing, no matter when the previous image's decode finishes.
-    /// </summary>
-    private void SupersedeImage(long arrival)
-        => System.Threading.Volatile.Write(ref _lastNonImageArrival, arrival);
-
-    private void RecordText(ClipboardSnapshot snapshot, long arrival)
+    // Storage orders by millisecond then row id. Only image -> synchronous
+    // writes can reverse that tie. Give the latter the next slot until the
+    // clock catches up; a real backwards clock adjustment resets the offset.
+    private DateTimeOffset ArrivalTime(DateTimeOffset received, bool image)
     {
-        var now = _clock.GetUtcNow();
+        var wall = received.ToUnixTimeMilliseconds();
+        var minimum = _lastSortMs + (_lastWasImage && !image ? 1 : 0);
+        _lastSortMs = wall < _lastWallMs ? wall : Math.Max(wall, minimum);
+        _lastWallMs = wall;
+        return DateTimeOffset.FromUnixTimeMilliseconds(_lastSortMs);
+    }
 
-        // Text supersedes whatever image came before it, so the next image is
-        // judged fresh rather than against something long gone.
-        SupersedeImage(arrival);
-
+    private void RecordText(ClipboardSnapshot snapshot, DateTimeOffset now, Entry? newest)
+    {
         // A single user copy can raise more than one clipboard notification,
         // because applications publish several formats in turn. Collapsing a
         // repeat of the newest entry keeps those phantom duplicates out of the
         // history; a repeat that is not adjacent still earns its own entry, so
         // the chronology stays honest.
-        var newest = _store.MostRecent();
         if (newest is not null && newest.Kind == EntryKind.Text && newest.Text == snapshot.Text)
         {
             _store.Touch(newest.Id, now);
-            Offer(snapshot.Text);
+            Offer(snapshot);
             return;
         }
 
@@ -213,46 +188,31 @@ public sealed partial class ClipboardPipeline : IDisposable
             WithinLimit(snapshot.Html),
             WithinLimit(snapshot.Rtf));
         Log.Event(LogEvent.ClipboardRecorded, ("kind", (int)EntryKind.Text));
-        Offer(snapshot.Text);
+        Offer(snapshot);
     }
 
-    private async Task RecordImage(IClipboardImage image, string? sourceApp, long arrival)
+    private async Task RecordImage(IClipboardImage image, string? sourceApp, DateTimeOffset at, bool followsImage)
     {
         try
         {
             var rendered = await image.RenderAsync();
 
-            // The same copy arriving twice — several formats published in
-            // turn, one notification each — collapses here, on the same
-            // thread the decode already paid for. Chaining (Idle) keeps the
-            // collapse honest: two quick copies judge in the order they
-            // happened. The previous image only counts while nothing else
-            // arrived after it: text or files between the two copies mean
-            // the repeat is a fresh decision, not a phantom republication.
-            lock (_imageStateGuard)
+            if (followsImage && rendered.Fingerprint != 0 && _lastImageFingerprint == rendered.Fingerprint)
             {
-                if (rendered.Fingerprint != 0
-                    && _lastImage is { } previous
-                    && previous.Arrival > System.Threading.Volatile.Read(ref _lastNonImageArrival)
-                    && previous.Fingerprint == rendered.Fingerprint)
-                {
-                    return;
-                }
-
-                _lastImage = (arrival, rendered.Fingerprint);
+                return;
             }
 
-            var now = _clock.GetUtcNow();
-            var path = _images!.Save(rendered.FullPng, now);
+            var path = _images!.Save(rendered.FullPng, at);
 
             var entry = _store.AppendImage(
                 $"图片 {rendered.Width}×{rendered.Height}",
                 rendered.ThumbnailPng,
                 path,
                 sourceApp,
-                now,
+                at,
                 rendered.Width,
                 rendered.Height);
+            _lastImageFingerprint = rendered.Fingerprint;
             Log.Event(
                 LogEvent.ClipboardRecorded,
                 ("kind", (int)EntryKind.Image), ("width", rendered.Width), ("height", rendered.Height));
@@ -260,6 +220,7 @@ public sealed partial class ClipboardPipeline : IDisposable
         }
         catch (Exception failure)
         {
+            _lastImageFingerprint = 0;
             // A failed image must not take the application down, and must not
             // vanish without a word either — the user saw themselves copy it.
             Log.Event(LogEvent.ClipboardImageFailed, failure);
@@ -279,11 +240,11 @@ public sealed partial class ClipboardPipeline : IDisposable
             ? formatted
             : null;
 
-    private void Offer(string text)
+    private void Offer(ClipboardSnapshot snapshot)
     {
-        if (OfferBadges && ContentClassifier.DeservesBadge(text))
+        if (OfferBadges && ContentClassifier.DeservesBadge(snapshot.Text))
         {
-            BadgeDeserved?.Invoke(text);
+            BadgeDeserved?.Invoke(snapshot.Text, snapshot.SourceApp);
         }
     }
 

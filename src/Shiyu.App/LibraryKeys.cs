@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using Shiyu.Core;
 
@@ -33,12 +34,15 @@ public partial class LibraryWindow
     // ForSurface(Library)，键 = EffectiveKey。改键只改 KeyMap 一处，窄条/
     // 设置/托盘/引导的速查同步变——这里不再有自己的静态表。
 
-    private void ShowCheatSheet()
+    private void ShowCheatSheet() => CreateCheatSheet().ShowDialog();
+
+    private Window CreateCheatSheet()
     {
         var sheet = new Window
         {
             Title = "键位速查 · 历史",
-            Width = 360,
+            Width = 400,
+            MaxHeight = Math.Clamp(ActualHeight - 32, 320, 720),
             SizeToContent = SizeToContent.Height,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Owner = this,
@@ -46,48 +50,25 @@ public partial class LibraryWindow
             ShowInTaskbar = false,
         };
         sheet.SetResourceReference(Window.BackgroundProperty, "Brush.Background");
-
-        var list = new StackPanel { Margin = new Thickness(16, 12, 16, 16) };
-
-        var head = new TextBlock { Text = "与窄条同一套动词", Margin = new Thickness(0, 0, 0, 10) };
-        head.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
-        list.Children.Add(head);
-
-        foreach (var row in KeyMap.ForSurface(KeySurface.Library))
+        sheet.SetResourceReference(System.Windows.Documents.TextElement.ForegroundProperty, "Brush.Text");
+        sheet.SetResourceReference(System.Windows.Documents.TextElement.FontFamilyProperty, "Font.Ui");
+        sheet.SetResourceReference(System.Windows.Documents.TextElement.FontSizeProperty, "Type.Body");
+        sheet.Content = new ScrollViewer
         {
-            var rowPanel = new DockPanel { Margin = new Thickness(0, 0, 0, 6), LastChildFill = false };
-
-            var label = new TextBlock { Text = row.Name, VerticalAlignment = VerticalAlignment.Center };
-            DockPanel.SetDock(label, Dock.Left);
-            rowPanel.Children.Add(label);
-
-            var cap = new TextBlock
-            {
-                Text = KeyMap.EffectiveKey(row, KeySurface.Library),
-                VerticalAlignment = VerticalAlignment.Center,
-                Padding = new Thickness(8, 2, 8, 2),
-            };
-            cap.SetResourceReference(TextBlock.FontSizeProperty, "Type.Caption");
-            cap.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
-            cap.SetResourceReference(TextBlock.BackgroundProperty, "Brush.SurfaceSubtle");
-            DockPanel.SetDock(cap, Dock.Right);
-            rowPanel.Children.Add(cap);
-
-            list.Children.Add(rowPanel);
-        }
-
-        var footnote = new TextBlock
-        {
-            Text = "历史窗口没有粘贴目标，Enter 是复制；Esc 剥到最后一层为止，不关窗。",
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 8, 0, 0),
+            Padding = new Thickness(16, 12, 16, 16),
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = _logPageActive
+                ? KeyMapCard.Build(KeySurface.TranslationLog, KeySurface.Library)
+                : KeyMapCard.Build(KeySurface.Library, KeySurface.TranslationLog),
         };
-        footnote.SetResourceReference(TextBlock.FontSizeProperty, "Type.Caption");
-        footnote.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextTertiary");
-        list.Children.Add(footnote);
-
-        sheet.Content = list;
-        sheet.ShowDialog();
+        sheet.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Escape) return;
+            e.Handled = true;
+            sheet.Close();
+        };
+        return sheet;
     }
 
     // --- 键帽态（§5.2：按住 Ctrl，命令栏原位换键帽）----------------------------------
@@ -149,6 +130,9 @@ public partial class LibraryWindow
     // --- 主键处理 ----------------------------------------------------------------------
 
     private void OnPreviewKeyDown(object sender, KeyEventArgs e)
+        => HandleLibraryKey(e, Keyboard.Modifiers);
+
+    private void HandleLibraryKey(KeyEventArgs e, ModifierKeys modifiers)
     {
         // 只把列表中的字母动作从 IME 还原出来。候选确认、取消和移动都不是历史操作。
         if (e.Handled || (e.Key == Key.ImeProcessed && (IsTyping
@@ -174,7 +158,10 @@ public partial class LibraryWindow
             Key.System => e.SystemKey,
             _ => e.Key,
         };
-        var none = Keyboard.Modifiers == ModifierKeys.None;
+        var none = modifiers == ModifierKeys.None;
+
+        // 两个列表都只认单独的 Enter。组合键留给当前控件，不换焦点、不写剪贴板。
+        if (key == Key.Enter && !none) return;
 
         // 长按一次不得跨行删除，回车从搜索框进入列表后也不能因自动重复就复制。
         if (e.IsRepeat && (key == Key.Enter || (none && !IsTyping && key is Key.D or Key.Delete or Key.S or Key.P)))
@@ -183,9 +170,16 @@ public partial class LibraryWindow
             return;
         }
 
-        // Ctrl+Tab 换页（KeyMap "switch-page"）：页签上的 Enter / Space 在历史页先被下面接走
-        // （复制、预览），键盘用户靠它在两本账之间来回。
-        if (key == Key.Tab && Keyboard.Modifiers == ModifierKeys.Control)
+        // A button owns its keys on both tabs. A Delete or letter shortcut
+        // here must not act on a selected history row behind the button.
+        if ((e.OriginalSource is ButtonBase || Keyboard.FocusedElement is ButtonBase)
+            && (key is Key.Enter or Key.Space or Key.Delete || none && key is >= Key.A and <= Key.Z))
+        {
+            return;
+        }
+
+        // Ctrl+Tab 换页（KeyMap "switch-page"）。
+        if (key == Key.Tab && modifiers == ModifierKeys.Control)
         {
             e.Handled = true;
             CloseAllMenus();
@@ -197,14 +191,18 @@ public partial class LibraryWindow
         // 让它们越界就是对着看不见的列表置顶、删除。
         if (_logPageActive)
         {
-            OnLogPageKeyDown(e, key);
+            if (key == Key.F1 && none)
+            {
+                e.Handled = true;
+                if (!e.IsRepeat) ShowCheatSheet();
+                return;
+            }
+            OnLogPageKeyDown(e, key, modifiers);
             return;
         }
 
-        // 弹层里的方向键、空格等属于筛选控件。头部按钮也要能用 Enter / Space 操作，
-        // 不能在按下「筛选」或移除 token 时复制、预览列表里的条目。
-        if ((_filterPopup is { IsOpen: true } && key != Key.Escape)
-            || ((key is Key.Enter or Key.Space) && (FilterButton.IsKeyboardFocusWithin || TokenHost.IsKeyboardFocusWithin)))
+        // 弹层里的方向键、空格等属于筛选控件。
+        if (_filterPopup is { IsOpen: true } && key != Key.Escape)
         {
             return;
         }
@@ -216,20 +214,20 @@ public partial class LibraryWindow
 
         switch (key)
         {
-            case Key.F when Keyboard.Modifiers == ModifierKeys.Control:
+            case Key.F when modifiers == ModifierKeys.Control:
                 e.Handled = true;
                 SearchBox.Focus();
                 SearchBox.SelectAll();
                 break;
 
-            case Key.W when Keyboard.Modifiers == ModifierKeys.Control:
+            case Key.W when modifiers == ModifierKeys.Control:
                 // 关窗是明确动作（Esc 到最后一层为止，§5.2）。
                 e.Handled = true;
                 CommitUndoExpiry();
                 Close();
                 break;
 
-            case Key.A when Keyboard.Modifiers == ModifierKeys.Control && !IsTyping:
+            case Key.A when modifiers == ModifierKeys.Control && !IsTyping:
                 e.Handled = true;
                 EntryList.SelectAll();
                 break;
@@ -239,14 +237,10 @@ public partial class LibraryWindow
                 CycleFocus();
                 break;
 
-            case Key.F1:
+            case Key.F1 when none:
+            case Key.OemQuestion when !IsTyping && modifiers is ModifierKeys.None or ModifierKeys.Shift:
                 e.Handled = true;
-                ShowCheatSheet();
-                break;
-
-            case Key.OemQuestion when !IsTyping:
-                e.Handled = true;
-                ShowCheatSheet();
+                if (!e.IsRepeat) ShowCheatSheet();
                 break;
 
             case Key.Escape:
@@ -256,14 +250,14 @@ public partial class LibraryWindow
 
             // ↑↓ 走列表，即便焦点还在搜索框（呼出后它就在那）——单词行没有
             // 自己的行间导航可让。
-            case Key.Up when Keyboard.Modifiers is not ModifierKeys.Alt:
+            case Key.Up when modifiers is not ModifierKeys.Alt:
                 e.Handled = true;
-                MoveSelection(-1, Keyboard.Modifiers == ModifierKeys.Shift);
+                MoveSelection(-1, modifiers == ModifierKeys.Shift);
                 break;
 
-            case Key.Down when Keyboard.Modifiers is not ModifierKeys.Alt:
+            case Key.Down when modifiers is not ModifierKeys.Alt:
                 e.Handled = true;
-                MoveSelection(+1, Keyboard.Modifiers == ModifierKeys.Shift);
+                MoveSelection(+1, modifiers == ModifierKeys.Shift);
                 break;
 
             case Key.Enter:
@@ -294,7 +288,7 @@ public partial class LibraryWindow
                 break;
 
             case Key.Z when !IsTyping
-                && Keyboard.Modifiers is ModifierKeys.None or ModifierKeys.Control:
+                && modifiers is ModifierKeys.None or ModifierKeys.Control:
                 e.Handled = true;
                 UndoDelete();
                 break;
@@ -361,6 +355,12 @@ public partial class LibraryWindow
             || _groupPopup is { IsOpen: true } || _morePopup is { IsOpen: true }
             || _aiPopup is { IsOpen: true })
         {
+            return;
+        }
+
+        if (!_previewOpen && ClearAiReview())
+        {
+            EntryList.Focus();
             return;
         }
 

@@ -11,8 +11,36 @@ namespace Shiyu.Windows;
 /// typing in has to be noted beforehand and restored before anything is
 /// pasted, or the paste lands in the quick bar itself.
 /// </summary>
-public readonly record struct ForegroundWindow(IntPtr Handle)
+public readonly record struct ForegroundWindow(IntPtr Handle) : IPasteTarget
 {
+    // An HWND may outlive the user's intended destination in our history.
+    // Reject a handle that was recycled onto another process or UI thread.
+    private readonly (uint Process, uint Thread) _owner = OwnerOf(Handle);
+
+    private static (uint, uint) OwnerOf(IntPtr handle)
+    {
+        if (handle == IntPtr.Zero) return default;
+        var thread = NativeMethods.GetWindowThreadProcessId(handle, out var process);
+        return (process, thread);
+    }
+
+    private bool SameExternalOwner => _owner.Process != 0 && _owner.Thread != 0
+        && _owner.Process != (uint)Environment.ProcessId && _owner == OwnerOf(Handle);
+
+    public PasteDestination PrepareForPaste()
+    {
+        if (!SameExternalOwner) return PasteDestination.Unavailable;
+        var current = Current();
+        if (current != this && !current.BelongsToThisProcess) return PasteDestination.Changed;
+        var level = ProcessIntegrity.OfWindow(Handle);
+        if (level is null) return PasteDestination.Unavailable;
+        if (InputReach.Blocked(level, ProcessIntegrity.Self)) return PasteDestination.Elevated;
+        return (IsForeground || (Current().BelongsToThisProcess && Restore())) && CanReceivePaste
+            ? PasteDestination.Ready : PasteDestination.Changed;
+    }
+
+    public bool CanReceivePaste => SameExternalOwner && IsForeground;
+
     public static ForegroundWindow Current() => new(NativeMethods.GetForegroundWindow());
 
     public bool IsSomething => Handle != IntPtr.Zero;

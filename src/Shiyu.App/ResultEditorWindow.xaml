@@ -30,11 +30,12 @@
                     Content="配置模型" Click="OnConfigure" AutomationProperties.Name="设置解释模型"/>
             <TextBlock x:Name="Destination" FontSize="{DynamicResource Type.Caption}"
                        Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center"
+                       AutomationProperties.LiveSetting="Polite"
                        TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
         </DockPanel>
         <DockPanel Grid.Row="3">
-            <Button x:Name="Explain" DockPanel.Dock="Right" Click="OnExplain"
-                    ToolTip="解释选中文字；没有选区时解释全文（Ctrl+Enter）"/>
+            <Button x:Name="Explain" DockPanel.Dock="Right" Click="OnExplain" Style="{DynamicResource AccentButton}"
+                    Padding="12,4" ToolTipService.ShowOnDisabled="True"/>
             <Button x:Name="Copy" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
                     Click="OnCopy" Margin="0,0,6,0"/>
             <TextBlock x:Name="Status" FontSize="{DynamicResource Type.Caption}"

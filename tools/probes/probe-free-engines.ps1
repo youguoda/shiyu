@@ -8,8 +8,8 @@
 # out first - not a user. Release checklist: run it before tagging.
 #
 # What it checks, per route (direct = no proxy; system proxy = the default
-# .NET handler, i.e. whatever Windows / HTTP(S)_PROXY says - the two routes
-# really do give different answers on a machine with a local proxy):
+# .NET handler of this PowerShell runtime, not necessarily the same proxy
+# selection as Shiyu's .NET 10 handler):
 #   bing:session          GET the page, parse key/token/ttl (ms), IG and the first
 #                         data-iid, note the host the redirect ended on
 #   bing:<from>-><to>     one translation per target language (zh->en is the
@@ -24,16 +24,18 @@
 # the two in step (a unit test pins the C# side).
 #
 # Pure PowerShell: never starts Shiyu, never reads its data. Offline (no network
-# interface up) => SKIP, exit 0. Any FAIL => exit 1.
+# interface up) or partial evidence => exit 2. Any FAIL => exit 1.
 #
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\probes\probe-free-engines.ps1
 #   ... -Route Direct                  # the release-checklist run
 #   ... -Route SystemProxy -Quick      # session + one translation per engine (3 requests)
+#   ... -Route SystemProxy -TencentOnce # only the fixed auto -> en sample; no retry
 #   ... -SessionOnly -SavePage out.html  # one GET; keeps the page (HTML fixture source)
 #
-# A full run costs 17 requests per route (18 if TranSmart rejects "auto"):
-# these are other people's servers, so do not loop it.
+# A full run costs 17 requests per route. Never retry a failed "auto" as "zh":
+# the app needs "auto" itself to work, including on the first request.
+# These are other people's servers, so do not loop it.
 #
 # ASCII ONLY (same rule as lib.ps1): PowerShell 5 reads un-BOM'd non-ASCII
 # as ANSI. Chinese test text is built from code points at runtime.
@@ -58,15 +60,22 @@ param(
     # Test seams: point the probe at a local fake. Overriding BingBase also
     # turns off the "host must be *.bing.com" guard.
     [string]$BingBase = 'https://cn.bing.com',
-    [string]$TransmartBase = 'https://transmart.qq.com'
+    [string]$TransmartBase = 'https://transmart.qq.com',
+
+    # Narrow diagnostic, not a substitute for the release check.
+    [switch]$TencentOnce
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'free-response.ps1')
+
+if ($TencentOnce -and ($Route -eq 'Both' -or $SessionOnly -or $Quick -or $SavePage -or $PSBoundParameters.ContainsKey('Languages'))) {
+    throw 'Use -TencentOnce with one explicit -Route Direct or -Route SystemProxy and no other checks.'
+}
 
 # `powershell -File ... -Languages en,zh` hands over ONE string "en,zh"; split it.
 $Languages = @($Languages | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 Add-Type -AssemblyName System.Net.Http
-try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 
 # --- fixtures -------------------------------------------------------------------
 # Non-ASCII text is built from code points at runtime (this file stays ASCII).
@@ -102,6 +111,7 @@ $script:Pass = 0
 $script:Fail = 0
 $script:Skip = 0
 $script:Requests = 0
+$script:TencentBusy = $false
 
 function Emit([string]$verdict, [string]$name, [string]$detail, [long]$ms = -1) {
     $time = if ($ms -ge 0) { '{0,6} ms' -f $ms } else { '' }
@@ -114,24 +124,44 @@ function Emit([string]$verdict, [string]$name, [string]$detail, [long]$ms = -1) 
 }
 
 # --- http plumbing -----------------------------------------------------------------
-function New-Client([bool]$useProxy) {
+function New-Client([bool]$useProxy, [bool]$followRedirects) {
     $handler = New-Object System.Net.Http.HttpClientHandler
     $handler.UseProxy = $useProxy
-    $handler.AllowAutoRedirect = $true
+    $handler.AllowAutoRedirect = $followRedirects
+    if ($PSVersionTable.PSEdition -eq 'Desktop' -and $handler.PSObject.Properties['SslProtocols']) {
+        $handler.SslProtocols = [System.Security.Authentication.SslProtocols]::Tls12
+    }
     $client = New-Object System.Net.Http.HttpClient($handler)
-    $client.Timeout = [TimeSpan]::FromSeconds(20)
+    # A single deadline below covers both headers and body, including on PS 5.1.
+    $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
     return $client
 }
 
-function Send-Request($Client, $Message) {
+function Send-Request($Client, $Message, [int]$budgetMs = 20000) {
     $script:Requests++
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
+    $deadline = [System.Threading.CancellationTokenSource]::new($budgetMs)
+    $response = $null
+    $stage = 'before-response-headers'
     try {
-        $response = $Client.SendAsync($Message).GetAwaiter().GetResult()
-        $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        $send = $Client.SendAsync($Message, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $deadline.Token)
+        $send.Wait($deadline.Token)
+        $response = $send.GetAwaiter().GetResult()
+        $status = [int]$response.StatusCode
+        if ($status -ne 200) {
+            # An HTTP failure is already known. Do not hide it behind a slow error page.
+            return [pscustomobject]@{ Ok = $true; Status = $status; Ms = $watch.ElapsedMilliseconds }
+        }
+        $stage = "response-body HTTP=$status headersMs=$($watch.ElapsedMilliseconds)"
+        # .NET Framework has no ReadAsByteArrayAsync(token); bound the wait and
+        # dispose the response stream on timeout. Do not give the body a new budget.
+        $read = $response.Content.ReadAsByteArrayAsync()
+        $read.Wait($deadline.Token)
+        $bytes = $read.GetAwaiter().GetResult()
+        $deadline.Token.ThrowIfCancellationRequested()
         return [pscustomobject]@{
             Ok = $true
-            Status = [int]$response.StatusCode
+            Status = $status
             Body = [System.Text.Encoding]::UTF8.GetString($bytes)
             Bytes = $bytes.Length
             FinalUri = $response.RequestMessage.RequestUri
@@ -140,12 +170,20 @@ function Send-Request($Client, $Message) {
         }
     }
     catch {
+        $cause = $_.Exception.GetBaseException()
+        $kind = if ($deadline.IsCancellationRequested -or $cause -is [TimeoutException]) { 'timeout' }
+            elseif ($cause -is [Net.Sockets.SocketException]) { "socket:$($cause.SocketErrorCode)" }
+            elseif ($cause -is [Net.WebException]) { "web:$($cause.Status)" }
+            else { $cause.GetType().Name }
+        # No response headers does not distinguish DNS, connect, TLS or server wait.
         return [pscustomobject]@{
             Ok = $false; Status = 0; Body = ''; Bytes = 0; FinalUri = $null
-            Ms = $watch.ElapsedMilliseconds; Error = $_.Exception.GetBaseException().Message
+            Ms = $watch.ElapsedMilliseconds; Error = "$kind stage=$stage budgetMs=$budgetMs"
         }
     }
     finally {
+        if ($null -ne $response) { $response.Dispose() }
+        $deadline.Dispose()
         $Message.Dispose()
     }
 }
@@ -230,7 +268,9 @@ function Invoke-Bing($Client, $Session, [string]$Text, [string]$From, [string]$T
 }
 
 # --- tencent -------------------------------------------------------------------------
-$ClientKey = 'browser-chrome-130.0.0-Windows_10-probe0000-' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+# Same eight-character slot as the app, with a recognizable synthetic marker.
+$ClientKey = 'browser-chrome-130.0.0-Windows_10-probe000-' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+$TencentBudgetMs = 8000  # FreeEngineBackend.DefaultChunkTimeout, not the Bing probe's 20 s
 
 function Invoke-Tencent($Client, [string[]]$Lines, [string]$From, [string]$To) {
     $message = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::Post, "$TransmartBase/api/imt")
@@ -245,18 +285,8 @@ function Invoke-Tencent($Client, [string[]]$Lines, [string]$From, [string]$To) {
     } | ConvertTo-Json -Depth 6 -Compress
     $message.Content = New-Object System.Net.Http.StringContent($body, [System.Text.Encoding]::UTF8, 'application/json')
 
-    $res = Send-Request $Client $message
-    if (-not $res.Ok) { return [pscustomobject]@{ Ok = $false; Detail = "request failed: $($res.Error)"; Ms = $res.Ms } }
-    if ($res.Status -ne 200) { return [pscustomobject]@{ Ok = $false; Detail = "HTTP $($res.Status)"; Ms = $res.Ms } }
-    try { $json = ConvertFrom-Json -InputObject $res.Body } catch {
-        return [pscustomobject]@{ Ok = $false; Detail = 'body is not JSON'; Ms = $res.Ms }
-    }
-    if ($null -eq $json.auto_translation) {
-        $ret = if ($json.header) { $json.header.ret_code } else { '?' }
-        return [pscustomobject]@{ Ok = $false; Detail = "no auto_translation (header.ret_code=$ret)"; Ms = $res.Ms }
-    }
-    $out = [string[]]@($json.auto_translation)
-    return [pscustomobject]@{ Ok = $true; Lines = $out; Ms = $res.Ms; Detail = '' }
+    $res = Send-Request $Client $message $TencentBudgetMs
+    return Read-TencentResult $res $Lines
 }
 
 # --- one route -------------------------------------------------------------------------
@@ -271,16 +301,8 @@ function Show([string]$text) {
     return ($flat.ToCharArray() | ForEach-Object { if ([int]$_ -lt 128) { [string]$_ } else { '\u{0:x4}' -f [int]$_ } }) -join ''
 }
 
-function Invoke-Route([string]$label, [bool]$useProxy) {
-    Write-Output ''
-    Write-Output ("== route: {0} ({1})" -f $label, $(if ($useProxy) { 'default handler: system proxy / HTTP(S)_PROXY' } else { 'UseProxy = false' }))
-
-    if (-not [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) {
-        Emit 'SKIP' "net:$label" 'offline (no network interface is up)'
-        return
-    }
-
-    $client = New-Client $useProxy
+function Test-BingRoute([bool]$useProxy, [string[]]$wanted) {
+    $client = New-Client $useProxy $true
     try {
         $session = Get-BingSession $client
         if (-not $session.Ok) {
@@ -296,8 +318,6 @@ function Invoke-Route([string]$label, [bool]$useProxy) {
         # Fail fast: two failures from one engine mean it is broken, not that every
         # language is - stop asking instead of hammering someone else's server.
         $bingFails = 0
-        $tencentFails = 0
-        $wanted = if ($Quick) { @('en') } else { @($Languages) }
         foreach ($name in $wanted) {
             if (-not $Table.Contains($name)) { Emit 'SKIP' "bing:->$name" 'not in the code table'; continue }
             if (-not $session.Ok) { Emit 'SKIP' "bing:->$name" 'no session'; continue }
@@ -311,59 +331,56 @@ function Invoke-Route([string]$label, [bool]$useProxy) {
             elseif (-not (Test-Script $result.Text $row.Script $source)) { Emit 'FAIL' $title ("wrong script / echoed: " + (Show $result.Text)) $result.Ms; $bingFails++ }
             else { Emit 'PASS' $title ('"{0}" detected={1} llm={2}' -f (Show $result.Text), $result.Detected, $result.UsedLlm) $result.Ms }
         }
+    }
+    finally {
+        $client.Dispose()
+    }
+}
 
-        $sawAuto = $false
+function Test-TencentRoute([bool]$useProxy, [string[]]$wanted) {
+    # A redirect is not a successful translation from the configured endpoint.
+    $client = New-Client $useProxy $false
+    try {
+        $tencentFails = 0
         foreach ($name in $wanted) {
             if (-not $Table.Contains($name)) { Emit 'SKIP' "tencent:->$name" 'not in the code table'; continue }
             $row = $Table[$name]
             $fromName = if ($name -eq 'zh') { 'en' } else { 'zh' }
             $title = "tencent:$fromName->$name"
+            if ($script:TencentBusy) { Emit 'SKIP' $title 'service busy; not asking again'; continue }
             if ($tencentFails -ge 2) { Emit 'SKIP' $title 'two failures already, not asking again'; continue }
 
             if ($name -eq 'zh' -and -not $Quick) {
                 # English source with a blank line in the middle: does the array survive?
                 $lines = [string[]]@($EnLine1, '', $EnLine2)
                 $result = Invoke-Tencent $client $lines $Table[$fromName].Tencent $row.Tencent
+                $script:TencentBusy = $result.Busy
                 if (-not $result.Ok) { Emit 'FAIL' $title $result.Detail $result.Ms; $tencentFails++; continue }
                 $aligned = ($result.Lines.Count -eq 3) -and ($result.Lines[1] -eq '')
-                Emit 'PASS' 'info:tencent-empty' ('text_list in=3 out={0} blank-line-kept={1}' -f $result.Lines.Count, $aligned) $result.Ms
+                $alignment = 'text_list in=3 out={0} blank-line-kept={1}' -f $result.Lines.Count, $aligned
+                if (-not $aligned) { Emit 'FAIL' $title $alignment $result.Ms; $tencentFails++; continue }
+                Emit 'PASS' 'info:tencent-empty' $alignment $result.Ms
                 $joined = $result.Lines -join "`n"
                 if (-not (Test-Script $joined $row.Script ($lines -join "`n"))) { Emit 'FAIL' $title ('wrong script: ' + (Show $joined)) $result.Ms; $tencentFails++ }
                 else { Emit 'PASS' $title ('"{0}"' -f (Show $joined)) $result.Ms }
                 continue
             }
 
-            $source = if ($name -eq 'zh') { $EnSentence } else { $ZhSentence }
-            $from = $Table[$fromName].Tencent
-
-            if ($name -eq 'en' -and -not $Quick) {
-                # The first ordinary request doubles as the "auto" check.
-                $result = Invoke-Tencent $client ([string[]]@($source)) 'auto' $row.Tencent
-                if ($result.Ok) {
-                    $sawAuto = $true
-                    Emit 'PASS' 'info:tencent-auto' 'source "auto" accepted' $result.Ms
-                }
-                elseif ($result.Detail -like 'request failed*') {
-                    # Not the server saying no - the network did. Nothing to learn about "auto".
-                    Emit 'FAIL' $title $result.Detail $result.Ms
-                    $tencentFails++
-                    continue
-                }
-                else {
-                    Emit 'PASS' 'info:tencent-auto' ('source "auto" REJECTED: ' + $result.Detail + ' - retrying with an explicit source') $result.Ms
-                    $result = Invoke-Tencent $client ([string[]]@($source)) $from $row.Tencent
-                }
-            }
-            else {
-                $result = Invoke-Tencent $client ([string[]]@($source)) $from $row.Tencent
-            }
-
+            # Keep -Quick as the explicit zh control. Full and -TencentOnce
+            # check the app's default source; an error is never retried as zh.
+            $source = $ZhSentence
+            $from = if ($name -eq 'en' -and -not $Quick) { 'auto' } else { $Table[$fromName].Tencent }
+            $result = Invoke-Tencent $client ([string[]]@($source)) $from $row.Tencent
+            $script:TencentBusy = $result.Busy
             $joined = if ($result.Ok) { $result.Lines -join "`n" } else { '' }
-            if (-not $result.Ok) { Emit 'FAIL' $title $result.Detail $result.Ms; $tencentFails++ }
+            if (-not $result.Ok) { Emit 'FAIL' $title "source=$from $($result.Detail)" $result.Ms; $tencentFails++ }
             elseif (-not (Test-Script $joined $row.Script $source)) { Emit 'FAIL' $title ('wrong script / echoed: ' + (Show $joined)) $result.Ms; $tencentFails++ }
-            else { Emit 'PASS' $title ('"{0}"' -f (Show $joined)) $result.Ms }
+            else {
+                if ($from -eq 'auto') { Emit 'PASS' 'info:tencent-auto' 'source "auto" accepted' $result.Ms }
+                Emit 'PASS' $title ('"{0}"' -f (Show $joined)) $result.Ms
+            }
         }
-        if (-not $Quick -and -not $sawAuto -and $wanted -notcontains 'en') {
+        if (-not $Quick -and $wanted -notcontains 'en') {
             Emit 'SKIP' 'info:tencent-auto' 'en not in -Languages, auto not tested'
         }
     }
@@ -372,11 +389,25 @@ function Invoke-Route([string]$label, [bool]$useProxy) {
     }
 }
 
+function Invoke-Route([string]$label, [bool]$useProxy) {
+    Write-Output ''
+    $handler = if ($useProxy) { 'runtime default proxy settings' } else { 'UseProxy = false' }
+    Write-Output ("== route: {0} ({1}; PS {2}; CLR {3})" -f $label, $handler, $PSVersionTable.PSVersion, [Environment]::Version)
+
+    if (-not [System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable()) {
+        Emit 'SKIP' "net:$label" 'offline (no network interface is up)'
+        return
+    }
+
+    $wanted = if ($Quick -or $TencentOnce) { 'en' } else { $Languages }
+    if (-not $TencentOnce) { Test-BingRoute $useProxy $wanted }
+    if (-not $SessionOnly) { Test-TencentRoute $useProxy $wanted }
+}
+
 # --- main ---------------------------------------------------------------------------------
 if ($Route -in 'Direct', 'Both') { Invoke-Route 'direct' $false }
 if ($Route -in 'SystemProxy', 'Both') { Invoke-Route 'system-proxy' $true }
 
 Write-Output ''
 Write-Output ("free-engine probe: {0} pass, {1} fail, {2} skip, {3} requests sent" -f $script:Pass, $script:Fail, $script:Skip, $script:Requests)
-if ($script:Fail -gt 0) { exit 1 }
-exit 0
+exit (Get-FreeProbeExitCode $script:Pass $script:Skip $script:Fail)

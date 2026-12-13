@@ -26,7 +26,10 @@ $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\backup-nonempty'
 $log = Join-Path $dataDir 'backup-nonempty.log'
 Remove-Item $log -ErrorAction SilentlyContinue
 
-$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'backup-nonempty'
+$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'backup-nonempty' -ExtraEnv @{
+    SHIYU_FAKE_BACKEND = '1'
+    SHIYU_PROBE_CLIPBOARD = '0'
+}
 try {
     $deadline = (Get-Date).AddSeconds(60)
     while (-not (Test-Path $log) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
@@ -41,7 +44,8 @@ if (-not (Test-Path $log)) {
 }
 
 $lines = @{}
-foreach ($line in Get-Content $log -Encoding UTF8) {
+$raw = @(Get-Content $log -Encoding UTF8)
+foreach ($line in $raw) {
     if ($line -match '^(merge|replace)\|(.*)$') {
         $fields = @{}
         foreach ($pair in $Matches[2].Split('|')) {
@@ -83,6 +87,9 @@ $ok = $postGone -and $imageBack -and ($count -eq $replaceAdded) -and ($count -ge
 $detail = if ($postGone) { "replace import: archive entries $replaceAdded landed, post entries gone, image original back, store holds $count" } else { "replace import did not clear the post entries (postGone=$postGone, imageBack=$imageBack, count=$count)" }
 Add-Check 'flow:backup-replace-integrity' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
-return $script:Checks
+foreach ($step in 'mergeIgnored','partial','safe','kept','both','imageNotice','retry','once','uncertain') {
+    $ok = $raw -ccontains "settings|$step=True" -and @($raw -cmatch "^settings\|$step=").Count -eq 1
+    Add-Check "flow:backup-settings-$step" $(if ($ok) { 'PASS' } else { 'FAIL' }) "settings after commit: $step"
+}
 
 return $script:Checks

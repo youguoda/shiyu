@@ -13,7 +13,7 @@ public enum FreeEngineName
 /// 免费引擎的近况（评审 2026-10-16 F-14）：免费引擎坏了只能发版修，用户却看不到它此刻怎样。设置的
 /// 翻译方式卡据此写出上次成功、上次失败各是几点、哪一家，以及此刻在用哪一家。
 ///
-/// 只记时间与引擎名，不记原文、译文、语言；进程级，重启从空白开始——它回答的是"刚才那几次怎么了"，
+/// 只记时间、引擎名与固定的状态文案，不记原文、译文、语言；进程级，重启从空白开始——它回答的是"刚才那几次怎么了"，
 /// 不是一份要存盘的履历。线程安全：翻译在后台线程上记，设置窗在界面线程上读。
 /// </summary>
 public sealed class FreeEngineStatus
@@ -22,7 +22,7 @@ public sealed class FreeEngineStatus
     private readonly TimeProvider _clock;
     private readonly object _gate = new();
     private (DateTimeOffset At, FreeEngineName Engine)? _lastSuccess;
-    private (DateTimeOffset At, bool BothFailed)? _lastFailure;
+    private (DateTimeOffset At, string Description)? _lastFailure;
 
     internal FreeEngineStatus(FreeEngineHealth health, TimeProvider clock)
     {
@@ -47,17 +47,24 @@ public sealed class FreeEngineStatus
         Changed?.Invoke();
     }
 
-    /// <summary>必应没给出译文，这次从这一块起改走腾讯。</summary>
-    internal void RecordBingFailure() => RecordFailure(bothFailed: false);
+    internal void RecordBingFailure(bool tencentCooling) => RecordFailure(tencentCooling
+        ? "微软必应未能提供译文，腾讯交互翻译暂停中，暂未重试"
+        : "微软必应未能提供译文，转用腾讯");
 
-    /// <summary>两家都没给出译文：用户看到的是「免费引擎暂时不可用」。</summary>
-    internal void RecordUnavailable() => RecordFailure(bothFailed: true);
+    internal void RecordUnavailable(FreeEngineIssue issue) => RecordFailure(issue switch
+    {
+        FreeEngineIssue.Timeout => "微软必应未能提供译文，腾讯交互翻译超时",
+        FreeEngineIssue.Busy => "腾讯交互翻译繁忙，已暂停请求",
+        FreeEngineIssue.Incomplete => "腾讯交互翻译返回的译文不完整",
+        FreeEngineIssue.Refused => "腾讯交互翻译未接受本次请求",
+        _ => "微软和腾讯都未能提供译文",
+    });
 
-    private void RecordFailure(bool bothFailed)
+    private void RecordFailure(string description)
     {
         lock (_gate)
         {
-            _lastFailure = (_clock.GetUtcNow(), bothFailed);
+            _lastFailure = (_clock.GetUtcNow(), description);
         }
 
         Changed?.Invoke();
@@ -66,12 +73,15 @@ public sealed class FreeEngineStatus
     /// <summary>
     /// 卡上的几行字，时间按本机时区：今天的只写钟点，更早的带上日期。
     /// </summary>
-    public IReadOnlyList<string> Describe(TimeZoneInfo? zone = null)
+    public IReadOnlyList<string> Describe(TimeZoneInfo? zone = null) => Snapshot(zone).Lines;
+
+    /// <summary>状态和下一次改变的时间一起返回。只刷新显示，不触发翻译或网络预热。</summary>
+    public (IReadOnlyList<string> Lines, TimeSpan? RefreshAfter) Snapshot(TimeZoneInfo? zone = null)
     {
         zone ??= TimeZoneInfo.Local;
         var now = _clock.GetUtcNow();
         (DateTimeOffset At, FreeEngineName Engine)? success;
-        (DateTimeOffset At, bool BothFailed)? failure;
+        (DateTimeOffset At, string Description)? failure;
         lock (_gate)
         {
             success = _lastSuccess;
@@ -91,15 +101,36 @@ public sealed class FreeEngineStatus
 
         if (failure is { } bad)
         {
-            lines.Add(bad.BothFailed
-                ? $"上次失败：{When(bad.At, now, zone)} · 微软和腾讯都没有响应"
-                : $"上次失败：{When(bad.At, now, zone)} · 微软必应没有响应，改用了腾讯");
+            lines.Add($"上次失败：{When(bad.At, now, zone)} · {bad.Description}");
         }
 
-        lines.Add(_health.BingRetryAt is { } retry && retry > now
-            ? $"现在用：{NameOf(FreeEngineName.Tencent)}（{When(retry, now, zone)} 起再试微软）"
-            : $"现在用：{NameOf(FreeEngineName.Bing)}，不可用时自动改用腾讯");
-        return lines;
+        var (bing, tencent) = _health.Cooldowns;
+        TimeSpan? refreshAfter = null;
+        if (tencent is { } retry)
+        {
+            var current = bing is null ? "现在用：微软必应" : "免费引擎暂时不可用";
+            var (at, engine) = bing is { } first && first <= retry ? (first, "微软") : (retry, "腾讯");
+            refreshAfter = at - now;
+            lines.Add($"{current}（{RetryAt(at, now, zone)} 起再试{engine}）");
+        }
+        else if (bing is { } next)
+        {
+            refreshAfter = next - now;
+            lines.Add($"现在用：{NameOf(FreeEngineName.Tencent)}（{RetryAt(next, now, zone)} 起再试微软）");
+        }
+        else lines.Add($"现在用：{NameOf(FreeEngineName.Bing)}，不可用时自动改用腾讯");
+
+        return (lines, refreshAfter);
+    }
+
+    private static string RetryAt(DateTimeOffset deadline, DateTimeOffset now, TimeZoneInfo zone)
+    {
+        var remainder = deadline.Ticks % TimeSpan.TicksPerSecond;
+        if (remainder != 0) deadline = deadline.AddTicks(TimeSpan.TicksPerSecond - remainder);
+        var local = TimeZoneInfo.ConvertTime(deadline, zone);
+        var format = local.Date == TimeZoneInfo.ConvertTime(now, zone).Date
+            ? "HH':'mm':'ss" : "M'月'd'日' HH':'mm':'ss";
+        return local.ToString(format, CultureInfo.InvariantCulture);
     }
 
     public static string NameOf(FreeEngineName engine) => engine switch

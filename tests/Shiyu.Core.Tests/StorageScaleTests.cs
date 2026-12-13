@@ -650,7 +650,7 @@ public class StorageScaleTests
             command.CommandText = "SELECT COUNT(*) FROM entries WHERE sub_type IS NULL AND kind = 0;";
             Assert.Equal(0L, command.ExecuteScalar());
             command.CommandText = "PRAGMA user_version;";
-            Assert.Equal(17L, command.ExecuteScalar());
+            Assert.Equal(18L, command.ExecuteScalar());
         }
 
         // And the second open is an ordinary one: nothing left to migrate, the

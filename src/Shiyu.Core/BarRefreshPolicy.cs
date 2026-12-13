@@ -60,8 +60,8 @@ public enum BarRefreshCommand
 /// 而不是追认错过的事件），并从最新的一条开始——两种呼出意图都一样。</item>
 /// <item><see cref="Hidden"/>：与原因无关的全套收尾——轻量化开就进轻量
 /// （清卡片、作废回填、收紧内存），已隐藏则幂等。</item>
-/// <item><see cref="StoreChanged"/>：一条 <c>EntryStore.Changed</c> 恰好
-/// 触发一次 <see cref="BarRefreshCommand.Reload"/>——仅当可见且不是本窗
+/// <item><see cref="StoreChanged"/>：同一轮显示期间，窗口合并调度前到达的后台写入，
+/// 在 UI 线程判定 <see cref="BarRefreshCommand.Reload"/>——仅当可见且不是本窗
 /// 自己的写（自己的写已就地产生过视觉效果，再重建一遍只会在用户手下
 /// 打乱列表）；隐藏时一律忽略（唤出本来就读新）；滚动加载与后台回填
 /// 不产生 Changed，天然不触发。用户不在条里（窗不在前台）时一并回到

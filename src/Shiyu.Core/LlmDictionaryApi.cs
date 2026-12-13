@@ -14,6 +14,8 @@ public sealed class LlmDictionaryApi(IStreamingModel model) : IDictionaryApi, ID
 {
     public async Task<DictionaryCard?> LookupAsync(string word, CancellationToken cancellation = default)
     {
+        if (cancellation.IsCancellationRequested) return null;
+
         try
         {
             var builder = new StringBuilder();
@@ -21,17 +23,18 @@ public sealed class LlmDictionaryApi(IStreamingModel model) : IDictionaryApi, ID
                 new ModelRequest(DictionaryPrompt.SystemPrompt(), DictionaryPrompt.UserContent(word)),
                 cancellation))
             {
+                if (cancellation.IsCancellationRequested) return null;
                 builder.Append(piece);
             }
 
-            return Parse(builder.ToString(), word);
+            return cancellation.IsCancellationRequested ? null : Parse(builder.ToString(), word);
         }
         catch (Exception failure)
         {
             // 模型不可用与模型胡说对查词者是同一件事：没有卡。但慢路失败
             // 值得一行日志（O-24）：快路已不可达、慢路也倒了，词典卡就
             // 彻底没了——这只有日志看得见。
-            Log.Event(LogEvent.DictionaryLookupFailed, failure, ("leg", 1));
+            DictionaryLog.Failure(this, failure, cancellation);
             return null;
         }
     }
@@ -104,7 +107,7 @@ public sealed class LlmDictionaryApi(IStreamingModel model) : IDictionaryApi, ID
     }
 
     /// <summary>
-    /// 调用方按次查完就释放端口（见面板的换代号机制）；为这一次查询而造的
+    /// 调用方按次查完就释放端口（见 <see cref="DictionaryCardSession"/>）；为这一次查询而造的
     /// 后端——带着它的 HttpClient——一并释放，而不是等 GC 收拾套接字。
     /// </summary>
     public void Dispose() => (model as IDisposable)?.Dispose();

@@ -50,6 +50,18 @@ jobs:
       - name: 平台层测试（不过不发布）
         run: dotnet test tests/Shiyu.Windows.Tests -c Release
 
+      - name: App 组件测试（不启动桌面）
+        run: >-
+          dotnet test tests/Shiyu.App.Tests -c Release
+          --settings tests/app.runsettings --collect:"XPlat Code Coverage"
+          --results-directory TestResults/App
+
+      - name: SettingsBindings.cs 行覆盖 100%
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/checks/coverage-gate.ps1 -AppBindings -Results TestResults/App
+
+      - name: 与 v0.18.5 双向验证历史库、设置和加密备份
+        run: dotnet run --file tools/checks/verify-library.cs
+
       - name: 发布 self-contained win-x64
         run: dotnet publish src/Shiyu.App/Shiyu.App.csproj -c Release -r win-x64 --self-contained true -p:Version=${{ steps.version.outputs.version }} -o publish
 
@@ -57,7 +69,7 @@ jobs:
       - name: 发布产物不带调试开关
         shell: pwsh
         run: |
-          & tools/checks/no-release-probes.ps1 -Dll (Join-Path publish 'Shiyu.App.dll')
+          & tools/checks/no-release-probes.ps1 -Bin publish
           if ($LASTEXITCODE -ne 0) { exit 1 }
           foreach ($dll in 'Shiyu.App.dll', 'Shiyu.Core.dll', 'Shiyu.Windows.dll') {
             & tools/checks/scan-release-overrides.ps1 -Exe (Join-Path publish $dll)

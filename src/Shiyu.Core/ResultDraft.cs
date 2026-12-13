@@ -5,6 +5,11 @@ public sealed record ResultDraft(string Text, int SelectionStart = 0, int Select
 {
     public string Target => SelectionLength == 0 ? Text : Text.Substring(SelectionStart, SelectionLength);
 
+    /// <summary>合并结果可能有多个来源。只在本地核对来源，正文规则只检查本次要发送的范围。</summary>
+    public ModelRequest? ExplanationFor(ExclusionPolicy exclusions, IEnumerable<string?> sourceApps)
+        => sourceApps.Any(app => CaptureGate.BlocksForeground(exclusions, app))
+            ? null : Explanation(exclusions, null);
+
     /// <summary>空白选区不回退到全文。历史条目也要按现在的排除规则重新判断。</summary>
     public ModelRequest? Explanation(ExclusionPolicy exclusions, string? sourceApp)
     {

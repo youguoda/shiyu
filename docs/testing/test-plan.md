@@ -2,7 +2,7 @@
 
 > 版本：2026-10-16 ｜ 对象：`master @ 8eb1b90`（v0.16.1）｜ 视角：高级测试工程研究员
 > 配套：[`test-map.md`](test-map.md)（追溯矩阵，**每张票合入时都要改它**）
-> 相关：[`../manual-test-v6.md`](../manual-test-v6.md)（人工验收）· [`../visual-test-plan.md`](../visual-test-plan.md)（视觉矩阵）·
+> 相关：[`../manual-test-v7.md`](../manual-test-v7.md)（当前人工验收）· [`../visual-test-plan.md`](../visual-test-plan.md)（视觉矩阵）·
 > [`../release-checklist.md`](../release-checklist.md)（发布清单）· [`../review/2026-10-16-feature-review.md`](../review/2026-10-16-feature-review.md)（功能评审）
 >
 > **读法**：§1–2 是现状与基线（数据都是本机实测）；§3 是策略；§4 是每一层的计划；**§5 是"以后怎么加新测试"的接入规范**；
@@ -135,9 +135,9 @@
 
 - **现有**：三个检查脚本；Core 的 `net10.0` TFM 让"Core 引用 WPF"编译不过；`LogTests` 用反射钉住 `Log` 的公开签名没有 `string` 参数；`KeyMapTests` 钉住键位表完整性。
 - **新增**
-  - G-22 README 的快捷键表、托盘菜单、键位速查三处与 `KeyMap` 的一致性测试（解析 README 的表格，比对 `HotkeyPlan` 默认值与 `KeyMap` 渲染）。
+  - G-22 `ShortcutDocumentationTests` 按动作读取中英文 README 的全局、窄条和反向输入三张表，分别比对 `HotkeyPlan` 默认值、可选 Win+V 与 `KeyMap` 的键位和适用条件。`KeyMapTests` 核对各区域和速查快照。两者在 Core 单测运行；实际控件与菜单另走 L4。
   - 架构测试（放进 Core.Tests，用反射）：`Shiyu.App` 里 `DllImport` 数量 ≤ 当前值（4），超出要改 `Shiyu.Windows`；`SettingsSchema` 的每个 id 在 `SettingsBindings` 有对应 case（若 `SettingsBindings` 下沉 Core，此测试随之）。
-  - `coverage-gate.ps1`（见附录 B）：Core 行覆盖（剔除生成代码）< 90% 或任一文件 < 60% 即红；白名单显式列出。
+  - `coverage-gate.ps1`（见附录 B）：Core 行覆盖（剔除生成代码）< 90% 或任一文件 < 60% 即红；无逐文件豁免。Windows 与 WPF 的结果另计。
 - **出口**：三项都在 `ci.yml` 的 windows job 里，总时长 < 1 min。
 
 ### L1 · Core 单元测试
@@ -145,36 +145,61 @@
 - **现有**：见 §2.1；覆盖 ≈ 94%。
 - **新增**
   - G-09 补覆盖最低的文件：`HoverActions`（40%：各类条目的可用动作矩阵、`IsDestructive`、顺序配置回读）、`UpdateStaging`（60%：暂存区清空、半包、磁盘满、旧暂存残留）、`RelayBackend`（77%：各错误码到人话、重试与退避）、`UpdateOrchestrator`（83%：无 .sig、.sha256 对不上、清单字段缺失）、`OpenAiCompatibleBackend`（84%：推理模型只思考没译文、SSE 半行、401/429/5xx）、`SettingsStore`（84%：写盘失败回滚、隔离文件改名）。目标：全部 ≥ 85%。
-  - G-10 **属性测试与模糊**（FsCheck 或手写生成器）：`MarkdownText`（任意字符串不抛、流式前缀的块树是完整文本块树的前缀）、`ClipboardHtml`（任意 CF_HTML 头不抛、Fragment 边界）、`SentenceAlign`（句对数 = 原文句数、无丢字）、`StreamingSlicer`、`FreeEngineChunker`（分块拼回等于原文、每块 ≤ 上限）、`ServerSentEvents`（任意字节流不抛）、`ContentClassifier` / `LanguageGuess`（幂等、对空白与超长稳定）。
+  - G-10 **属性测试与模糊**：固定种子生成合成样本，不取真实剪贴板或模型数据。`TextBoundaryProperties` 从 121200 加样本序号生成混合文字；`ClipboardHtmlTests` 使用 121303、121304，`StreamBoundaryProperties` 使用 121305。按下列契约判断：
+    - `MarkdownText`：解析、去格式、纯文本交付对混合样本可重复。后续表格分隔行和标题下划线可以改变前块，只复用最长结构相同前缀。`MarkdownStreamTests` 在 STA 用 121300–121331 重放不同字素切点，结束时文档文字、顶层块类型及边距与一次排完一致，编辑用原文不丢。
+    - `ClipboardHtml`：独立计算 UTF-8 偏移，覆盖空片段、补充平面字符、手写头和 NUL 结尾。偏移越界、进入头部、数字截断或落在多字节字符内部时回退整份内容；正文不充当头。
+    - `SentenceAlign`：任一侧为空时不造句对，否则按较少一侧句数成对，多的一侧按比例合并；两侧各自非空白字符按序保留，交换方向结果对称。
+    - `StreamingSlicer` / `FreeEngineChunker`：拼回与原文逐 UTF-16 单元相同。显示上限 160，请求正文首块 150、后续 400，首尾空白另计。优先保留完整字素，单个字素超过预算时仍须前进且不拆代理对；硬切不是词界，不自动补空格。
+    - `ServerSentEvents`：通用读取器容忍任意字节，分段不影响结果；区分空行、空字段、注释和多行数据。模型通道逐行校验 UTF-8，损坏正文、异常结束、只有推理元数据或清洗后为空均不算成功。正文后 `stop` 可替代 `[DONE]`，测速仍要求 `[DONE]`。用内存 HTTP、临时库和待贴回会话验证无错误入库、贴回或测速成功，不调用外部服务。
+    - `ContentClassifier` / `LanguageGuess`：核对重复调用、首尾空白、长文和标点；扩展区汉字按码点统计，面板与反向输入保留各自权重。
   - G-11 **升级黄金 fixture**：`Fixtures/upgrade/` 下放各历史 schema 的小库（v1、v11、v14…，用当时的建表语句生成）与各版本的 `settings.json`（0.9.0 明文密钥、0.10.0 `BackendApiKeyOrigin`、0.13.0 分格）；测试：打开 → 迁移 → 条目、标签、分组、置顶、收藏一条不少；设置迁移后密钥归位、来源正确。每次改 schema 或 `AppSettings` 字段，必须加一个新 fixture。
   - G-21 服务端契约共享：`server/test` 与 `RelayBackendTests` 读同一组 JSON（成功、各错误码），放 `tests/Shiyu.Core.Tests/Fixtures/relay/`，服务端测试以相对路径引用。
 - **出口**：覆盖门禁绿；每个 Core 文件 ≥ 60%，关键模块（§1 高风险）≥ 90%；新 fixture 有生成说明。
 
 ### L2 · 平台层测试（`tests/Shiyu.Windows.Tests`）
 
-- **现有**：18 用例，覆盖全屏覆盖判定、热键注册、安装登记；**不在 CI**（G-01，一行 yml）。
+- **现有**：Windows 测试项目已配置为 CI 与发布阻断项（G-01）。平台对象和内存替身分开记录，覆盖范围见 [test-map](test-map.md)。
 - **约束**：真 Win32 对象需要 STA 与消息泵；用 `[StaFact]`（`Xunit.StaFact` 包）或测试内自建 STA 线程；凡写注册表、剪贴板的测试必须用注入的键路径 / 先存后还，并在正式实例运行时 `Skip`。
 - **新增**
-  - G-04 **剪贴板写回与读取**：`WindowsClipboardWriter` 的格式往返（文本 + HTML + RTF + 文件列表 + 三个排除标记位），读回逐格式比对；`WindowsClipboardMonitor` 被占着（另一线程 `OpenClipboard` 持有 700 ms）时的重试与不崩；`WindowsCapturePlatform` 的序列号与 owner 判定。本机运行会碰真实剪贴板：默认 `Skip`，`SHIYU_TESTS_TOUCH_CLIPBOARD=1` 或 CI 才跑。
+  - G-04 **剪贴板写回与读取**：常规测试用内存端口。`ClipboardMonitorTests` 和 `ClipboardReadQueueTests` 覆盖 700 ms 模拟占用、单次尝试、重试上限、序号和 owner 变更、迟到定时器、重入、暂停、标记与入库。`ClipboardWriterTests` 核对写前序号、载荷与释放，不等于真实往返。
+    - 实机待验：在专用桌面让另一线程 `OpenClipboard` 持有 700 ms，核对热键响应及新旧来源（v7 X1）；逐格式核对文本、HTML、RTF、文件列表和三个标记位；验证 `WindowsCapturePlatform` 跨进程序号与 owner。默认不接触系统剪贴板，不以普通 CI 运行代替授权。
   - G-05 **提权判定**：`IntegrityLevel.OfForeground()`（新建的小包装）对自身进程、对打不开的进程的裁决；配合 L5 的提权场景。
   - G-06 **钩子线程**：`LowLevelHookThread` 安装成功 / 失败（注入一个必失败的钩子类型）、卸钩在钩子线程上完成、Dispose 幂等、回调在泵线程；`WinVHook` 的"Win 此刻按着吗"用 `GetAsyncKeyState` 可注入函数复现 0.15.0 的锁屏场景。
   - 几何：`ScreenGeometry.ScaleForRect`、`WindowRects` 的多显示器 DPI 换算（用假的显示器表，不需要真多屏）。
   - `DpapiSecretProtector` 往返与跨用户不可解（只能断言解不开）；`StartupRegistration` 写注入的测试键；`SingleInstance` 两个互斥量名。
 - **出口**：进 CI 阻断；平台层被测试引用的文件从 10 提到 ≥ 22。
 
-### L3 · App 组件测试（新项目 `tests/Shiyu.App.Tests`）
+### L3 · App 组件测试（`tests/Shiyu.App.Tests`）
 
 - **目的**：窗口代码里的决策不再只能靠探针从外面看。
 - **分三步**
-  1. **无 WPF 的 884 行**（G-07）：`SettingsBindings`（每个 schema id 读写往返、未变更判定 `IsUnchanged/ChangedOnly`）、`FirstUseHints` / `MouseKeyHints`（第几次触发、何时不再提示）、`AppPaths`、`UserDataCommand`、`StartupPreference`。普通 `[Fact]`。
-  2. **STA 离屏组件**（G-08）：`MarkdownBox`（块树 → FlowDocument 的块数与样式、流式追加不重排已结算段、选区保留）、`TemplateMenu`、`ItemEditors` / `SettingsCards`（数值带单位、说明全渲染、不截断）、`BarCards`（给定内容字号与截断旋钮下的测量高度可预测）、`InfoBar`。用 `[StaFact]`，构造控件、`Measure/Arrange`，不 `Show`。
+  1. **不创建窗口的决策**（G-07）：原 884 行对应 `da33442` 的 8 个文件，非当前代码规模。`SettingsBindings` 核对每个 schema ID 的写入归属、只读项、专用入口和 `IsUnchanged/ChangedOnly`。`FirstUseHints` / `MouseKeyHints` 使用临时目录；`AppPaths` 只算路径，`UserDataCommand` 和 `StartupPreference` 使用替身，不执行卸载或改自启。`DebugOverrides`、`DebugFakeBackend` 分 Debug / Release 验证模拟服务取消和发布隔离。组件项目引用实际 App 程序集，不复制源文件。`ExclusionEditTests` 另测并发导入与草稿合并。
+  2. **STA 离屏组件**（G-08）：xUnit 的 `StaHost` 集合共享单个 STA 线程和基础 WPF `Application`，加载真实样式、字号、图标资源。直接 `Measure/Arrange`，不运行拾语启动模块，不调用窗口 `Show`。测试前后窗口集合为空；卡片模板从未显示的窄条加载，核对句柄为零，使用内存库与拒绝输入的替身。无需额外 STA 包。
   3. **继续下沉**（O-27）：凡在第 2 步里发现"这其实是个决策"的，搬去 Core，L3 只剩渲染。
 - **出口**：项目进 CI 阻断；`SettingsBindings` 100% 覆盖；`MarkdownBox` 与 `MarkdownText` 的测试一一对应。
+
+G-08 的对应关系按行为核对，不用用例总数推断覆盖：
+
+- `MarkdownTextTests` 的空白、普通段、单换行、分段、缩进、标题/井号、标记嵌套及字面量、HTML、图片替代文字、实体与转义，对应 `MarkdownBoxTests` 的实际字串、Run、LineBreak、Span、字体和行距断言。离屏树不会自动收到 `Loaded`，另向控件派发一次该事件核对原有内边距修正。
+- 列表起始编号、嵌套与任务、半截和完整围栏、引用、分隔线、表格与链接，对应 `MarkdownBoxTests` 的列表标记、选择文字、缩进、单元格对齐、目标 URI 和控件类型。只查属性，不导航、不取图。
+- `Plain` / `PasteText` 的多块、原样文本、任务框、裸地址、链接和表格用同一输入核对 `Shown`、`EditableText`、整段预览与纯文本贴回；提示词优化样本另由 `MarkdownStreamTests` 逐字符追加再与一次排完的文档比较。
+- 公共前缀的重复解析、空树、追加段落、列表增长、段落转表格和七组细节变更，在两个测试类分别核对未变块的引用、需替换块、边距和光标数量。`editor-flow` 再核对实际选区传递和经过空快照后的拒绝。
+- `ControlLayoutTests` 校验模板菜单、数字框单位、文字说明、错误行、分段选择、下拉、开关及状态条。`BarCardLayoutTests` 核对五档字号与 1/4/20 行上限、图片卡 40/120/400 DIP、正文切换、角标模板的首次创建与复用、按需键帽与动作、三种可用高度下的置顶区约束。`bar-newest` 再按真实视口检查跨区滚动、整页置顶的分页和删除后键帽更新。离屏结果不证明真实鼠标滚动、桌面焦点、讲述人播报或各 DPI 下的呈现。
+
+G-07 本地复现（PowerShell 5.1，先还原并完成 Release 构建）。App 和 Core 的覆盖报告必须分开。`-AppBindings` 要求 `SettingsBindings.cs` 中 `SettingsBindings` 与 `LanguageOptions` 两类均存在，按唯一源码行计，任何漏行均失败。这不是整个 App 的覆盖率。CI 和发布流程已配置，远端阻断效果另验。
+
+```powershell
+$appResults = Join-Path $env:TEMP ("shiyu-app-" + [guid]::NewGuid().ToString("N"))
+dotnet test tests/Shiyu.App.Tests -c Release --no-build --settings tests/app.runsettings --collect:"XPlat Code Coverage" --results-directory $appResults
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/checks/coverage-gate.ps1 -AppBindings -Results $appResults
+dotnet test tests/Shiyu.App.Tests -c Debug --no-restore
+```
 
 ### L4 · 界面探针（`tools/probes/run-all.ps1`）
 
 - **现有**：25 个窗口探针 + 2 项共存，136 项，206 s。
 - **新增**
+  - G-22 [shortcuts](../../tools/probes/README.md) 对照注册替身的成功、冲突及回退，检查托盘菜单数据和设置行、五个区域的键帽、窄窗定位及历史两页速查。与 `expressions`、`interactions` 核对 Enter 归属与内存剪贴板。可选夜间任务已配置 `shortcuts,expressions,update-flow,preview-workbench-local`。本地工作台验证移动后的窗口位置，不代替物理拖动；系统注册、真实输入和持久焦点仍走 L9。
   - G-03 **进 CI nightly**：`windows-latest` 上构建 Debug → `run-all.ps1 -SkipCoexistence` → 上传 `results.txt` 与截图为 artifact → 任一 FAIL 即红。先做一次 spike 确认 runner 上 PrintWindow 可用、Segoe Fluent Icons 存在（若缺，字形类检查在 CI 标 `SKIP(ci-no-font)` 而非 FAIL）。runner 只有 100% DPI、无 IME：DPI 变体与 IME 留给 L9。
   - G-25 **把视觉矩阵变成断言**：`visual-matrix.ps1` 里尚未成为 `run-all` 探针的场景（A6 三重筛选 footer、B1–B2 预览对齐、C2 骨架、C6 极端文本、D4–D17 管理窗各态、E7–E12 设置窄宽 / 搜索 / 深链 / 录制、F1–F7 引导五屏、G 悬停专项、H 组合交互、I 深色主题变体）逐一改写成带结构断言的 `probe-<surface>-<topic>.ps1` 并登记进 `run-all`；`visual-matrix.ps1` 本身保留为"拍给人看"的工具，并入 nightly 的 artifact。优先级：H（组合）> D（管理窗）> F（引导）> 其余。
   - G-15 **a11y 全窗扫描**：每个窗口 UIA 遍历，所有可交互元素有 `Name`（模板件白名单显式列出）、Tab 顺序与视觉顺序一致、焦点元素有可见焦点环（像素断言）、文本缩放 150% 下不截断（`UISettings.TextScaleFactor` 可在探针实例里注入）。
@@ -186,7 +211,7 @@
 - **现有**：`probe-reverse`、`probe-capture-restore`（6 场景），手动、需无人在场。
 - **新增**
   - 专用执行环境：一台常开的 Windows 11 虚拟机（或 self-hosted runner），无人登录桌面、无正式实例，nightly 跑这两条 + 下面的新场景；本机只在 `-Force` 下跑。
-  - G-05 **提权目标**：以管理员启动记事本（虚拟机里预先授权），Alt+Q 贴回 → 断言出现提示、译文在剪贴板、剪贴板未被还原；划词热键对提权窗口 → 断言提示而非沉默。
+  - G-05 **提权目标**：以管理员启动记事本（虚拟机里预先授权），反向输入（新装 `Win+Alt+Q`）贴回 → 断言出现提示、译文在剪贴板、剪贴板未被还原；划词热键对提权窗口 → 断言提示而非沉默。
   - G-04 的场景面：在 `probe-capture-restore` 上加"Word 风格多格式剪贴板"（文本 + HTML + RTF + 位图）取词后逐格式还原比对。
   - 目标应用矩阵（回贴）：记事本、WordPad、Chrome 地址栏、VS Code、一个 Electron 应用——各贴一次，断言第一个字不丢、无多余换行（现在只有人工 D8）。
   - 钩子场景：开着 Win+V 接管 → 模拟 Win+L 锁屏再解锁（`LockWorkStation` 在虚拟机可行）→ 按 V → 断言不呼出窄条（0.15.0 回归）。
@@ -203,13 +228,13 @@
 - **现有**：CI 真装真卸；发布复验签名；`ReleasePackagingDrillTests`。
 - **新增**
   - G-23 **升级矩阵**（发版流水线）：① zip 解压在默认位置 → 运行安装包接管 → 数据与设置原样；② 上一个正式版安装包 → 新安装包升级 → 版本号、自启、快捷方式、数据；③ 卸载保留数据 → 重装 → 历史回来；④ 卸载删数据 → 目录干净。用 CI 的一次性机器跑，`-DestructiveChecks` 已有的守护沿用。
-  - G-12 **应用内更新端到端**（Debug 构建 + `SHIYU_UPDATE_API` 指向本地假 GitHub API）：旧版探针实例 → 检查 → 下载 → 验签（正确 / 错误 / 缺失三种 .sig）→ 暂存 → 终替进程换包 → 新版本启动 → 数据原样；再演练"替换中途失败 → 回滚"。
+  - G-12 **应用内更新端到端**：旧版实例 → 检查 → 下载 → 验签（正确 / 错误 / 缺失三种 .sig）→ 暂存 → 终替进程换包 → 新版本启动 → 数据原样；再演练“替换中途失败 → 回滚”。[隔离命令](../../tools/probes/README.md#更新与回滚g-12)分两段：`update-flow` 走真实 WPF、替换进程启动委托；`verify-handoff.cs` 用内存 HTTP 响应喂给生产编排器，由工具启动实际终替进程。两个版本均由当前树生成，不替代旧版实装、正式签名或单次托盘全链路。
   - G-11 的 fixture 在这里再跑一遍（真安装目录里打开旧库）。
 - **出口**：发版流水线里"升级矩阵不过不发布"。
 
 ### L8 · 性能与可靠性
 
-- **现有**：三个脚本，无趋势。
+- **2026-12-13 进度**：冷热呼出、托盘、取词、流式、预览滚轮与空闲工作集支持同一套 JSONL 和本地趋势。脚本口径和执行方式见[复测手册](../../tools/probes/README.md)，数据见[矩阵 §4](test-map.md#4-性能预算)。以下保留原始规划基线，不能据此判断当前版本达标。
 - **预算**（建议值，首轮实测后校准，写进 `test-map.md` §4）
 
   | 指标 | 预算 | 现状 | 测法 |
@@ -224,19 +249,18 @@
   | 24 h soak：内存增长 | ≤ 20%，日志零 `error` | 未测 | G-18 |
 
 - **新增**
-  - G-14 把以上测量脚本统一输出一行 JSON（`{metric, value, unit, build, date}`），nightly 追加到 artifact；`tools/benchmarks/trend.ps1` 画最近 30 次；超预算 10% 即红。
-  - G-18 **soak**：虚拟机上跑 24 h，合成复制器每 10 s 写一次剪贴板（文本 / 图片 / 文件轮换），每小时记工作集、私有字节、句柄数、GDI 对象数，结束时断言增长与日志。
+  - G-14 每个指标一行 JSON，`tools/benchmarks/trend.ps1` 按环境和场景取最近 30 个有效点。最新构建取最近 30 次中的最差值，超预算即失败，超过 10% 另标红。流式输入最大 150 ms、P95 50 ms，单次 UI 操作 100 ms。实际夜间工作流尚未远端验证；存储基准与 24 小时负载另计。
+  - G-18 **soak**：虚拟机上跑 24 h，合成复制器每 10 s 写一次剪贴板（文本 / 图片 / 文件轮换），每小时记工作集、私有字节、句柄数、GDI 对象数，结束时断言增长与日志。[进程内轮换与离线检验](../../tools/probes/README.md#24-小时本地轮换与离线核对g-18)使用生产记录管线、图片转换和临时磁盘，但输入来自内存监视器。2,881 个样本、8,640 条记录、工作集净增 ≤ 20%、零错误缺一不可。合成日志只验证判定器，不折算为运行时长；Windows 真实剪贴板和唤醒另验。
   - G-24 **混沌**：数据库文件被占（另一进程持锁）、只读、损坏头部、图片目录被删、磁盘满（小配额 VHD）——每种断言：不崩、日志有事件、托盘有一次提示、恢复后继续记录。`SHIYU_DEBUG_TICK_CRASH` 的崩溃注入保留。
 - **出口**：nightly 有趋势图；预算超出即红；soak 每周一次。
 
 ### L9 · 人工验收
 
-- **现有**：v5 / v6 按票分节，共 89 项。
-- **新增**（G-17）
-  - **核心回归清单**（约 20 项，发版必跑，单独一节，不随票增长）：复制三种格式各一次进历史；Ctrl+Shift+V 贴回；1–9 直贴；Space 预览；Ctrl+Shift+Z 划词（免费引擎与自备各一次）；Alt+Q 中→英贴回微信；提权窗口提示；徽标开关；暂停记录（若已做）；设置改字号即生效；备份导出 / 导入；检查更新；托盘左右键；深色主题一轮；讲述人读一遍窄条。
+- **现行入口**：[v7 实机验收](../manual-test-v7.md)（G-17）。v3 / v4 已退役，v5 / v6 的旧编号仅用于追溯。按候选保存结果，不在模板上累计打勾。
+  - **核心回归清单**（约 20 项，发版必跑，单独一节，不随票增长）：复制三种格式各一次进历史；`Win+Alt+V` 呼出后贴回；1–9、0 直贴；Space 预览；`Win+Alt+Z` 划词（免费引擎与自备各一次）；`Win+Alt+Q` 中→英贴回专用接收窗；提权窗口提示；徽标开关；暂停记录；设置改字号即生效；备份导出 / 导入；检查更新；托盘左右键；深色主题一轮；讲述人读一遍窄条。此处为新装默认键，升级及自定义配置按实际注册组合复核，不重置用户设置。
   - **兼容矩阵**（每个正式版至少一格，季度全覆盖）：Windows 10 22H2 / 11 23H2 / 11 24H2 × DPI 100 / 150 / 混合双屏 × 浅 / 深 × 微软拼音 / 搜狗 × 文本缩放 100 / 150。
-  - v3 / v4 的散文清单退役为"历史记录"；v7 起每节首行写明"收编自哪张票、机器已覆盖哪些项"。
-- **出口**：核心回归清单每次发版勾完；兼容矩阵有日期。
+  - v7 每节首行写明来源和自动覆盖边界。X1–X8 补充高风险路径、长稳、实机与真人验收，不能自动算进 20 项。200% DPI、高对比度、减少动画和共存另测。
+- **出口**：用 [manual-acceptance.cs](../../tools/checks/manual-acceptance.cs) 按原包核验 20/20 和主格，季度按日期复核 72/72。`pair` 只检查相邻两版的 L9 记录，连续性还要比对人工登记簿。`ManualAcceptanceTests` 核对规格编号与默认键，Windows CI 的 `test-manual-acceptance.ps1` 仅用合成包与临时记录测试判断规则，不计作实机证据。
 
 ---
 
@@ -269,7 +293,7 @@
 | L6 | `tools/probes/probe-<service>.ps1` | `net:<service>-<check>` | `contract.yml` | 定时 |
 | L7 | `tools/installer/*.ps1` | — | `ci.yml` installer job / `release.yml` | CI |
 | L8 | `tools/benchmarks/measure-<metric>.ps1` | 输出一行 JSON | `nightly.yml` perf job；预算写 `test-map.md` §4 | nightly |
-| L9 | `docs/manual-test-vN.md` 一节 | `<节字母><序号>`，列"收编自" | 票合入时 | 发版 |
+| L9 | [v7](../manual-test-v7.md) + 仓库外 `*.v7.json` | R1–R20 固定；专项写明来源与自动覆盖 | [发布清单](../release-checklist.md) | 每次发版；季度复核 |
 
 ### 5.3 追溯矩阵（`test-map.md`）怎么用
 
@@ -453,41 +477,25 @@ Emit 'PASS' 'net:<service>-<check>' ('<what was observed, numbers only>') $ms
 
 ### B.1 `tests/coverlet.runsettings`（剔除生成代码，只算 Core）
 
-```xml
-<?xml version="1.0" encoding="utf-8"?>
-<RunSettings>
-  <DataCollectionRunSettings>
-    <DataCollectors>
-      <DataCollector friendlyName="XPlat Code Coverage">
-        <Configuration>
-          <Format>cobertura</Format>
-          <Include>[Shiyu.Core]*,[Shiyu.Windows]*,[Shiyu.App]*</Include>
-          <ExcludeByAttribute>GeneratedCodeAttribute,CompilerGeneratedAttribute,ObsoleteAttribute</ExcludeByAttribute>
-          <ExcludeByFile>**/*.g.cs,**/*.g.i.cs</ExcludeByFile>
-        </Configuration>
-      </DataCollector>
-    </DataCollectors>
-  </DataCollectionRunSettings>
-</RunSettings>
+使用[实际采集配置](../../tests/coverlet.runsettings)。只采 `Shiyu.Core`；排除 `GeneratedCodeAttribute` 和生成文件，不整体排除 `CompilerGeneratedAttribute`，否则会抹掉异步方法、迭代器和闭包里的手写逻辑。
+
+### B.2 在本地复现 `ci.yml` 的 Core 覆盖检查
+
+在仓库根目录、已完成 Release 构建的 .NET 10 环境中运行。每次使用独立的结果目录；Windows 平台层单测仍另跑，不混入 Core 统计。
+
+```powershell
+$results = Join-Path $env:TEMP ('shiyu-coverage-' + [guid]::NewGuid().ToString('N'))
+dotnet test tests/Shiyu.Core.Tests -c Release --no-build --settings tests/coverlet.runsettings --collect:"XPlat Code Coverage" --results-directory $results
+if ($LASTEXITCODE) { throw 'Core tests failed' }
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/checks/test-coverage-gate.ps1
+if ($LASTEXITCODE) { throw 'Coverage gate self-test failed' }
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/checks/coverage-gate.ps1 -Results $results -MinLine 90 -MinFile 60 -Summary "$results\coverage-summary.json"
+if ($LASTEXITCODE) { throw 'Coverage gate failed' }
 ```
 
-### B.2 `ci.yml` windows job 的增量
+### B.3 `nightly.yml`（原始规划骨架）
 
-```yaml
-      - name: 单测（Core / Windows / App）
-        run: >
-          dotnet test Shiyu.sln -c Release --no-build
-          --settings tests/coverlet.runsettings
-          --collect:"XPlat Code Coverage"
-          --results-directory TestResults
-          --logger "trx"
-
-      # 覆盖率门禁：Core 行覆盖 ≥ 90%（剔除生成代码），任一文件 < 60% 即红；白名单在脚本里显式列出。
-      - name: 覆盖率门禁
-        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/checks/coverage-gate.ps1 -Results TestResults -MinLine 90 -MinFile 60
-```
-
-### B.3 `nightly.yml`（骨架）
+当前[实际工作流](../../.github/workflows/nightly.yml)配置隔离性能批次和两段更新验证，性能报告保留 90 天。因含一小时常驻采样，定时需显式启用；无交互桌面时停止。以下视觉和 Windows 双镜像部分仍属规划。
 
 ```yaml
 name: nightly
@@ -533,9 +541,9 @@ jobs:
 
 ### B.4 `coverage-gate.ps1`（要点）
 
-1. 找最新的 `coverage.cobertura.xml`；按 `filename` 聚合行命中；跳过 `*.g.cs`。
-2. 总行覆盖 < `MinLine` → 红；任一文件 < `MinFile` 且不在白名单 → 红；白名单写在脚本顶部数组里，每项带理由。
-3. 输出一张"最低 15 个文件"的表，便于下一张票挑。
+1. 目录内必须恰好一种 `coverage.cobertura.xml` 内容。TRX 附件与采集器原件 SHA-256 相同只计一次；缺失、多份不同内容、解析失败、没有 Core、没有可计行或行号/命中数非法都返回 2。只读 `class/lines`，不重复累计 `method/lines`；规范路径分隔符后按文件和行号去重，同一行任一命中即算覆盖。
+2. 以整数交叉相乘比较，不按输出四舍五入。总行覆盖低于 `MinLine` 或任一文件低于 `MinFile` 返回 1，通过返回 0。
+3. 输出最低 15 个文件及所有失败项；CI 保存原始 Cobertura 与含逐文件计数的 `coverage-summary.json`，保留 14 天。仅表示单测路径执行过，不替代真实交互或断言完整性。
 
 ---
 

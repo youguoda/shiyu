@@ -28,6 +28,11 @@ public static class ContentFingerprint
 
     private static byte[] PayloadOf(Entry entry) => entry.Kind switch
     {
+        // A pair is neither a plain copy nor a different original sharing
+        // the same translation. Delimit the components unambiguously.
+        EntryKind.Text when entry.Expression is { } pair => Concat(
+            [0xff], System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new[] { pair.Original, entry.Text })),
+
         // Formatting is substance: a rich copy and its bare text are not the
         // same entry, and a merge that treated them so would quietly lose one.
         EntryKind.Text => Concat(

@@ -12,6 +12,7 @@ namespace Shiyu.App;
 internal static class UserDataCommand
 {
     public const string Switch = "--remove-user-data";
+    internal static bool Requested(string[] arguments) => arguments is [Switch];
 
     /// <summary>
     /// 参数正是这个开关时执行，返回退出码：0 删干净了，1 有删不掉的，2 拾语还开着、没动。
@@ -19,20 +20,28 @@ internal static class UserDataCommand
     /// </summary>
     public static int? TryRun(string[] arguments)
     {
-        if (arguments is not [Switch])
+        if (!Requested(arguments))
         {
             return null;
         }
 
         using var instance = SingleInstance.Acquire("Shiyu");
-        if (!instance.IsOnlyInstance)
-        {
-            return 2;
-        }
+        return Run(instance.IsOnlyInstance, AppPaths.SettingsFile, Remove);
+    }
 
-        // Where the data went lives in the settings file, which always stays in the default location.
-        var moved = AppSettings.Load(AppPaths.SettingsFile).DataDirectoryOverride;
-        var failed = UserDataRemoval.Remove(AppPaths.DefaultRoot, moved);
+    internal static int Run(bool exclusive, string settingsPath, Func<AppSettings, bool> remove)
+    {
+        if (!exclusive) return 2;
+
+        // Do not treat an unreadable settings file as a fresh install, or a
+        // pending switch as proof that its target belongs to this installation.
+        if (SettingsStore.ReadForStartup(settingsPath).Store?.Current is not { } settings) return 1;
+        return remove(settings) ? 0 : 1;
+    }
+
+    private static bool Remove(AppSettings settings)
+    {
+        var failed = UserDataRemoval.RemoveConfigured(AppPaths.DefaultRoot, settings, LibraryFileId.Read);
 
         // The update helper's trace sits in %TEMP%; it is ours too.
         try
@@ -44,6 +53,6 @@ internal static class UserDataCommand
             // expected: 一份更新留下的跟踪记录删不掉，不算数据没删干净。
         }
 
-        return failed.Count == 0 ? 0 : 1;
+        return failed.Count == 0;
     }
 }

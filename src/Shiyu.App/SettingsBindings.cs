@@ -20,7 +20,7 @@ internal static class SettingsBindings
                 ? PatternPrefix + rule.Value
                 : rule.Value)),
         "bar.actions" => string.Join(",", settings.BarActions.Select(HoverActions.Name)),
-        "record.text" => "始终开启",
+        "record.text" => "记录中",
         "theme" => null,
         "action.sound" => null,
         "store.protect" => null,
@@ -166,7 +166,7 @@ internal static class SettingsBindings
         // change an unrelated setting. A typed key is written together with
         // the service address it was saved under (票 29) — never alone.
         "service.api-key" => text.Length > 0 ? current.WithApiKey(text) : current,
-        "store.directory" => current with { DataDirectoryOverride = text.Trim() },
+        // store.directory commits only through SettingsLocation after confirmation.
         _ => current,
     };
 
@@ -211,8 +211,8 @@ internal static class SettingsBindings
     /// </summary>
     public static bool IsUnchanged(string id, AppSettings baseline, ItemState state) => id switch
     {
-        "theme" => state.Choice == (int)baseline.Theme,
-        "service.backend-kind" => state.Choice == TranslationBackendChoices.IndexOf(baseline.TranslationBackend),
+        "theme" or "look.content-size" or "service.backend-kind" or "translate.log-retention" or "store.history-retention"
+            => state.Choice == ReadChoice(id, baseline),
 
         // 这个开关的基线是 Windows 的现状而非文件值（两者可能不一致，
         // 而 Windows 是事实）。既有保存行为是每次都照 Windows 现状写回
@@ -286,22 +286,11 @@ internal static class LanguageOptions
     public static string ToValue(string display)
         => display == AutoDetect
             ? string.Empty
-            : Map.FirstOrDefault(pair => pair.Display == display) is { } known
-                ? known.Value
-                : display;
+            : Map.FirstOrDefault(pair => pair.Display == display).Value ?? display;
 
     /// <summary>存储值 → 显示名；空值（自动检测）只有源语言会遇到，映射回占位。</summary>
     public static string ToDisplay(string? value)
-    {
-        if (string.IsNullOrEmpty(value))
-        {
-            return AutoDetect;
-        }
-
-        return Map.FirstOrDefault(pair => pair.Value == value) is { } known
-            ? known.Display
-            : LanguageDisplay.Name(value);
-    }
+        => string.IsNullOrEmpty(value) ? AutoDetect : LanguageDisplay.Name(value);
 
     /// <summary>
     /// 系统显示语言对应的译文语言存储值（§5.3：引导的译文语言默认取系统）。

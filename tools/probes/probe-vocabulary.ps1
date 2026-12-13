@@ -5,7 +5,8 @@
 #
 # The DEBUG command "vocabulary" stars example / went / ubiquitous through the real
 # offline dictionary cards, drives the library's vocabulary toggle, and writes
-# vocabulary.csv next to its log. Nothing touches the clipboard.
+# vocabulary.csv next to its log. Then it uses a fourth word to check the scope
+# chooser and the actual export writer, without a native file picker or clipboard.
 #
 # Checks:
 #   - flow:vocabulary-filter      the store's vocabulary filter holds exactly the 3 words
@@ -51,8 +52,8 @@ foreach ($line in Get-Content $log -Encoding UTF8) {
     }
 }
 
-if ($lines['error']) {
-    Add-Check 'flow:vocabulary-filter' 'FAIL' ("the command threw {0}" -f $lines['error']['type'])
+if ($lines['error'] -or (Get-Content $log -Encoding UTF8 -Tail 1) -ne 'done') {
+    Add-Check 'flow:vocabulary-filter' 'FAIL' 'missing completion marker or an error in vocabulary.log'
     return $script:Checks
 }
 
@@ -66,9 +67,19 @@ $ok = $toggle -and $toggle['count'] -eq '3'
 $detail = if ($toggle) { "the library's vocabulary toggle lists {0} item(s)" -f $toggle['count'] } else { 'no toggle line' }
 Add-Check 'flow:vocabulary-toggle' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
+$scope = $lines['clearScope']
+$ok = $scope -and $scope['words'] -eq 'True' -and $scope['all'] -eq 'True' -and $scope['filtered'] -eq 'True'
+Add-Check 'flow:vocabulary-clear-scope' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'clear all is available only on the full log'
+
 $csv = $lines['csv']
 $ok = $csv -and $csv['written'] -eq '3' -and $csv['header'] -eq 'True' -and $csv['example'] -eq 'True' -and $csv['go'] -eq 'True' -and $csv['ubiquitous'] -eq 'True'
 $detail = if ($csv) { "CSV rows {0}, Anki header {1}, headwords example {2} / go {3} / ubiquitous {4}" -f $csv['written'], $csv['header'], $csv['example'], $csv['go'], $csv['ubiquitous'] } else { 'no csv line' }
 Add-Check 'flow:vocabulary-csv-export' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+
+foreach ($key in 'export','cancel','scopeSelected','scopeFiltered','scopeAll','stale','ordinary','clearFalse','clearTrue') {
+    $field = if ($key -eq 'export') { 'counts' } else { 'ok' }
+    $ok = $lines[$key] -and $lines[$key][$field] -eq 'True'
+    Add-Check "flow:vocabulary-$key" $(if ($ok) { 'PASS' } else { 'FAIL' }) "$key scope validation"
+}
 
 return $script:Checks

@@ -9,7 +9,7 @@ namespace Shiyu.App;
 /// <summary>
 /// 管理窗的「翻译记录」页（用户需求 2026-10-09）：翻译框与反向输入框的每一次翻译，新的在前；
 /// 搜原文或译文、复制译文或原文、删除（可撤销）、清空全部（不可撤销，走确认）。与剪贴板历史
-/// 是两本账——这一页的读写只碰翻译记录，条目一条不动；历史页的键与命令也不越界到这里。
+/// 是两本账——只有明确「收藏这对表达」会向历史保存；历史页的键与命令也不越界到这里。
 /// </summary>
 public partial class LibraryWindow
 {
@@ -45,6 +45,13 @@ public partial class LibraryWindow
 
         if (_logPageActive != log)
         {
+            if (log)
+            {
+                ClearAiReview();
+                if (_agentRun is { State: TranslationState.Streaming }) CloseAgentView();
+                _translateBatch?.Cancel();
+            }
+
             // 撤销跟着它的页走：切页即结清——Z 不该在另一页撤销这一页的删除。
             CommitUndoExpiry();
             HideToast();
@@ -129,6 +136,7 @@ public partial class LibraryWindow
 
     private void OnLogSearchTextChanged(object sender, TextChangedEventArgs e)
     {
+        if (LogClearButton is not null) LogClearButton.IsEnabled = false;
         if (_logSearchDebounce is null)
         {
             _logSearchDebounce = new DispatcherTimer { Interval = SearchDelay };
@@ -185,7 +193,14 @@ public partial class LibraryWindow
 
         var total = _store.CountTranslationLog(vocabularyOnly: _vocabularyOnly);
         LogCountLabel.Text = $"{items.Count} / {total}";
-        LogClearButton.IsEnabled = _store.CountTranslationLog() > _store.CountTranslationLog(vocabularyOnly: true);
+        var fullLog = !_vocabularyOnly && !searching;
+        LogClearButton.IsEnabled = fullLog && total > _store.CountTranslationLog(vocabularyOnly: true);
+        LogClearButton.ToolTip = fullLog ? "清空普通翻译记录，保留生词和剪贴板历史" : "退出生词筛选并清除搜索后才可清空普通记录";
+        LogExportButton.IsEnabled = !_exportingLog && items.Count > 0;
+        LogExportButton.ToolTip = _vocabularyOnly ? "导出生词本（Anki CSV 或 Markdown）" : "导出翻译记录（CSV 或 Markdown）";
+        System.Windows.Automation.AutomationProperties.SetName(LogExportButton, _vocabularyOnly ? "导出生词本" : "导出翻译记录");
+        System.Windows.Automation.AutomationProperties.SetName(LogVocabularyButton,
+            _vocabularyOnly ? "已筛选生词，显示全部翻译记录" : "只看生词");
         ShowLogEmpty(_vocabularyOnly && items.Count == 0 && !searching
             ? new EmptyStateCopy("生词本还是空的", "查一个英文单词时，点词典卡上的 ☆ 就收进来了。", false)
             : TranslationLogText.Empty(items.Count, searching, _settings().TranslationLogEnabled));
@@ -249,6 +264,7 @@ public partial class LibraryWindow
 
         if (_expandedLog is { } previous)
         {
+            previous.SelectedText = null;
             previous.Expanded = false;
         }
 
@@ -279,18 +295,50 @@ public partial class LibraryWindow
         => string.Join(Environment.NewLine + Environment.NewLine,
             items.Select(item => translated ? item.Record.Translated : item.Record.Original));
 
+    private void OnLogTextSelection(object sender, RoutedEventArgs e)
+    {
+        if (sender is not MarkdownBox { IsVisible: true, DataContext: TranslationLogItem item } box
+            || !ReferenceEquals(item, _expandedLog) || box.Shown != item.Translated) return;
+        // Keep the explicit range on the expanded row, even when WPF recycles
+        // the visual while the user moves to the toolbar. Empty is not null.
+        item.SelectedText = box.Selection.IsEmpty ? null : box.Selection.Text;
+    }
+
+    private static string LogCopyTarget(IReadOnlyList<TranslationLogItem> items, bool translated)
+        => translated && items is [{ SelectedText: { } text }] ? text : LogText(items, translated);
+
     private void OnLogCopyTranslation(object sender, RoutedEventArgs e) => CopyLog(translated: true);
 
     private void OnEditTranslation(object sender, RoutedEventArgs e)
-        => App.EditResult(LogText(SelectedLogItems(), translated: true));
+    {
+        if (!_logPageActive || !IsVisible || SelectedLogItems() is not { Count: > 0 } selected) return;
+        App.EditResult(LogCopyTarget(selected, translated: true));
+    }
 
     private void OnLogCopyOriginal(object sender, RoutedEventArgs e) => CopyLog(translated: false);
 
+    private void OnKeepLogExpression(object sender, RoutedEventArgs e)
+    {
+        if (!_logPageActive || sender is not Button { IsVisible: true, DataContext: TranslationLogItem item }
+            || !ReferenceEquals(item, _expandedLog) || LogList.SelectedItems.Count != 1) return;
+        try
+        {
+            var book = new ExpressionBook(_store, () => _settings().BuildExclusionPolicy(), TimeProvider.System);
+            ShowLightFeedback(ExpressionUi.Feedback(book.SaveRecord(item.Record)));
+        }
+        catch (Exception failure)
+        {
+            Log.Event(LogEvent.TranslationLogFailed, failure, ("expression", 1));
+            ShowLightFeedback("收藏失败，请重试。");
+        }
+    }
+
     private void OnLogDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (ItemsControl.ContainerFromElement(LogList, (DependencyObject)e.OriginalSource) is ListBoxItem)
+        if (DragGrip.IsGrip(e.OriginalSource, LogList)
+            && ItemsControl.ContainerFromElement(LogList, (DependencyObject)e.OriginalSource) is ListBoxItem)
         {
-            CopyLog(translated: true);
+            CopyLog(translated: true, wholeRows: true);
         }
     }
 
@@ -298,7 +346,7 @@ public partial class LibraryWindow
     /// 复制：管理窗没有粘贴目标，复制就是这一页的"用"。多条之间空一行。经拾语自己的写入口，
     /// 不在剪贴板历史里再记一条（同历史页的复制）。
     /// </summary>
-    private void CopyLog(bool translated)
+    private void CopyLog(bool translated, bool wholeRows = false)
     {
         var selected = SelectedLogItems();
         if (selected.Count == 0)
@@ -307,14 +355,15 @@ public partial class LibraryWindow
             return;
         }
 
-        var text = LogText(selected, translated);
+        var text = wholeRows ? LogText(selected, translated) : LogCopyTarget(selected, translated);
+        if (text.Length == 0) return;
         if (_clipboard?.SetText(text) != true)
         {
             ShowLightFeedback("复制失败：剪贴板被其他程序占用，稍后再试");
             return;
         }
 
-        var what = translated ? "译文" : "原文";
+        var what = !translated ? "原文" : !wholeRows && selected is [{ SelectedText: not null }] ? "选中文字" : "译文";
         ShowLightFeedback(selected.Count == 1 ? $"已复制{what}" : $"已复制 {selected.Count} 条{what}");
     }
 
@@ -324,7 +373,7 @@ public partial class LibraryWindow
     private void OnLogPressed(object sender, MouseButtonEventArgs e)
     {
         _logDrag = null;
-        if (e.ClickCount != 1 || Keyboard.Modifiers != ModifierKeys.None
+        if (e.ClickCount != 1 || Keyboard.Modifiers != ModifierKeys.None || !DragGrip.IsGrip(e.OriginalSource, LogList)
             || ItemsControl.ContainerFromElement(LogList, (DependencyObject)e.OriginalSource)
                 is not ListBoxItem { DataContext: TranslationLogItem pressed })
         {
@@ -374,36 +423,49 @@ public partial class LibraryWindow
 
     private void OnLogDelete(object sender, RoutedEventArgs e) => DeleteLogSelection();
 
-    /// <summary>导出（评审 2026-10-16 F-19）：选中的按列表顺序，全部就是整份记录（保留期决定它有多长）。</summary>
-    private void OnLogExport(object sender, RoutedEventArgs e)
+    private bool _exportingLog;
+
+    private async Task<LogExportPlan?> PrepareLogExportAsync()
     {
-        var selected = SelectedLogItems()
-            .Select(item => item.Record)
-            .OrderByDescending(record => record.CreatedAt)
-            .ToList();
+        if (_logSearchDebounce is { IsEnabled: true }) ReloadLog();
+        var query = LogSearchBox.Text.Trim();
+        var words = _vocabularyOnly;
+        var selected = SelectedLogItems().Select(item => item.Id).ToArray();
+        var plan = await Task.Run(() => _store.PlanLogExport(query, words, selected));
+        if (!IsVisible || !_logPageActive || words != _vocabularyOnly || query != LogSearchBox.Text.Trim()
+            || !selected.SequenceEqual(SelectedLogItems().Select(item => item.Id))) return null;
+        if (plan.SelectedCount != selected.Length || plan.AllCount == 0 || plan.FilteredCount == 0)
+            throw new LogExportChangedException();
+        return plan;
+    }
 
-        // 「生词」筛选开着就导出生词本（评审 2026-10-16 F-09）：CSV 带 Anki 的文件头，能直接导入。
-        if (_vocabularyOnly)
+    private async void OnLogExport(object sender, RoutedEventArgs e)
+    {
+        if (!_logPageActive || _exportingLog || !LogExportButton.IsEnabled) return;
+        _exportingLog = true;
+        LogExportButton.IsEnabled = false;
+        try
         {
-            ExportUi.Run(
-                this,
-                "生词本",
-                selected.Count,
-                () => selected,
-                () => _store.TranslationLog(query: null, limit: int.MaxValue, vocabularyOnly: true),
-                VocabularyExport.Write,
-                ShowLightFeedback);
-            return;
+            if (await PrepareLogExportAsync() is not { } plan
+                || ExportUi.ChooseLogScope(this, plan) is not { } scope) return;
+            await ExportUi.SaveAsync(this, plan.VocabularyOnly ? "生词本" : "翻译记录",
+                (writer, format) => plan.Write(scope, writer, format), ShowLightFeedback,
+                plan.VocabularyOnly ? "个词" : "条");
         }
-
-        ExportUi.Run(
-            this,
-            "翻译记录",
-            selected.Count,
-            () => selected,
-            () => _store.TranslationLog(query: null, limit: int.MaxValue),
-            (writer, records, format) => TranslationLogExport.Write(writer, records, format),
-            ShowLightFeedback);
+        catch (LogExportChangedException changed)
+        {
+            ShowLightFeedback(changed.Message);
+        }
+        catch (Exception failure)
+        {
+            Log.Event(LogEvent.BackupOperationFailed, failure, ("export", 1));
+            ShowLightFeedback(ExportUi.FailureMessage(failure));
+        }
+        finally
+        {
+            _exportingLog = false;
+            LogExportButton.IsEnabled = LogList.Items.Count > 0;
+        }
     }
 
     /// <summary>删除所选：可撤销级（§6.5）不弹框，直接删 + 撤销条，与历史页同一个手感。</summary>
@@ -465,25 +527,22 @@ public partial class LibraryWindow
 
     private void OnLogClearAll(object sender, RoutedEventArgs e)
     {
+        if (!_logPageActive || !LogClearButton.IsEnabled || _vocabularyOnly || !string.IsNullOrWhiteSpace(LogSearchBox.Text))
+            return;
         CommitUndoExpiry();
         HideToast();
 
-        int cleared;
-        _logSelfWrites++;
+        // Keep the live subscription during the modal dialog: new records still
+        // need to appear if the user cancels, and a confirmed delete notifies too.
         try
         {
-            cleared = TranslationLogDialogs.AskClear(this, _store);
+            var cleared = TranslationLogDialogs.AskClear(this, _store);
+            if (cleared > 0) ShowLightFeedback($"已清空 {cleared} 条");
         }
-        finally
+        catch (Exception failure)
         {
-            _logSelfWrites--;
-        }
-
-        if (cleared > 0)
-        {
-            LogSearchBox.Clear();
-            ReloadLog();
-            ShowLightFeedback($"已清空 {cleared} 条");
+            Log.Event(LogEvent.TranslationLogFailed, failure, ("clear", 1));
+            ShowLightFeedback("没能清空翻译记录，请重试。");
         }
     }
 
@@ -492,11 +551,20 @@ public partial class LibraryWindow
     /// ↑↓ 走列表（焦点在搜索框里也走）、Ctrl+F 搜索、Esc 先清搜索词、Ctrl+W 关窗。
     /// 历史页的键（置顶、收藏、标签、预览……）在这里没有对象，一概不接。
     /// </summary>
-    private void OnLogPageKeyDown(KeyEventArgs e, Key key)
+    private void OnLogPageKeyDown(KeyEventArgs e, Key key, ModifierKeys modifiers)
     {
-        var modifiers = Keyboard.Modifiers;
         var none = modifiers == ModifierKeys.None;
-        var typing = Keyboard.FocusedElement == LogSearchBox;
+        var reading = Keyboard.FocusedElement is MarkdownBox || e.OriginalSource is MarkdownBox;
+        var typing = Keyboard.FocusedElement == LogSearchBox || reading;
+        if (reading && key is Key.Up or Key.Down or Key.Enter or Key.A or Key.Delete or Key.D or Key.Z) return;
+        if (reading && key == Key.Escape)
+        {
+            e.Handled = true;
+            if ((e.OriginalSource as MarkdownBox ?? Keyboard.FocusedElement as MarkdownBox) is { } box)
+                box.Selection.Select(box.Selection.Start, box.Selection.Start);
+            LogList.Focus();
+            return;
+        }
 
         if (_logSearchDebounce is { IsEnabled: true } && key is Key.Up or Key.Down or Key.Enter)
         {
@@ -652,6 +720,8 @@ internal sealed class TranslationLogItem(TranslationRecord record, string meta, 
 
     public string Translated => Record.Translated;
 
+    public string? SelectedText { get; set; }
+
     /// <summary>收起时的结果：标题、列表、加粗都去掉标记，几行之内读得顺。第一次要时才算。</summary>
     public string TranslatedPreview => _preview ??= MarkdownText.Plain(Record.Translated);
 
@@ -681,23 +751,14 @@ internal static class TranslationLogDialogs
     /// 用户没点头、或本来就没有记录时为 0。条目一条不碰。
     /// </summary>
     public static int AskClear(Window owner, EntryStore store)
-    {
-        // 生词本里的不清（评审 2026-10-16 F-09）：条数照实说，留下的也说一声。
-        var kept = store.CountTranslationLog(vocabularyOnly: true);
-        var total = store.CountTranslationLog() - kept;
-        if (total == 0)
+        => store.ClearTranslationLog((total, kept) =>
         {
-            return 0;
-        }
-
-        var keptNote = kept > 0 ? $"生词本里的 {kept} 条留着。" : string.Empty;
-        var answer = ContentDialog.Show(
-            owner,
-            "清空翻译记录",
-            $"将永久删除 {total} 条翻译记录，无法撤销。{keptNote}剪贴板历史不受影响。",
-            new ContentDialogButton("取消", ContentDialogButtonStyle.Standard, IsCancelFocus: true),
-            new ContentDialogButton($"清空 {total} 条", ContentDialogButtonStyle.Danger));
-
-        return answer == 1 ? store.ClearTranslationLog() : 0;
-    }
+            var keptNote = kept > 0 ? $"生词本里的 {kept} 条留着。" : string.Empty;
+            return ContentDialog.Show(
+                owner,
+                "清空翻译记录",
+                $"将永久删除 {total} 条翻译记录，无法撤销。{keptNote}剪贴板历史不受影响。",
+                new ContentDialogButton("取消", ContentDialogButtonStyle.Standard, IsCancelFocus: true),
+                new ContentDialogButton($"清空 {total} 条", ContentDialogButtonStyle.Danger)) == 1;
+        });
 }

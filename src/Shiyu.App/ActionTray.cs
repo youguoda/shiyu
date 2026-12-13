@@ -3,7 +3,6 @@ using System.Windows.Controls;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using Shiyu.Core;
 
 namespace Shiyu.App;
@@ -25,7 +24,7 @@ namespace Shiyu.App;
 /// row's animation state down at that moment (<see cref="Reset"/> — the
 /// issue 02 spike's finding).
 /// </summary>
-internal sealed class ActionTray : Grid
+internal sealed partial class ActionTray : Grid
 {
     private const int ButtonSize = 32;
 
@@ -37,23 +36,20 @@ internal sealed class ActionTray : Grid
     /// <summary>The folded pair, in tray order; emptied unless the tray overflows.</summary>
     private IReadOnlyList<string> _folded = [];
 
-    private readonly StackPanel _buttons = new() { Orientation = Orientation.Horizontal };
+    private StackPanel? _buttons;
 
     private BarCard? _card;
+    private IReadOnlyList<string> _actions = [];
+    private bool _hints;
 
     public ActionTray()
     {
         VerticalAlignment = VerticalAlignment.Top;
         HorizontalAlignment = HorizontalAlignment.Right;
         Margin = new Thickness(0, 0, 12, 0);
-        RenderTransform = new TranslateTransform();
-
         // Rests closed and untouchable; Open() is the only way in.
         Opacity = 0;
         IsHitTestVisible = false;
-
-        Children.Add(Plate());
-        Children.Add(_buttons);
     }
 
     /// <summary>Raises an executed action. Set by the window.</summary>
@@ -65,12 +61,26 @@ internal sealed class ActionTray : Grid
     /// </summary>
     public event Action<BarCard, IReadOnlyList<string>, Button>? MoreRequested;
 
-    /// <summary>Rebuilds the buttons for the card this tray now belongs to.</summary>
+    /// <summary>Bind now, but only pay for the button templates on first hover.</summary>
     public void Configure(BarCard card, IReadOnlyList<string> actions)
     {
         _card = card;
-        _buttons.Children.Clear();
+        _actions = actions;
+        _buttons?.Children.Clear();
+    }
 
+    internal void DetachCard()
+    {
+        // Recycled containers can outlive their data. Buttons also close
+        // over the card they were built for.
+        _card = null;
+        _actions = _folded = [];
+        _buttons?.Children.Clear();
+        Reset();
+    }
+
+    private void BuildButtons(StackPanel buttons, BarCard card, IReadOnlyList<string> actions)
+    {
         // 超过 8 枚收 ⋯：打开/定位入内，删除恒在可见面上（§6.1）。
         var fold = actions.Count > MaxButtons;
         _folded = fold ? actions.Where(id => id is "open" or "locate").ToArray() : [];
@@ -83,17 +93,17 @@ internal sealed class ActionTray : Grid
         {
             if (folding && i == moreAt)
             {
-                _buttons.Children.Add(MakeButton(MoreId, card));
+                buttons.Children.Add(MakeButton(MoreId, card));
             }
 
             // The divider sits before delete wherever delete travels — the
             // destructive act is separated from the rest of the row.
             if (visible[i] == "delete")
             {
-                _buttons.Children.Add(Divider());
+                buttons.Children.Add(Divider());
             }
 
-            _buttons.Children.Add(MakeButton(visible[i], card));
+            buttons.Children.Add(MakeButton(visible[i], card));
         }
     }
 
@@ -152,7 +162,8 @@ internal sealed class ActionTray : Grid
 
     private Button MakeButton(string id, BarCard card)
     {
-        var key = BarKeys.TrayKey(id);
+        // The tooltip has room for the full chord; the icon-sized badge below only fits a letter.
+        var key = KeyMap.HintKey(id, KeySurface.Bar);
         var danger = HoverActions.IsDestructive(id);
 
         // The symbol is a TextBlock we own, not a bare string: a string would
@@ -181,6 +192,7 @@ internal sealed class ActionTray : Grid
             Style = (Style)TryFindResource(danger ? "TrayDangerButtonStyle" : "TrayButtonStyle")
                 ?? new Style(typeof(Button)),
         };
+        if (key is not null) System.Windows.Automation.AutomationProperties.SetAcceleratorKey(button, key);
 
         // Every mouse event stops here — on the bubbling versions, after the
         // button's own class handlers have run, so the button still clicks
@@ -196,6 +208,9 @@ internal sealed class ActionTray : Grid
 
         button.Click += (_, _) =>
         {
+            // A queued click may outlive a rebind, even on the same card
+            // when favouriting it changes the available actions.
+            if (button.Parent != _buttons || DataContext != card || _card != card) return;
             if (id == MoreId)
             {
                 MoreRequested?.Invoke(card, _folded, button);
@@ -223,6 +238,8 @@ internal sealed class ActionTray : Grid
     /// </summary>
     public void ShowHints(bool on)
     {
+        _hints = on;
+        if (_buttons is null) return;
         foreach (var button in _buttons.Children.OfType<Button>())
         {
             if (button.Tag is not TraySlot slot || button.Content is not TextBlock label)
@@ -241,9 +258,28 @@ internal sealed class ActionTray : Grid
 
     private static FontFamily? UiFont => Application.Current.TryFindResource("Font.Ui") as FontFamily;
 
-    public void Open() => Animate(open: true);
+    public void Open()
+    {
+        if (_card is null || _card != DataContext) return;
+        if (_buttons is null)
+        {
+            RenderTransform = new TranslateTransform();
+            Children.Add(Plate());
+            _buttons = new StackPanel { Orientation = Orientation.Horizontal };
+            Children.Add(_buttons);
+        }
+        if (_buttons.Children.Count == 0)
+        {
+            BuildButtons(_buttons, _card, _actions);
+            if (_hints) ShowHints(true);
+        }
+        Animate(open: true);
+    }
 
-    public void Close() => Animate(open: false);
+    public void Close()
+    {
+        if (_buttons is not null) Animate(open: false);
+    }
 
     /// <summary>
     /// Called when the owning container is recycled onto another row: any
@@ -252,6 +288,8 @@ internal sealed class ActionTray : Grid
     /// </summary>
     public void Reset()
     {
+        if (_buttons is null) return;
+        Motion.Cancel(this);
         BeginAnimation(OpacityProperty, null);
         Opacity = 0;
         IsHitTestVisible = false;
@@ -268,11 +306,6 @@ internal sealed class ActionTray : Grid
         // Open first, then move: the buttons become touchable the moment the
         // tray starts arriving, and stop being touchable the moment it leaves.
         IsHitTestVisible = open;
-        BeginAnimation(OpacityProperty, Motion.Fade(open ? 1 : 0));
-
-        if (RenderTransform is TranslateTransform slide)
-        {
-            slide.BeginAnimation(TranslateTransform.XProperty, Motion.Double(open ? 0 : 8));
-        }
+        Motion.Handover(this, open ? 1 : 0, open ? 0 : 8);
     }
 }

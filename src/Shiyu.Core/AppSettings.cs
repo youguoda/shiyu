@@ -44,9 +44,9 @@ public sealed record AppSettings
     /// <summary>
     /// 翻译走哪条路。类型默认值仍是自备密钥（ADR-0013 决策 4），尽管首次引导
     /// 预选的是免费引擎：文本发往哪里是一个关于数据去向的决定，只属于看过披露
-    /// 的新用户（走完引导翻译屏才写入 Free）或用户自己的手（设置里改、未配置
+    /// 的新用户（明确保存免费引擎才写入 Free）或用户自己的手（设置里改、未配置
     /// 引导卡上点「用免费引擎」）——绝不是一次静默升级。所以存量用户的文件
-    /// 原样读回，选「跳过，用默认设置」的新用户也仍是自备密钥。
+    /// 原样读回，直接「开始使用」的新用户也仍是自备密钥。
     /// </summary>
     [JsonConverter(typeof(JsonStringEnumConverter<TranslationBackendKind>))]
     public TranslationBackendKind TranslationBackend { get; init; } = TranslationBackendKind.OwnKey;
@@ -412,8 +412,23 @@ public sealed record AppSettings
     /// </summary>
     public string DataDirectoryOverride { get; init; } = string.Empty;
 
+    // Machine-local identities. The path alone cannot distinguish a different
+    // removable drive at the same letter from the one the user confirmed.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LibraryBinding? ActiveLibrary { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public LibraryBinding? PendingLibrary { get; init; }
+
     /// <summary>Source-app and content-pattern rules the user added themselves.</summary>
     public IReadOnlyList<StoredExclusionRule> ExclusionRules { get; init; } = [];
+
+    // Structural only. Empty values are valid before configuration; a
+    // document reader must not inspect or resolve any stored credential.
+    internal bool HasValidServiceFields()
+        => Enum.IsDefined(TranslationBackend) && RelayEndpoint is not null && RelayClientId is not null
+            && BackendBaseUrl is not null && BackendModel is not null && BackendPresetId is not null
+            && BackendApiKey is not null && BackendApiKeyOrigin is not null;
 
     // 密钥经 KeyFor 取：来源与服务地址不一致时是空串，Backend.IsConfigured
     // 随之为 false——请求不带 Authorization，面板走"还没有配置"的引导卡（票 29）。
@@ -457,6 +472,12 @@ public sealed record AppSettings
                 httpClient: HttpClients.Shared);
         }
 
+        return BuildOwnKeyModel();
+    }
+
+    /// <summary>由已核对的设置快照构建通用模型，发送期间不重新读取全局选项。</summary>
+    public OpenAiCompatibleBackend BuildOwnKeyModel()
+    {
         var preset = ProviderPresets.ResolveFor(this);
         return new OpenAiCompatibleBackend(
             Backend,
@@ -499,16 +520,14 @@ public sealed record AppSettings
     public static ISecretProtector? SecretProtector { get; set; }
 
     /// <summary>
-    /// Reads the settings, falling back to defaults for anything missing or
-    /// unreadable. A corrupt settings file must not stop Shiyu from starting:
-    /// with no window to show an error in, that would look like a tool that
-    /// simply died.
+    /// Convenience read for callers that allow defaults. Use
+    /// <see cref="SettingsStore.ReadForStartup"/> before opening a library.
     /// </summary>
     public static AppSettings Load(string path)
     {
         try
         {
-            return File.Exists(path) && TryParse(File.ReadAllText(path), out var loaded)
+            return File.Exists(path) && SettingsDocument.ReadFile(path) is { } json && TryParse(json, out var loaded)
                 ? loaded
                 : new AppSettings();
         }
@@ -533,18 +552,13 @@ public sealed record AppSettings
     {
         settings = null;
 
-        if (string.IsNullOrWhiteSpace(json))
+        if (SettingsDocument.Read(json) is not { } parsed)
         {
             return false;
         }
 
         try
         {
-            if (JsonSerializer.Deserialize<AppSettings>(json, Format) is not { } parsed)
-            {
-                return false;
-            }
-
             // 默认全局键换成 Win+Alt 组（评审 2026-10-16 F-04）只对新安装生效：设置文件里没写这一项的，
             // 是在这一项还没有、或从没存过它的版本里存下的——那时它用的是旧默认，照旧给它。
             parsed = WithFormerHotkeysWhereMissing(parsed, json);
@@ -746,11 +760,23 @@ public sealed record AppSettings
     /// encrypted archive, and the import re-protects on first save.
     /// </summary>
     public string ToBackupJson(bool includeKey)
-        => includeKey
-            ? JsonSerializer.Serialize(this with { AutoBackupPassword = string.Empty }, Format)
-            : JsonSerializer.Serialize(
-                this with { SavedProviders = [], BackendApiKey = string.Empty, AutoBackupPassword = string.Empty },
-                Format);
+    {
+        // Never transport the machine-specific library location. An older
+        // archive may still contain it, so apply the same rule on restore.
+        var portable = this with
+        {
+            DataDirectoryOverride = string.Empty, ActiveLibrary = null, PendingLibrary = null, AutoBackupPassword = string.Empty,
+        };
+        if (!includeKey) portable = portable with { SavedProviders = [], BackendApiKey = string.Empty };
+        return JsonSerializer.Serialize(portable, Format);
+    }
+
+    /// <summary>Import into the local library without redirecting the next startup to a different database.</summary>
+    public AppSettings ForRestoreOn(AppSettings local)
+        => KeepingKeyOf(local).KeepingAutoBackupOf(local) with
+        {
+            DataDirectoryOverride = local.DataDirectoryOverride, ActiveLibrary = local.ActiveLibrary, PendingLibrary = local.PendingLibrary,
+        };
 
     // --- 每家各存一份，凭据只发给它所属的服务商（票 29，用户需求 2026-10-10） ---------------
 
@@ -951,4 +977,4 @@ public sealed record AppSettings
 }
 
 /// <param name="Kind">Whether the rule matches the source application or the text.</param>
-public sealed record StoredExclusionRule(ExclusionRuleKind Kind, string Value);
+public sealed record StoredExclusionRule([property: JsonRequired] ExclusionRuleKind Kind, string Value);

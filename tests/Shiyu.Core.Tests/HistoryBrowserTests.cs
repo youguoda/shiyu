@@ -37,6 +37,35 @@ public class HistoryBrowserTests
     }
 
     [Fact]
+    public void Releasing_pages_discards_all_rows_and_ignores_late_paging_until_reset()
+    {
+        using var database = new TempDatabase();
+        using var store = SeedNumbered(database, 30);
+        var browser = new HistoryBrowser(store, pageSize: 10) { Query = "entry" };
+        var loaded = browser.Loaded;
+        browser.LoadMore();
+        Assert.Equal(20, loaded.Count);
+        Assert.True(browser.HasMore);
+
+        browser.Release();
+        browser.Release();
+        Assert.Empty(loaded);
+        Assert.Empty(browser.Loaded);
+        Assert.False(browser.HasMore);
+        Assert.Equal(0, browser.LoadMore());
+        Assert.Equal("entry", browser.Query);
+
+        var newest = store.Append("entry newest", "test", Noon.AddMinutes(2));
+        store.Append("excluded", "test", Noon.AddMinutes(3));
+        browser.Reset();
+        Assert.Equal(10, browser.Loaded.Count);
+        Assert.Equal(newest.Id, browser.Loaded[0].Id);
+        Assert.True(browser.HasMore);
+        Assert.Equal(10, browser.LoadMore());
+        Assert.Equal(20, browser.Loaded.DistinctBy(row => row.Id).Count());
+    }
+
+    [Fact]
     public void Pages_do_not_repeat_or_skip_entries()
     {
         using var database = new TempDatabase();
@@ -146,6 +175,33 @@ public class HistoryBrowserTests
 
         Assert.Equal(19, browser.Loaded.Count);
         Assert.DoesNotContain(browser.Loaded, entry => entry.Id == doomed.Id);
+    }
+
+    [Fact]
+    public void Refreshing_markers_does_not_reset_the_cursor_or_pull_payloads_into_a_search_page()
+    {
+        using var database = new TempDatabase();
+        using var store = SeedNumbered(database, 4);
+        var group = store.CreateGroup("active");
+        var hit = store.Append("entry", "test", Noon.AddDays(-1), html: "<b>entry</b>");
+        var browser = new HistoryBrowser(store, pageSize: 2) { Query = "entry" };
+        var page = browser.Loaded.Select(row => row.Id).ToArray();
+        store.SetFavorite(hit.Id, true);
+        store.SetNote(hit.Id, "  draft  ");
+        store.SetEntryGroup(hit.Id, group);
+
+        browser.RefreshMarkers(hit.Id);
+
+        Assert.Equal(page, browser.Loaded.Select(row => row.Id));
+        var updated = browser.Loaded[0];
+        Assert.Equal(hit.Id, updated.Id);
+        Assert.True(updated.IsExactSearchHit);
+        Assert.True(updated.Favorite);
+        Assert.Equal("draft", updated.Note);
+        Assert.Equal(group, updated.GroupId);
+        Assert.Null(updated.Html);
+        Assert.Equal(2, browser.LoadMore());
+        Assert.Equal(4, browser.Loaded.Select(row => row.Id).Distinct().Count());
     }
 
     [Fact]

@@ -20,59 +20,24 @@ internal sealed class NumberBox : TextBox
         set => SetValue(UnitProperty, value);
     }
 
-    public static readonly RoutedEvent CommittedEvent = EventManager.RegisterRoutedEvent(
-        nameof(Committed), RoutingStrategy.Bubble, typeof(RoutedEventHandler), typeof(NumberBox));
-
-    /// <summary>一次成功的提交（Enter/失焦且值合法）。新值读 <see cref="Text"/>。</summary>
-    public event RoutedEventHandler Committed
-    {
-        add => AddHandler(CommittedEvent, value);
-        remove => RemoveHandler(CommittedEvent, value);
-    }
-
-    /// <summary>最后一次合法的文本；非法失焦回到它。</summary>
-    private string _committed = string.Empty;
+    // The control knows when to submit, not whether a setting is valid
+    // or saved. The owner validates against its schema and current store.
+    public event Action? Submitted;
 
     public NumberBox()
     {
         // 键控样式而非隐式：TextBox 派生类按类型找隐式样式只认 TextBox 本身，
         // 这里从应用级字典按名取，换主题时随字典热换。
         SetResourceReference(StyleProperty, "NumberBox");
-        LostFocus += (_, _) => Commit();
+        LostFocus += (_, _) => Submitted?.Invoke();
         PreviewKeyDown += (_, e) =>
         {
             if (e.Key == System.Windows.Input.Key.Enter)
             {
-                Commit();
+                Submitted?.Invoke();
                 e.Handled = true;
             }
         };
     }
 
-    /// <summary>
-    /// 覆盖起点：外部灌进来的初值就是第一个"已认可"值，否则未编辑就失焦
-    /// 会被当成非法而清空。
-    /// </summary>
-    protected override void OnTextChanged(TextChangedEventArgs e)
-    {
-        base.OnTextChanged(e);
-        if (!IsKeyboardFocusWithin)
-        {
-            _committed = Text;
-        }
-    }
-
-    private void Commit()
-    {
-        if (double.TryParse(Text.Trim(), System.Globalization.CultureInfo.CurrentCulture, out _))
-        {
-            _committed = Text.Trim();
-            Text = _committed;
-            RaiseEvent(new RoutedEventArgs(CommittedEvent, this));
-            return;
-        }
-
-        // 非法不是错误态，是"没发生"：回到上一个被认可的值。
-        Text = _committed;
-    }
 }

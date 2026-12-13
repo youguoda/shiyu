@@ -13,6 +13,11 @@ using Shiyu.Core;
 
 Console.OutputEncoding = Encoding.UTF8;
 
+if (args is ["--search-quality"])
+{
+    return SearchQuality.Run();
+}
+
 const int Total = 100_000;
 
 var root = Path.Combine(Path.GetTempPath(), "shiyu-bench", Guid.NewGuid().ToString("N"));

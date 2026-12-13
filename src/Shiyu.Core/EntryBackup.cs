@@ -29,6 +29,10 @@ public sealed partial class EntryStore
     /// can never fail because the other machine had one group more.
     /// </summary>
     public void ImportEntry(Entry entry, string? groupName)
+        => ImportMappedEntry(entry, groupName, entry.Expression is null ? null : entry.TranslatedFrom);
+
+    // Restore only a verified local ID, never an ID from a different library.
+    internal long ImportMappedEntry(Entry entry, string? groupName, long? originalId)
         => Write(() =>
         {
             lock (_gate)
@@ -42,6 +46,7 @@ public sealed partial class EntryStore
                 groupId = ResolveGroupIdIn(transaction, name);
             }
 
+            long id;
             using (var command = _connection.CreateCommand())
             {
                 command.Transaction = transaction;
@@ -49,11 +54,15 @@ public sealed partial class EntryStore
                     INSERT INTO entries (
                         text, source_app, created_at, kind, original_path,
                         pinned, sub_type, files, favorite, note, use_count, group_id,
-                        image_width, image_height)
+                        image_width, image_height, ocr_text, expression_original, expression_app, expression_term,
+                        translated_from)
                     VALUES (
                         $text, $sourceApp, $createdAt, $kind, $originalPath,
                         $pinned, $subType, $files, $favorite, $note, $useCount, $groupId,
-                        $w, $h)
+                        $w, $h, $ocr, $original, $app, $term,
+                        (SELECT id FROM entries WHERE id = $from AND kind = 0 AND expression_original IS NULL
+                            AND translated_from IS NULL
+                            AND ($original IS NULL OR (text = $original AND source_app IS $app))))
                     RETURNING id;
                     """;
 
@@ -69,6 +78,11 @@ public sealed partial class EntryStore
                 command.Parameters.AddWithValue("$note", (object?)entry.Note ?? DBNull.Value);
                 command.Parameters.AddWithValue("$useCount", entry.UseCount);
                 command.Parameters.AddWithValue("$groupId", (object?)groupId ?? DBNull.Value);
+                var expression = entry.Kind == EntryKind.Text ? entry.Expression : null;
+                command.Parameters.AddWithValue("$original", (object?)expression?.Original ?? DBNull.Value);
+                command.Parameters.AddWithValue("$app", (object?)expression?.SourceApp ?? DBNull.Value);
+                command.Parameters.AddWithValue("$term", expression?.IsTerm ?? false);
+                command.Parameters.AddWithValue("$from", (object?)originalId ?? DBNull.Value);
 
                 // A backup made before the size columns existed imports zeros;
                 // the thumbnail is right there in the payload and knows the shape.
@@ -80,8 +94,12 @@ public sealed partial class EntryStore
 
                 command.Parameters.AddWithValue("$w", width);
                 command.Parameters.AddWithValue("$h", height);
+                // The insert trigger indexes the words immediately. Empty means already
+                // recognised; only NULL should send an image back to the OCR queue.
+                command.Parameters.AddWithValue("$ocr",
+                    entry.Kind == EntryKind.Image && entry.OcrText is { } words ? words : DBNull.Value);
 
-                var id = (long)command.ExecuteScalar()!;
+                id = (long)command.ExecuteScalar()!;
                 CountChanged();
 
                 // The payloads take the side-table path, exactly as a live copy
@@ -109,6 +127,7 @@ public sealed partial class EntryStore
             }
 
             write.Commit();
+            return id;
             }
         });
 

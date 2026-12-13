@@ -33,12 +33,14 @@ param([string]$Exe = '')
 if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
-$dataDir = Join-Path $env:TEMP 'shiyu-probe-run\bar-newest'
-& (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir | Out-Null
+$dataDir = Join-Path $env:TEMP ('shiyu-probe-run\bar-newest-' + [guid]::NewGuid().ToString('N'))
+& (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
+# The shared seed normally suppresses hints. Give only this isolated bar
+# one remaining hint and verify that the next summon shows the count again.
+Set-Content -LiteralPath (Join-Path $dataDir 'hints.json') -Value '{"SummonsLeft":1,"ActionsSeen":0}' -Encoding Ascii
 $log = Join-Path $dataDir 'bar-newest.log'
-Remove-Item $log -ErrorAction SilentlyContinue
 
-$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'bar-newest'
+$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'bar-newest' -ExtraEnv @{ SHIYU_PROBE_CLIPBOARD = '0' }
 try {
     $hwnd = Wait-ProbeWindow $p.Id 384
     if ($hwnd -eq [IntPtr]::Zero) {
@@ -60,7 +62,40 @@ if (-not (Test-Path $log)) {
 
 # "<path> before=<n> offset=<n> loaded=<n> total=<n> active=<True|False>"
 $rows = @{}
-foreach ($line in Get-Content $log) {
+$lines = @(Get-Content $log -Encoding UTF8)
+$footer = @($lines -cmatch '^footer\|')
+$early = $footer.Count -eq 1 -and $footer[0] -ceq 'footer|first=True|settled=True|count=True'
+Add-Check 'flow:bar-first-footer' $(if ($early) { 'PASS' } else { 'FAIL' }) "$footer"
+$many = @($lines -cmatch '^many\|')
+$fit = $many.Count -eq 1 -and $many[0] -cmatch '^many\|mixed=True\|pins=\d+\|realized=([1-9]\d*)\|rest=\d+\.\d\|height=\d+\.\d$' -and [int]$Matches[1] -lt 15
+Add-Check 'flow:bar-many-pins' $(if ($fit) { 'PASS' } else { 'FAIL' }) "$many"
+$keys = @($lines -cmatch '^pinKeys\|')
+$walk = $keys.Count -eq 1 -and $keys[0] -ceq 'pinKeys|last=True|ordinary=True|back=True|reset=True'
+Add-Check 'flow:bar-pin-navigation' $(if ($walk) { 'PASS' } else { 'FAIL' }) "$keys"
+$pinPage = @($lines -cmatch '^pinPage\|')
+$paged = $pinPage.Count -eq 1 -and $pinPage[0] -cmatch '^pinPage\|only=True\|first=100\|realized=([1-9]\d*)\|more=True\|loaded=200$' -and [int]$Matches[1] -lt 15
+Add-Check 'flow:bar-pin-paging' $(if ($paged) { 'PASS' } else { 'FAIL' }) "$pinPage"
+$search = @($lines -cmatch '^pinSearch\|')
+$atTop = $search.Count -eq 1 -and $search[0] -cmatch '^pinSearch\|top=True\|pins=[1-9]\d+$'
+Add-Check 'flow:bar-pin-search' $(if ($atTop) { 'PASS' } else { 'FAIL' }) "$search"
+$deleted = @($lines -cmatch '^pinDelete\|')
+$numbered = $deleted.Count -eq 1 -and $deleted[0] -ceq 'pinDelete|first=1|moved=True|numbered=True|after=1|noBlank=True|undo=True'
+Add-Check 'flow:bar-pin-numbers' $(if ($numbered) { 'PASS' } else { 'FAIL' }) "$deleted"
+$long = @($lines -cmatch '^long\|')
+$intact = $long.Count -eq 1 -and $long[0] -cmatch '^long\|original=True\|clipped=True\|bytes=\d+$'
+$bounded = $long.Count -eq 1 -and $long[0] -cmatch '\|bytes=([1-9]\d*)$' -and [long]$Matches[1] -lt 65536
+Add-Check 'data:bar-long-rows' $(if ($intact) { 'PASS' } else { 'FAIL' }) "$long"
+Add-Check 'flow:bar-long-row-allocation' $(if ($bounded) { 'PASS' } else { 'FAIL' }) "$long"
+$scroll = @($lines -cmatch '^scroll\|')
+$covered = $scroll.Count -eq 1 -and $scroll[0] -cmatch '^scroll\|steps=40\|covered=True\|peak=[1-9]\d*\|p95=\d+\.\d{3}\|max=\d+\.\d{3}$'
+Add-Check 'flow:bar-scroll-coverage' $(if ($covered) { 'PASS' } else { 'FAIL' }) "viewport: $scroll"
+$light = @($lines -cmatch '^light\|')
+$kept = @($lines -cmatch '^kept\|')
+$released = $lines[-1] -ceq 'done' -and $light.Count -eq 1 -and $light[0] -ceq 'light|before=267|after=0|released=True'
+$retained = $lines[-1] -ceq 'done' -and $kept.Count -eq 1 -and $kept[0] -ceq 'kept|before=267|after=267|cards=267'
+Add-Check 'flow:bar-deep-release' $(if ($released) { 'PASS' } else { 'FAIL' }) "$light"
+Add-Check 'flow:bar-deep-keep' $(if ($retained) { 'PASS' } else { 'FAIL' }) "$kept"
+foreach ($line in $lines) {
     if ($line -match '^(\S+) before=(-?\d+) offset=(-?\d+) loaded=(\d+) total=(\d+) active=(\w+)$') {
         $rows[$Matches[1]] = @{
             Before = [double]$Matches[2]; Offset = [double]$Matches[3]

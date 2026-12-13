@@ -57,7 +57,9 @@ public sealed record HotkeySpec(HotkeyModifier Modifiers, char Key)
                     modifiers |= HotkeyModifier.Windows;
                     break;
                 default:
-                    if (part.Length != 1 || !char.IsLetterOrDigit(part[0]))
+                    // This character is also the Windows virtual-key code.
+                    // Only the recorder's A-Z and 0-9 have that identity.
+                    if (part.Length != 1 || !char.IsAsciiLetterOrDigit(part[0]))
                     {
                         return null;
                     }

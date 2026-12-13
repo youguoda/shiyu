@@ -33,19 +33,22 @@ public static class RelativeTime
         var local = TimeZoneInfo.ConvertTime(utc, zone);
         var localNow = TimeZoneInfo.ConvertTime(now, zone);
 
-        if (local.Date == localNow.Date)
+        // After the minute-scale labels, use the same calendar days as
+        // HistoryGroups, even across midnight or a daylight-saving change.
+        var days = (localNow.Date - local.Date).Days;
+        if (days == 0)
         {
             return $"今天 {local:HH:mm}";
         }
 
-        if (local.Date == localNow.Date.AddDays(-1))
+        if (days == 1)
         {
             return $"昨天 {local:HH:mm}";
         }
 
-        if (delta.TotalDays < 7)
+        if (days < 7)
         {
-            return $"{(int)delta.TotalDays} 天前";
+            return $"{days} 天前";
         }
 
         return local.Year == localNow.Year ? $"{local:MM-dd}" : $"{local:yyyy-MM-dd}";

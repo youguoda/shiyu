@@ -1,9 +1,14 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Shiyu.Core;
 
 namespace Shiyu.Windows;
+
+internal sealed record ClipboardReadPort(
+    Func<uint> Sequence, Func<IntPtr> Owner, Func<(string? Name, string? ExePath)> Foreground,
+    Func<bool> Open, Action Close, Func<bool> Excluded,
+    Func<string?> Text, Func<string?> Html, Func<string?> Rtf, Func<IReadOnlyList<string>> Files, Func<IClipboardImage?> Image,
+    Func<IntPtr, uint, bool> Schedule, Action<IntPtr> Cancel);
 
 /// <summary>
 /// Turns Windows clipboard notifications into <see cref="ClipboardSnapshot"/>.
@@ -14,9 +19,6 @@ namespace Shiyu.Windows;
 /// </summary>
 public sealed class WindowsClipboardMonitor : IClipboardMonitor, IDisposable
 {
-    private const int OpenAttempts = 8;
-    private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(15);
-
     /// <summary>
     /// The registered formats an application uses to ask that its clipboard
     /// content be left out of clipboard history. Documented under "Cloud
@@ -36,24 +38,17 @@ public sealed class WindowsClipboardMonitor : IClipboardMonitor, IDisposable
     // Treating it as a request for local secrecy would punch holes in the
     // history for content the user has every reason to expect to find there.
 
-    private readonly MessageWindow _window;
-    private bool _listening;
+    private readonly MessageWindow? _window;
+    private readonly IntPtr _handle;
+    private readonly ClipboardReadPort _port;
     private bool _disposed;
+    private bool _reading;
+    private readonly ClipboardReadQueue _reads;
 
-    /// <summary>
-    /// 读不了时隔多久再读（用户日志 2026-10-13 FatalExit）。Windows 剪贴板历史、输入法、别的剪贴板
-    /// 工具在每次变化后都抢着读剪贴板，偶尔一占就超过上面 8 回、一百多毫秒的耐心；原来读不了就拿
-    /// 空值往下走，整个程序崩掉。现在隔一会儿再读——剪贴板若在那之前又变了，新的通知自会接手。
-    /// 挂在消息窗的 WM_TIMER 上，回到同一条线程。
-    /// </summary>
-    private static readonly uint[] RereadDelaysMs = [100, 300, 800];
-
-    private static readonly IntPtr RereadTimer = new(0x5359);
-
-    /// <summary>还没读到的那次变化：读到时仍记在当时的前台应用名下。</summary>
-    private PendingRead? _pending;
-
-    private int _rereads;
+    // KillTimer does not remove WM_TIMER messages already in the queue.
+    // Use a fresh id even when reattaching a listener to the same window.
+    private static int _nextTimer = 0x5358;
+    private IntPtr _timer;
 
     private static readonly uint HtmlFormat =
         NativeMethods.RegisterClipboardFormatW("HTML Format");
@@ -63,150 +58,145 @@ public sealed class WindowsClipboardMonitor : IClipboardMonitor, IDisposable
 
     public event Action<ClipboardSnapshot>? Changed;
 
-    public WindowsClipboardMonitor(MessageWindow window)
+    public WindowsClipboardMonitor(MessageWindow window, RecordingPause? pause = null)
+        : this(window.Handle, new ClipboardReadPort(
+            NativeMethods.GetClipboardSequenceNumber, NativeMethods.GetClipboardOwner, ForegroundApplication.Current,
+            () => NativeMethods.OpenClipboard(window.Handle), () => NativeMethods.CloseClipboard(), IsExcludedByMarker,
+            ReadUnicodeText, ReadFormatted, () => ReadString(RtfFormat), ReadFileDrop, WindowsClipboardImage.FromOpenClipboard,
+            (id, delay) => NativeMethods.SetTimer(window.Handle, id, delay, IntPtr.Zero) != IntPtr.Zero,
+            id => NativeMethods.KillTimer(window.Handle, id)), pause)
     {
-        _window = window;
-        _window.MessageReceived += OnMessage;
-        _listening = NativeMethods.AddClipboardFormatListener(_window.Handle);
-
-        if (!_listening)
+        if (!NativeMethods.AddClipboardFormatListener(window.Handle))
         {
             throw new InvalidOperationException(
                 "Could not subscribe to clipboard notifications.",
                 new Win32Exception(Marshal.GetLastWin32Error()));
         }
+        _window = window;
+        _window.MessageReceived += OnMessage;
     }
 
-    private void OnMessage(WindowMessage message)
+    internal WindowsClipboardMonitor(IntPtr handle, ClipboardReadPort port, RecordingPause? pause = null)
     {
-        if (message.Id == NativeMethods.WmTimer && message.WParam == RereadTimer)
+        _handle = handle;
+        _port = port;
+        _reads = new ClipboardReadQueue(pause);
+    }
+
+    internal void OnMessage(WindowMessage message)
+    {
+        if (_disposed) return;
+        if (message.Id == NativeMethods.WmTimer && _timer != 0 && message.WParam == _timer)
         {
             message.Handle();
-            NativeMethods.KillTimer(_window.Handle, RereadTimer);
-            Reread();
+            CancelTimer();
+            if (_reads.Take(_port.Sequence(), DateTimeOffset.UtcNow) is { } pending)
+                TryRead(pending, _reads.Generation);
             return;
         }
 
-        if (message.Id != NativeMethods.WmClipboardUpdate)
-        {
-            return;
-        }
-
+        if (message.Id != NativeMethods.WmClipboardUpdate) return;
         message.Handle();
+        CancelTimer();
+        if (!_reads.Begin(DateTimeOffset.UtcNow)) return;
 
-        // Self-suppression. Shiyu writes to the clipboard itself — re-copying
-        // an entry from the library, and restoring what a capture borrowed —
-        // and each of those writes comes back as a change notification. Owning
-        // the clipboard is the exact test for "this one was mine", so Shiyu
-        // never records its own hand.
-        if (NativeMethods.GetClipboardOwner() == _window.Handle)
-        {
-            return;
-        }
-
-        // The foreground window is read first: opening the clipboard can take
-        // several attempts, by which time focus may have moved on.
-        var (sourceApp, sourceExe) = ForegroundProcess();
-        _rereads = 0;
-        Publish(sourceApp, sourceExe);
+        // Bind the origin to this copy before foreground lookup can race another
+        // update. A null owner is legal; our own window means a write or restore.
+        var generation = _reads.Generation;
+        var sequence = _port.Sequence();
+        var owner = _port.Owner();
+        if (sequence == 0 || owner == _handle) return;
+        var (app, exe) = _port.Foreground();
+        TryRead(new(app, exe, sequence, owner), generation);
     }
 
-    /// <summary>
-    /// 读一回剪贴板，把值得记的那份交出去。读不了（别的程序一直占着）就约下一回，见
-    /// <see cref="RereadDelaysMs"/>。
-    /// </summary>
-    private void Publish(string? sourceApp, string? sourceExe)
+    private void CancelTimer()
     {
-        if (ReadClipboard() is not { } reading)
-        {
-            ScheduleReread(sourceApp, sourceExe);
-            return;
-        }
-
-        if (reading.Text.Length > 0)
-        {
-            Changed?.Invoke(new ClipboardSnapshot(reading.Text, sourceApp, reading.Excluded)
-            {
-                SourceExePath = sourceExe,
-                Html = reading.Html,
-                Rtf = reading.Rtf,
-            });
-            return;
-        }
-
-        // No usable text. Files are the next thing worth keeping: a copy in
-        // Explorer publishes CF_HDROP and nothing else. They were read inside
-        // the same clipboard open as the text — GetClipboardData answers null
-        // on a clipboard that is already closed again.
-        if (reading.Files is { Count: > 0 } files)
-        {
-            Changed?.Invoke(new ClipboardSnapshot(string.Empty, sourceApp, reading.Excluded)
-            {
-                Files = files,
-                SourceExePath = sourceExe,
-            });
-            return;
-        }
-
-        // No usable text. An image is the other thing worth keeping, and is
-        // grabbed now rather than later: the clipboard is about to change again
-        // and there is no second chance at it. Only the raw bytes were taken,
-        // inside the same open — decoding and the repeat-collapsing fingerprint
-        // happen on the pipeline's thread (O-36); the duplicate publications
-        // of one copy are collapsed there. The marker applies to the whole
-        // clipboard, images included: an image copied from a password manager
-        // must not be recorded either.
-        if (reading.Image is { } image)
-        {
-            Changed?.Invoke(new ClipboardSnapshot(string.Empty, sourceApp, reading.Excluded)
-            {
-                Image = image,
-                SourceExePath = sourceExe,
-            });
-        }
+        if (_timer == 0) return;
+        var id = _timer;
+        _timer = 0;
+        _port.Cancel(id);
     }
 
-    private void ScheduleReread(string? sourceApp, string? sourceExe)
+    private void TryRead(ClipboardReadQueue.Pending request, long generation)
     {
-        if (_rereads >= RereadDelaysMs.Length)
+        bool Current() => _reads.Active(generation, DateTimeOffset.UtcNow)
+            && _port.Sequence() == request.Sequence && _port.Owner() == request.Owner;
+
+        if (!Current()) return;
+        // A delayed render may pump another notification on this same thread.
+        // Let the outer read release the clipboard before trying the new one.
+        if (_reading)
         {
-            // 试满了：这一次复制没记上。不值得打扰用户，更不是崩溃的理由——下一次复制照常记。
-            _pending = null;
-            Log.Event(LogEvent.ClipboardReadMissed, ("rereads", _rereads));
+            Retry(request);
             return;
         }
 
-        _pending = new PendingRead(sourceApp, sourceExe, NativeMethods.GetClipboardSequenceNumber());
-        NativeMethods.SetTimer(_window.Handle, RereadTimer, RereadDelaysMs[_rereads++], IntPtr.Zero);
+        ClipboardSnapshot? snapshot;
+        var opened = false;
+        _reading = true;
+        try
+        {
+            opened = _port.Open();
+            if (!opened)
+            {
+                if (Current()) Retry(request);
+                return;
+            }
+            // Validate under the lock, before GetClipboardData: a legitimate
+            // delayed render can advance the sequence during the read itself.
+            if (!Current() || _port.Excluded()) return;
+            snapshot = ReadPayload(request, generation);
+        }
+        finally
+        {
+            if (opened) _port.Close();
+            _reading = false;
+        }
+
+        if (snapshot is not null && _reads.Active(generation, DateTimeOffset.UtcNow))
+            Changed?.Invoke(snapshot);
     }
 
-    private void Reread()
+    private void Retry(ClipboardReadQueue.Pending request)
     {
-        if (_pending is not { } pending)
+        if (_reads.Defer(request) is { } delay)
         {
-            return;
+            var id = Interlocked.Increment(ref _nextTimer);
+            if (id == 0) id = Interlocked.Increment(ref _nextTimer);
+            if (_port.Schedule(id, delay))
+            {
+                _timer = id;
+                return;
+            }
         }
-
-        _pending = null;
-
-        // 剪贴板在这期间又变了：那次变化有它自己的通知，这一份已经过时。
-        if (NativeMethods.GetClipboardSequenceNumber() != pending.Sequence)
-        {
-            return;
-        }
-
-        Publish(pending.SourceApp, pending.SourceExe);
+        var retries = _reads.Retries;
+        _reads.Cancel();
+        Log.Event(LogEvent.ClipboardReadMissed, ("rereads", retries));
     }
 
-    private readonly record struct PendingRead(string? SourceApp, string? SourceExe, uint Sequence);
-
-    private readonly record struct Reading(
-        string Text,
-        bool Excluded,
-        string? Html,
-        string? Rtf,
-        IReadOnlyList<string> Files,
-        WindowsClipboardImage? Image);
+    // Only request the winning format and its companions while open. Image
+    // decoding and fingerprinting still happen on the pipeline's worker.
+    private ClipboardSnapshot? ReadPayload(ClipboardReadQueue.Pending request, long generation)
+    {
+        bool Active() => _reads.Active(generation, DateTimeOffset.UtcNow);
+        if (!Active()) return null;
+        if (_port.Text() is { Length: > 0 } text)
+        {
+            if (!Active()) return null;
+            var html = _port.Html();
+            if (!Active()) return null;
+            return new(text, request.SourceApp, false)
+            {
+                SourceExePath = request.SourceExe, Html = html, Rtf = _port.Rtf(),
+            };
+        }
+        if (!Active()) return null;
+        if (_port.Files() is { Count: > 0 } files)
+            return new("", request.SourceApp, false) { SourceExePath = request.SourceExe, Files = files };
+        if (!Active() || _port.Image() is not { } image) return null;
+        return new("", request.SourceApp, false) { SourceExePath = request.SourceExe, Image = image };
+    }
 
     /// <summary>
     /// The CF_HDROP file list, when the clipboard carries one. Requires the
@@ -263,60 +253,6 @@ public sealed class WindowsClipboardMonitor : IClipboardMonitor, IDisposable
         {
             NativeMethods.GlobalUnlock(handle);
         }
-    }
-
-    /// <summary>
-    /// Reads the text and the exclusion markers in a single open, retrying
-    /// while another process holds the clipboard. Only one process may have it
-    /// open at a time, so a failure here is ordinary contention, not an error.
-    /// </summary>
-    private Reading? ReadClipboard()
-    {
-        for (var attempt = 0; attempt < OpenAttempts; attempt++)
-        {
-            if (!NativeMethods.OpenClipboard(_window.Handle))
-            {
-                Thread.Sleep(RetryDelay);
-                continue;
-            }
-
-            try
-            {
-                var excluded = IsExcludedByMarker();
-
-                // Everything is read inside this one open — text, formats,
-                // files, and (when neither text nor files are there) the
-                // image's bytes. GetClipboardData answers null once the
-                // clipboard is closed, and the file branch used to learn that
-                // the hard way; the image branch, moved in here by O-36,
-                // avoids learning it twice.
-
-                // Returned even when there is no text, so the marker survives
-                // for an image-only clipboard. Dropping the reading here would
-                // quietly reopen the hole exclusion exists to close: an image
-                // copied from a password manager would be recorded.
-                var text = ReadUnicodeText() ?? string.Empty;
-                var files = text.Length == 0 ? ReadFileDrop() : [];
-
-                var image = text.Length == 0 && files.Count == 0
-                    ? WindowsClipboardImage.FromOpenClipboard()
-                    : null;
-
-                return new Reading(
-                    text,
-                    excluded,
-                    ReadFormatted(),
-                    ReadString(RtfFormat),
-                    files,
-                    image);
-            }
-            finally
-            {
-                NativeMethods.CloseClipboard();
-            }
-        }
-
-        return null;
     }
 
     /// <summary>Requires the clipboard to already be open.</summary>
@@ -432,15 +368,6 @@ public sealed class WindowsClipboardMonitor : IClipboardMonitor, IDisposable
         }
     }
 
-    /// <summary>
-    /// The foreground application's process name and executable path. The path
-    /// is taken now — while the process is alive — because that is the only
-    /// moment its icon is guaranteed extractable, and an uninstalled
-    /// application's history should still show the icon it had.
-    /// </summary>
-    private static (string? Name, string? ExePath) ForegroundProcess()
-        => ForegroundApplication.Current();
-
     public void Dispose()
     {
         if (_disposed)
@@ -449,14 +376,12 @@ public sealed class WindowsClipboardMonitor : IClipboardMonitor, IDisposable
         }
 
         _disposed = true;
-        _window.MessageReceived -= OnMessage;
-        NativeMethods.KillTimer(_window.Handle, RereadTimer);
-        _pending = null;
-
-        if (_listening)
+        _reads.Cancel();
+        CancelTimer();
+        if (_window is not null)
         {
-            NativeMethods.RemoveClipboardFormatListener(_window.Handle);
-            _listening = false;
+            _window.MessageReceived -= OnMessage;
+            NativeMethods.RemoveClipboardFormatListener(_handle);
         }
     }
 }

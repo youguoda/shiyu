@@ -38,9 +38,9 @@ public partial class LibraryWindow : Window
     private const double ListColumnWidth = 400;
 
     private readonly EntryStore _store;
-    private readonly WindowsClipboardWriter? _clipboard;
+    private readonly IHistoryClipboard? _clipboard;
     private readonly ImageArchive _images;
-    private readonly Func<IStreamingModel> _model;
+    private readonly Func<AppSettings, IStreamingModel> _model;
     private readonly HistoryBrowser _browser;
     private readonly ObservableCollection<EntryItem> _items = [];
     private readonly AppIconCache _icons;
@@ -60,8 +60,7 @@ public partial class LibraryWindow : Window
     private EntryGroup? _groupFilter;
     private readonly List<string> _tokenOrder = [];
 
-    /// <summary>自己发起的写入不触发重载（写入路径自己刷新了视觉，票 12 的 SelfWrite 纪律）。</summary>
-    private int _selfWrites;
+    private readonly StoreRefresh _storeRefresh;
 
     /// <summary>
     /// 多选的先后（评审 2026-10-16 F-12「粘贴全部」按选中顺序）。重建列表、补回选中的那几拍里
@@ -76,16 +75,16 @@ public partial class LibraryWindow : Window
     /// 打开历史窗口之前用户所在的窗口（评审 2026-10-16 F-12）：「粘贴全部」贴回那里。每次呼出都由
     /// <see cref="LibraryModule"/> 重记；拾语自己的窗口不算。
     /// </summary>
-    public ForegroundWindow PasteTarget { get; set; }
+    public IPasteTarget PasteTarget { get; set; } = default(ForegroundWindow);
 
     /// <summary>写剪贴板 + Ctrl+V 的那条路，与窄条同一个。探针实例没有，「粘贴全部」就只复制。</summary>
     public SelectionCapture? Paster { get; init; }
 
     public LibraryWindow(
         EntryStore store,
-        WindowsClipboardWriter clipboard,
+        IHistoryClipboard? clipboard,
         ImageArchive images,
-        Func<IStreamingModel> model,
+        Func<AppSettings, IStreamingModel> model,
         AppIconCache icons,
         Func<AppSettings>? settings = null,
         ClipboardPipeline? pipeline = null)
@@ -127,17 +126,27 @@ public partial class LibraryWindow : Window
             ApplyFilter();
         };
 
+        _storeRefresh = new StoreRefresh(store, Dispatcher, selfWrite =>
+        {
+            if (!selfWrite) ReloadPreservingSelection();
+        });
+
         // An undo left open when the window goes away must not leak the
         // kept-back original files: the expiry commits them.
         Closed += (_, _) =>
         {
+            _storeRefresh.End();
+            ClearAiReview();
+            ReleaseAgent();
+            _translateBatch?.Cancel();
+            _searchDebounce.Stop();
+            _logSearchDebounce?.Stop();
             CommitUndoExpiry();
-            _store.Changed -= OnStoreChanged;
         };
 
         // 别处的写入（窄条粘贴/置顶、导入、留存清扫）即时反映到本窗；自己的
         // 写入路径已经刷新过视觉，跳过（票 12）。
-        _store.Changed += OnStoreChanged;
+        _storeRefresh.Begin();
 
         SetupList();
         BuildFilterFlyout();
@@ -157,16 +166,29 @@ public partial class LibraryWindow : Window
         AutomationProperties.SetName(SearchBox, "搜索历史");
         AutomationProperties.SetName(FilterButton, "筛选");
         AutomationProperties.SetName(CopyButton, KeyMap.AutomationName("copy", KeySurface.Library));
-        AutomationProperties.SetName(PinButton, KeyMap.AutomationName("pin", KeySurface.Library));
-        AutomationProperties.SetName(FavoriteButton, KeyMap.AutomationName("favorite", KeySurface.Library));
+        SyncCommandBarToSelection();
         AutomationProperties.SetName(TagButton, KeyMap.AutomationName("tag", KeySurface.Library));
         AutomationProperties.SetName(DeleteButton, KeyMap.AutomationName("delete", KeySurface.Library));
         AutomationProperties.SetName(MoreButton, "更多操作");
+        AutomationProperties.SetName(LogSearchBox, "搜索翻译记录");
+        AutomationProperties.SetName(LogCopyButton, "复制译文");
+        AutomationProperties.SetName(LogCopyOriginalButton, "复制原文");
+        AutomationProperties.SetName(LogDeleteButton, "删除选中的翻译记录");
+        AutomationProperties.SetName(LogEditButton, "编辑与解释译文");
+        AutomationProperties.SetName(LogClearButton, "清空普通翻译记录，保留生词");
         // 轻反馈/撤销条是动态文本（LibraryToast）：Polite 活区，说了不打断。
         AutomationProperties.SetLiveSetting(ToastText, AutomationLiveSetting.Polite);
 
         EntryList.ListScrolled += OnListScrolled;
         EntryList.ItemsSource = _items;
+        CommandManager.AddPreviewExecutedHandler(LogList, (_, e) =>
+        {
+            if (e.Command != ApplicationCommands.Copy || e.OriginalSource is not MarkdownBox box) return;
+            // 译文选区只走自己的纯文本写入口，不把 RichTextBox 的格式再记进历史。
+            e.Handled = true;
+            if (_logPageActive && ReferenceEquals(box.DataContext, _expandedLog) && !box.Selection.IsEmpty)
+                CopyLog(translated: true);
+        });
 
         ApplyDetailLayout(ActualWidth >= DualPaneThreshold);
         RefreshAgentActions();
@@ -175,7 +197,7 @@ public partial class LibraryWindow : Window
     }
 
     /// <summary>
-    /// 列表视图：分组（GroupKey）+ 组序（置顶→今天→昨天→本周→更早）。
+    /// 列表视图：置顶→正文完全匹配（搜索时）→今天→昨天→本周→更早。
     /// 分组头是不可选的 GroupItem，↑↓ / Ctrl+A 天然越过。
     /// </summary>
     private void SetupList()
@@ -190,37 +212,7 @@ public partial class LibraryWindow : Window
         EntryList.GroupStyle.Add(new GroupStyle { HeaderTemplate = template });
     }
 
-    /// <summary>外部的库变化：重载并尽量按 id 保住选择（用户正看着的条目不该消失）。</summary>
-    private void OnStoreChanged()
-    {
-        if (_selfWrites > 0)
-        {
-            return;
-        }
-
-        if (Dispatcher.CheckAccess())
-        {
-            ReloadPreservingSelection();
-        }
-        else
-        {
-            Dispatcher.BeginInvoke(ReloadPreservingSelection);
-        }
-    }
-
-    /// <summary>Runs one of this window's own writes, whose Changed event it will ignore.</summary>
-    private void SelfWrite(Action write)
-    {
-        _selfWrites++;
-        try
-        {
-            write();
-        }
-        finally
-        {
-            _selfWrites--;
-        }
-    }
+    private void SelfWrite(Action write) => _storeRefresh.SelfWrite(write);
 
     /// <summary>
     /// Activated 时刷新一次 Agent 动作可用性：设置可能在窗外被改好
@@ -328,11 +320,18 @@ public partial class LibraryWindow : Window
 
         // 「来源图标」（用户需求 2026-10-14）每页现读：设置改了，下一次重载就照新的来。
         var showIcons = _settings().ShowSourceIcons;
+        var query = HistoryQuery.Parse(_browser.Query);
         foreach (var entry in batch)
         {
-            _items.Add(EntryItem.From(entry, blobs.GetValueOrDefault(entry.Id), _icons.For, showIcons));
+            _items.Add(EntryItem.From(entry, blobs.GetValueOrDefault(entry.Id), _icons.For, showIcons, query));
         }
     }
+
+    internal void FollowRecording(RecordingDisplay recording)
+        => recording.Bind(this, RecordingNotice, () =>
+        {
+            if (_listEmpty?.Visibility == Visibility.Visible) UpdateChrome();
+        });
 
     private void UpdateChrome()
     {
@@ -342,7 +341,8 @@ public partial class LibraryWindow : Window
         CountLabel.Text = $"{_store.CountMatching(_browser.Filter)} / {total}";
 
         ShowListEmptyState(_items.Count == 0
-            ? EmptyStates.For(_browser.Filter, _groupFilter?.Name, total)
+            ? EmptyStates.For(_browser.Filter, _groupFilter?.Name, total,
+                recordingPaused: RecordingNotice.Visibility == Visibility.Visible)
             : null);
     }
 
@@ -409,6 +409,7 @@ public partial class LibraryWindow : Window
             Tag = _tag,
             Favorite = _favoriteOnly ? true : null,
             Group = _groupFilter?.Id,
+            Expressions = ExpressionUi.Filter(_subtypeIndex),
             Kind = _kindIndex switch
             {
                 1 => EntryKind.Text,
@@ -558,6 +559,8 @@ public partial class LibraryWindow : Window
                     2 => "邮箱",
                     3 => "颜色",
                     4 => "路径",
+                    5 => "双语表达",
+                    6 => "术语",
                     _ => null,
                 },
                 "date" => _dateChoice switch
@@ -605,14 +608,15 @@ public partial class LibraryWindow : Window
         => ApplyDetailLayout(e.NewSize.Width >= DualPaneThreshold);
 
     /// <summary>
-    /// Two columns only when there is room for both（§6.4）：≥960 时列表 400 +
-    /// 详情，更窄时详情整个收起，Space 的全屏预览接住"看全文"。
+    /// ≥960 时列表 400 + 详情。窄窗平时单栏，但从更多菜单发起 AI 后
+    /// 必须能看到结果和停止按钮，保留较窄的列表用于核对来源。
     /// </summary>
     private void ApplyDetailLayout(bool wide)
     {
-        ListColumn.Width = wide ? new GridLength(ListColumnWidth) : new GridLength(1, GridUnitType.Star);
-        DetailColumn.Width = wide ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-        DetailPane.Visibility = wide ? Visibility.Visible : Visibility.Collapsed;
+        var showDetail = wide || _agentRun is not null || (EntryList.SelectedItems.Count == 1 && Primary?.Expression is not null);
+        ListColumn.Width = showDetail ? new GridLength(wide ? ListColumnWidth : 260) : new GridLength(1, GridUnitType.Star);
+        DetailColumn.Width = showDetail ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+        DetailPane.Visibility = showDetail ? Visibility.Visible : Visibility.Collapsed;
         UpdateDetail();
     }
 
@@ -620,6 +624,8 @@ public partial class LibraryWindow : Window
 
     private void OnSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        // A queued confirmation must never follow the next highlighted row.
+        if (!_holdSelectionOrder) ClearAiReview();
         if (!_movingSelection)
         {
             _anchor = _lead = EntryList.SelectedIndex;
@@ -633,18 +639,56 @@ public partial class LibraryWindow : Window
 
         SyncCommandBarToSelection();
         SyncRowChecks();
-        UpdateDetail();
+        if (ActualWidth < DualPaneThreshold) ApplyDetailLayout(false);
+        else UpdateDetail();
         UpdateSticky();
     }
 
     /// <summary>命令栏对齐真实状态：置顶钮说真话，收藏星空心/实心（§6 北极星 3）。</summary>
     private void SyncCommandBarToSelection()
     {
-        var primary = Primary;
+        var selected = EntryList.SelectedItems.OfType<EntryItem>();
+        var pin = MarkState.For(selected, item => item.IsPinned);
+        var favorite = MarkState.For(selected, item => item.Favorite);
+        pin.Describe(PinButton, PinLabel, "pin");
+        favorite.Describe(FavoriteButton, FavoriteLabel, "favorite");
+        PinGlyphIcon.Text = pin.All ? "\uE77A" : "\uE718";
+        FavoriteGlyph.Text = favorite.All ? "\uE735" : "\uE734";
+    }
 
-        PinLabel.Text = primary is { IsPinned: true } ? "取消置顶" : "置顶";
-        PinGlyphIcon.Text = primary is { IsPinned: true } ? "\uE77A" : "\uE718";
-        FavoriteGlyph.Text = primary is { Favorite: true } ? "\uE735" : "\uE734";
+    // 命令栏、详情和快捷键必须描述并执行同一件事。混选只能补齐，
+    // 不能因为第一行恰好有标记就取消其余条目的保护。
+    private readonly record struct MarkState(bool HasMarked, bool HasUnmarked)
+    {
+        internal bool All => HasMarked && !HasUnmarked;
+
+        internal static MarkState For(IEnumerable<EntryItem> items, Func<EntryItem, bool> marked)
+        {
+            bool yes = false, no = false;
+            foreach (var item in items)
+            {
+                if (marked(item)) yes = true;
+                else no = true;
+                if (yes && no) break;
+            }
+            return new MarkState(yes, no);
+        }
+
+        internal string ActionLabel(string name) => All ? "取消" + name : name;
+
+        internal void Describe(Button button, TextBlock label, string id)
+        {
+            var name = KeyMap.Find(id)!.Name;
+            label.Text = ActionLabel(name);
+            AutomationProperties.SetName(button, ActionLabel(KeyMap.AutomationName(id, KeySurface.Library)));
+            AutomationProperties.SetItemStatus(button, (HasMarked, HasUnmarked) switch
+            {
+                (true, false) => "已" + name,
+                (true, true) => "部分已" + name,
+                (false, true) => "未" + name,
+                _ => "未选择条目",
+            });
+        }
     }
 
     /// <summary>多选时每行出现复选框（§6.4）：已实现的行立即生效，之后的行在容器准备时跟上。</summary>
@@ -693,6 +737,7 @@ public partial class LibraryWindow : Window
     /// </summary>
     private void PasteAll()
     {
+        var sequence = Paster?.ClipboardSequence;
         var ids = _selectionOrder.Arrange([.. SelectedItems().Select(item => item.Id)]);
         if (ids.Count == 0)
         {
@@ -700,7 +745,13 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        var batch = BatchPaste.Join(ids.Select(id => _store.Get(id)).OfType<Entry>());
+        var entries = ids.Select(id => _store.Get(id)).OfType<Entry>().ToArray();
+        if (entries.Length != ids.Count)
+        {
+            ShowLightFeedback("部分条目已移除，请重新选择。");
+            return;
+        }
+        var batch = BatchPaste.Join(entries);
         if (batch.Pasted == 0)
         {
             ShowLightFeedback(batch.SkippedImages > 0 ? "选中的都是图片，贴不成文字。" : "选中的条目里没有可贴的文字。");
@@ -708,37 +759,25 @@ public partial class LibraryWindow : Window
         }
 
         var skipped = batch.SkippedImages > 0 ? $"，跳过 {batch.SkippedImages} 张图片" : string.Empty;
-        var target = PasteTarget;
-        var copyOnly = !target.IsSomething || Paster is null
-            ? "不知道该贴到哪个窗口"
-            : target.RunsElevated
-                ? "目标程序以管理员身份运行，拾语无法直接粘贴"
-                : null;
-        if (copyOnly is null && !target.Restore())
+        PasteDelivery delivery;
+        if (Paster is { } paster && sequence is { } expected)
         {
-            copyOnly = "没能回到原来的窗口";
+            delivery = paster.PasteTo(PasteTarget, expected, version => _clipboard?.SetText(batch.Text, version) == true);
+        }
+        else
+        {
+            delivery = new(_clipboard?.SetText(batch.Text) == true ? PasteOutcome.CopiedOnly : PasteOutcome.ClipboardUnavailable);
         }
 
-        if (copyOnly is not null)
+        if (delivery.Copied)
         {
-            ShowLightFeedback(_clipboard?.SetText(batch.Text) == true
-                ? $"{copyOnly}：已复制 {batch.Pasted} 条{skipped}，到目标窗口按 Ctrl+V 即可。"
-                : "没能写入剪贴板，可以重试。");
-            return;
+            foreach (var id in batch.IncludedIds)
+                SelfWrite(() => _store.BumpUse(id));
         }
 
-        if (!Paster!.Paste(batch.Text))
-        {
-            ShowLightFeedback("没能写入剪贴板，可以重试。");
-            return;
-        }
-
-        foreach (var id in ids)
-        {
-            SelfWrite(() => _store.BumpUse(id));
-        }
-
-        ShowLightFeedback($"已按选中顺序贴出 {batch.Pasted} 条{skipped}。");
+        ShowLightFeedback(delivery.Outcome == PasteOutcome.Pasted
+            ? $"已按选中顺序贴出 {batch.Pasted} 条{skipped}。"
+            : delivery.Feedback($" {batch.Pasted} 条{skipped}"));
     }
 
     // --- 吸顶分组头 -------------------------------------------------------------------
@@ -870,7 +909,7 @@ public partial class LibraryWindow : Window
 
         // A mixed selection reads as "make them all pinned" — 置顶是对一群的
         // 整理动作，不是开关翻转。
-        var pin = selected.Any(item => !item.IsPinned);
+        var pin = !MarkState.For(selected, item => item.IsPinned).All;
         foreach (var item in selected)
         {
             SelfWrite(() => _store.SetPinned(item.Id, pin));
@@ -890,7 +929,7 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        var favorite = !selected[0].Favorite;
+        var favorite = !MarkState.For(selected, item => item.Favorite).All;
         foreach (var item in selected)
         {
             SelfWrite(() => _store.SetFavorite(item.Id, favorite));
@@ -1268,10 +1307,13 @@ internal sealed record EntryItem(
     long? TranslatedFrom = null)
 {
     public bool Favorite { get; init; }
+    public ExpressionInfo? Expression { get; init; }
 
     public EntrySubtype Subtype { get; init; }
 
     public DateTimeOffset CreatedAt { get; init; }
+
+    public IReadOnlyList<SearchHighlight>? SearchHits { get; init; }
 
     /// <summary>置顶条目先于一切日期（页游标先排 pinned）。</summary>
     public string GroupKey { get; init; } = HistoryGroups.Earlier;
@@ -1299,13 +1341,8 @@ internal sealed record EntryItem(
     public bool CanDrag => OriginalPath is { Length: > 0 } path && File.Exists(path);
 
     public static EntryItem From(
-        Entry entry, EntryBlobs? payload, Func<string?, ImageSource?> iconOf, bool showIcon = true)
+        Entry entry, EntryBlobs? payload, Func<string?, ImageSource?> iconOf, bool showIcon, HistoryQuery? query)
     {
-        var collapsed = string.Join(' ', entry.Text.Split(
-            ['\r', '\n', '\t'],
-            StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-
-        var preview = collapsed.Length > 300 ? collapsed[..300] + "…" : collapsed;
         var source = string.IsNullOrEmpty(entry.SourceApp) ? "未知来源" : entry.SourceApp;
 
         // 元信息行（§6.4）：相对时间 · 来源 · 字数；图片"宽×高"、文件"N 个"。
@@ -1318,6 +1355,7 @@ internal sealed record EntryItem(
                 ? $"{entry.ImageWidth}×{entry.ImageHeight} · 含文字"
                 : $"{entry.ImageWidth}×{entry.ImageHeight}",
             EntryKind.Files => $"{entry.Files.Count} 个",
+            _ when entry.Expression is { } pair => ExpressionUi.Label(pair),
             _ => $"{entry.Text.Length} 字",
         };
 
@@ -1325,7 +1363,7 @@ internal sealed record EntryItem(
             entry.Id,
             entry.Text,
             entry.SourceApp,
-            preview,
+            ListPreview.History(entry.Text),
             $"{when}  ·  {source}  ·  {tail}",
             AppIconCache.Decode(payload?.ThumbnailPng, pixelWidth: 240),
             showIcon ? iconOf(entry.SourceApp) : null,
@@ -1335,11 +1373,14 @@ internal sealed record EntryItem(
             entry.TranslatedFrom)
         {
             ShowIcon = showIcon,
+            Expression = entry.Expression,
+            SearchHits = query?.Highlights(entry),
             Favorite = entry.Favorite,
             Subtype = entry.Subtype,
             CreatedAt = entry.CreatedAt,
             GroupKey = entry.IsPinned
                 ? HistoryGroups.Pinned
+                : entry.IsExactSearchHit ? HistoryGroups.ExactMatch
                 : HistoryGroups.DateKeyOf(entry.CreatedAt, now),
         };
     }

@@ -30,12 +30,6 @@ internal partial class ReverseInputWindow : Window
     /// <summary>与插入符的间隙（DIP）。翻到上方时它同时让底边避开插入符那一行。</summary>
     private const double GapDip = 20;
 
-    /// <summary>输入框的最高（DIP，与 XAML 的 MaxHeight 同值）。</summary>
-    private const double InputMaxDip = 180;
-
-    /// <summary>外壳边距、输入框与输出之间的间距、底栏：输出区的上限 = 整窗上限 − 输入框上限 − 它们。</summary>
-    private const double ChromeReserveDip = 96;
-
     private readonly ReverseInputSession _session = new(TimeProvider.System);
     private readonly Func<ITranslationBackend> _backend;
     private readonly ReversePaste _paste;
@@ -47,17 +41,20 @@ internal partial class ReverseInputWindow : Window
     private AppSettings _settings;
 
     /// <summary>
-    /// 用户当下选着的模板。只活在进程里，不写设置：运行中切换模板写设置会重建热键注册表、还会重报热键冲突
-    /// 气泡（票 42 讲过的三个副作用）。窗口是复用的实例，下次呼出仍是这个模板；启动时取
+    /// 用户当下选着的模板。只活在进程里，不改写默认值。
+    /// 窗口是复用的实例，下次呼出仍是这个模板；启动时取
     /// <see cref="AppSettings.ReverseInputTemplateId"/>。
     /// </summary>
     private PromptTemplate _template;
 
     private ForegroundWindow _returnTo;
     private ReversePlacement? _placement;
-    private ScreenRect _workArea;
+    private MonitorLayout? _monitor;
+    private ScreenRect _workArea => _monitor?.Work ?? default;
+    private double _preferredWidth;
     private CancellationTokenSource? _inFlight;
     private PendingRestore? _pendingRestore;
+    private uint _enterSequence;
     private Popup? _templateList;
     private bool _ending;
     private bool _logged;
@@ -80,6 +77,7 @@ internal partial class ReverseInputWindow : Window
         Action<string, string, string>? logTranslation = null)
     {
         InitializeComponent();
+        UpdatePinVisual();
 
         _settings = settings;
         _backend = backend;
@@ -123,6 +121,13 @@ internal partial class ReverseInputWindow : Window
         TextCompositionManager.AddPreviewTextInputUpdateHandler(InputBox, OnCompositionUpdate);
         TextCompositionManager.AddPreviewTextInputHandler(InputBox, (_, _) => SetComposing(false));
         InputBox.LostKeyboardFocus += (_, _) => SetComposing(false);
+        LookupQuery.IsUndoEnabled = false;
+        InputProps.SetPlaceholder(LookupQuery, "搜原文、译文，或输入一句话查术语");
+        TextCompositionManager.AddPreviewTextInputStartHandler(LookupQuery, (_, _) => SetLookupComposition(true));
+        TextCompositionManager.AddPreviewTextInputUpdateHandler(LookupQuery, (_, e) =>
+            SetLookupComposition(e.TextComposition.CompositionText.Length != 0 || e.TextComposition.Text.Length != 0));
+        TextCompositionManager.AddPreviewTextInputHandler(LookupQuery, (_, _) => SetLookupComposition(false));
+        LookupQuery.LostKeyboardFocus += (_, _) => SetLookupComposition(false);
 
         // 从编辑器回到输入框之后，下一次失焦重新走普通规则。
         Activated += (_, _) => DetachEditor();
@@ -135,17 +140,29 @@ internal partial class ReverseInputWindow : Window
         };
 
         ApplySize(settings);
+        InputBox.GotKeyboardFocus += (_, _) => RestorePointerButtons();
+        LookupQuery.GotKeyboardFocus += (_, _) => RestorePointerButtons();
+        CommandStrip.SizeChanged += (_, _) =>
+        {
+            if (LookingUp) return;
+            var narrow = CommandStrip.ActualWidth < 400;
+            Grid.SetRow(HintText, narrow ? 1 : 0);
+            Grid.SetColumn(HintText, narrow ? 0 : 1);
+            Grid.SetColumnSpan(HintText, narrow ? 3 : 1);
+            HintText.MaxWidth = narrow ? double.PositiveInfinity : 144;
+            if (!_resizing) FitHeightCap();
+        };
         CornerResize.Attach(this, ResizeGrip, new Size(MinWidthDip, ReverseInputPlacement.MinHeightDip),
             resizing: (_, height) =>
             {
                 _resizing = true;
-                OutputScroll.MaxHeight = Math.Max(60, height - (ActualHeight - OutputScroll.ActualHeight));
+                InputBox.MaxHeight = ComposeLimits(height).Input;
             },
             committed: (width, height) =>
             {
                 _resizing = false;
+                _preferredWidth = width;
                 _userMaxHeight = height;
-                FitHeightCap();
                 KeepWhereDragged();
                 SizeWanted?.Invoke(width, height);
             });
@@ -167,17 +184,26 @@ internal partial class ReverseInputWindow : Window
 
     private void ApplySize(AppSettings settings)
     {
-        Width = Math.Max(MinWidthDip, settings.ReverseWidth ?? DefaultWidthDip);
+        _preferredWidth = Math.Max(MinWidthDip, settings.ReverseWidth ?? DefaultWidthDip);
+        Width = _monitor?.FitWidth(_preferredWidth) ?? _preferredWidth;
         _userMaxHeight = settings.ReverseMaxHeight is { } height ? Math.Max(ReverseInputPlacement.MinHeightDip, height) : null;
     }
 
-    /// <summary>整窗上限 = min(工作区那一档, 拖出来的高度)；输出区的上限随之收放。</summary>
+    private (double Window, double Input) ComposeLimits(double requested)
+    {
+        var workHeightDip = _monitor?.HeightDip ?? double.MaxValue;
+        var chrome = Shell.Margin.Top + Shell.Margin.Bottom + Shell.BorderThickness.Top + Shell.BorderThickness.Bottom
+            + ComposeHost.Margin.Top + ComposeHost.Margin.Bottom + CommandStrip.Margin.Top
+            + Math.Max(32, CommandStrip.ActualHeight);
+        return ReverseInputPlacement.ComposeHeights(requested, workHeightDip, chrome, OutputScroll.Visibility == Visibility.Visible);
+    }
+
     private void FitHeightCap()
     {
-        var (_, scaleY) = ScreenGeometry.ScaleAt(new ScreenPoint(_workArea.Left, _workArea.Top));
-        var workHeightDip = _workArea.Height > 0 ? _workArea.Height / scaleY : double.MaxValue;
-        MaxHeight = Math.Min(ReverseInputPlacement.ClampHeightDip(double.MaxValue, workHeightDip), _userMaxHeight ?? double.MaxValue);
-        OutputScroll.MaxHeight = Math.Max(60, MaxHeight - InputMaxDip - ChromeReserveDip);
+        if (_resizing) return;
+        var bounds = ComposeLimits(LookingUp ? double.MaxValue : _userMaxHeight ?? double.MaxValue);
+        MaxHeight = bounds.Window;
+        InputBox.MaxHeight = bounds.Input;
     }
 
     /// <summary>
@@ -189,6 +215,8 @@ internal partial class ReverseInputWindow : Window
         _template = PromptTemplates.ReconcileReverse(_settings, settings, _template);
         _settings = settings;
         ApplySize(settings);
+        if (IsVisible) FitHeightCap();
+        if (LookingUp) RequestLookup();
     }
 
     // --- 呼出与收起 ---------------------------------------------------------------------
@@ -210,8 +238,17 @@ internal partial class ReverseInputWindow : Window
         // 消息窗口——那不是"用户原来所在的窗口"，不记。
         var foreground = ForegroundWindow.Current();
         _returnTo = foreground.IsSomething && !foreground.BelongsToThisProcess ? foreground : default;
-        var anchor = ScreenGeometry.CaretPosition() ?? ScreenGeometry.CursorPosition();
+        OpenAt(ScreenGeometry.CaretPosition() ?? ScreenGeometry.CursorPosition());
+        if (_ending) return;
+        Activate();
+        EnsureForeground();
+        if (_ending) return;
+        InputBox.Focus();
+        Keyboard.Focus(InputBox);
+    }
 
+    private void OpenAt(ScreenPoint anchor)
+    {
         // 上一次的原文、输出与方向都不带进新的一次；运行时模板沿用。
         _ending = false;
         Apply(_session.Open(_template, _settings.PromptTemplatesApply));
@@ -220,10 +257,7 @@ internal partial class ReverseInputWindow : Window
 
         PlaceBeside(anchor);
         Show();
-        Activate();
-        EnsureForeground();
-        InputBox.Focus();
-        Keyboard.Focus(InputBox);
+        Reposition();
     }
 
     /// <summary>
@@ -246,9 +280,9 @@ internal partial class ReverseInputWindow : Window
     /// </summary>
     private void PlaceBeside(ScreenPoint anchor)
     {
-        _workArea = ScreenGeometry.WorkAreaAt(anchor);
-        var (scaleX, scaleY) = ScreenGeometry.ScaleAt(anchor);
-        var workHeightDip = _workArea.Height / scaleY;
+        var monitor = ScreenGeometry.LayoutAt(anchor);
+        _monitor = monitor;
+        Width = monitor.FitWidth(_preferredWidth);
 
         // 整窗 80–800，矮屏上随工作区，拖过右下角就不超过拖出来的高度；输出区的上限随之收紧，
         // 免得输入框与输出加起来超过整窗上限。
@@ -257,21 +291,23 @@ internal partial class ReverseInputWindow : Window
 
         // 还没显示过：没有 ActualHeight，量一遍内容拿到真实的起始高度。
         Measure(new Size(Width, double.PositiveInfinity));
-        var heightDip = ReverseInputPlacement.ClampHeightDip(DesiredSize.Height, workHeightDip);
+        var heightDip = ReverseInputPlacement.ClampHeightDip(DesiredSize.Height, monitor.HeightDip);
+        var width = monitor.PixelsX(Width);
+        var height = monitor.PixelsY(heightDip);
 
         _placement = ReverseInputPlacement.Place(
             anchor,
-            (int)Math.Ceiling(Width * scaleX),
-            (int)Math.Ceiling(heightDip * scaleY),
+            width,
+            height,
             _workArea,
-            (int)Math.Ceiling(GapDip * scaleY));
+            monitor.PixelsY(GapDip));
 
         // 首次呼出时句柄还不存在，要它就是创建它。物理像素直接落位，绕开按显示器缩放的坐标系。
         var helper = new WindowInteropHelper(this);
         _ = helper.EnsureHandle();
         TransientWindow.MoveTo(
             helper.Handle,
-            _placement.PositionFor((int)Math.Ceiling(heightDip * scaleY), _workArea),
+            _placement.PositionFor(width, height, _workArea),
             ZBand.Topmost);
     }
 
@@ -279,9 +315,11 @@ internal partial class ReverseInputWindow : Window
     /// 内容长高、缩短之后重新落位：翻到上方时底边贴着锚点、向上长（y + 旧高 − 新高），下方时顶边不动。
     /// 用窗口此刻真实的物理像素高度算——不信 WPF 的 DIP 与缩放。
     /// </summary>
-    private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e)
+    private void OnWindowSizeChanged(object sender, SizeChangedEventArgs e) => Reposition();
+
+    private void Reposition()
     {
-        if (!IsVisible || _resizing || _placement is not { } placement)
+        if (!IsVisible || _resizing || IsMouseCaptured || _placement is not { } placement)
         {
             return;
         }
@@ -292,7 +330,7 @@ internal partial class ReverseInputWindow : Window
             return;
         }
 
-        var position = placement.PositionFor(rect.Height, _workArea);
+        var position = placement.PositionFor(rect.Width, rect.Height, _workArea);
         if (position.X != rect.Left || position.Y != rect.Top)
         {
             TransientWindow.MoveTo(handle, position, ZBand.Topmost);
@@ -312,7 +350,12 @@ internal partial class ReverseInputWindow : Window
         }
 
         _placement = ReverseInputPlacement.Dragged(new ScreenPoint(rect.Left, rect.Top));
-        _workArea = ScreenGeometry.WorkAreaAt(new ScreenPoint(rect.Left + rect.Width / 2, rect.Top + rect.Height / 2));
+        var monitor = ScreenGeometry.LayoutAround(rect);
+        _monitor = monitor;
+        Width = monitor.FitWidth(_preferredWidth);
+        FitHeightCap();
+        UpdateLayout();
+        Reposition();
     }
 
     /// <summary>
@@ -357,6 +400,8 @@ internal partial class ReverseInputWindow : Window
     {
         if (_ending) return;
         _ending = true;
+        LeaveLookup();
+        RestorePointerButtons();
         DetachEditor();
         _tick.Stop();
         _session.Escape();
@@ -406,6 +451,9 @@ internal partial class ReverseInputWindow : Window
     {
         if (Pinned)
         {
+            // The first Escape keeps the window, not the old authorization
+            // to paste a reply that has not arrived yet.
+            if (_session.WantCommit) Apply(_session.Escape());
             Unpin();
             return;
         }
@@ -420,6 +468,7 @@ internal partial class ReverseInputWindow : Window
         var state = Pinned ? "已钉住：保持显示 · 点一下取消" : "钉住，保持显示";
         PinButton.ToolTip = state;
         System.Windows.Automation.AutomationProperties.SetName(PinButton, state);
+        System.Windows.Automation.AutomationProperties.SetItemStatus(PinButton, Pinned ? "已钉住" : "未钉住");
     }
 
     /// <summary>Esc：取消在途请求并关闭，不贴回；回到原来的窗口（与窄条的 Esc 同）。</summary>
@@ -458,16 +507,23 @@ internal partial class ReverseInputWindow : Window
 
         if (InputManager.Current.IsInMenuMode) return;
         var modifiers = Keyboard.Modifiers;
+        if (LookingUp)
+        {
+            LookupKey(e, modifiers);
+            return;
+        }
+
+        if (RouteCommandKey(e, modifiers)) return;
 
         switch (e.Key)
         {
-            case Key.Enter when (modifiers & ModifierKeys.Shift) != 0:
-                // Shift+Enter 换行：交给 TextBox（AcceptsReturn）。
-                return;
+            case Key.F when modifiers == ModifierKeys.Control && Expressions is not null:
+                e.Handled = true;
+                if (!e.IsRepeat) OnLookup(this, e);
+                break;
 
             case Key.Enter:
-                e.Handled = true;
-                if (!e.IsRepeat) Apply(_session.Enter());
+                e.Handled = HandleEnter(modifiers, e.IsRepeat);
                 break;
 
             case Key.Escape:
@@ -489,6 +545,68 @@ internal partial class ReverseInputWindow : Window
         }
     }
 
+    private bool HandleEnter(ModifierKeys modifiers, bool repeat)
+    {
+        // Shift+Enter belongs to the multiline editor. Only plain Enter
+        // expresses an intent to send a result back to the original app.
+        if (modifiers == ModifierKeys.Shift) return false;
+        if (modifiers == ModifierKeys.None && !repeat) EnterResult();
+        return true;
+    }
+
+    // Tab in the editor changes direction. F6 deliberately enters the
+    // command row; only there do Tab and Enter belong to buttons.
+    private Button? _keyboardButton;
+
+    private void RestorePointerButtons()
+    {
+        if (_keyboardButton is not { } previous) return;
+        _keyboardButton = null;
+        previous.Focusable = false;
+    }
+
+    private bool RouteCommandKey(KeyEventArgs e, ModifierKeys modifiers)
+    {
+        if (e.Key == Key.Escape && _session.WantCommit) return false;
+        var source = e.OriginalSource as Button;
+        if (source is not null && e.Key == Key.Enter)
+        {
+            // WPF may invoke the paste button even for modified Enter.
+            // Only let the first plain press activate a focused button.
+            e.Handled = e.IsRepeat || modifiers != ModifierKeys.None;
+            return true;
+        }
+        var f6 = e.Key == Key.F6 && modifiers == ModifierKeys.None;
+        var tab = source is not null && e.Key == Key.Tab && modifiers is ModifierKeys.None or ModifierKeys.Shift;
+        if (!f6 && !tab && !(source is not null && e.Key == Key.Escape)) return false;
+        e.Handled = true;
+        if (e.IsRepeat || _session.WantCommit) return true;
+        if (source is not null && !tab)
+        {
+            FocusManager.SetFocusedElement(this, InputBox);
+            if (IsActive) InputBox.Focus();
+            RestorePointerButtons();
+            return true;
+        }
+
+        Button[] order = [CopyResult, EditResult, KeepExpression, ErrorSettingsButton, DirectionChip,
+            TemplateChip, LookupButton, PinButton, EnterButton];
+        var available = order.Where(b => b.IsVisible && b.IsEnabled).ToArray();
+        if (available.Length == 0) return true;
+        var from = Array.IndexOf(available, source);
+        var delta = modifiers == ModifierKeys.Shift ? -1 : 1;
+        var target = available[(from + delta + available.Length) % available.Length];
+        RestorePointerButtons();
+        if (!target.Focusable)
+        {
+            _keyboardButton = target;
+            target.Focusable = true;
+        }
+        FocusManager.SetFocusedElement(this, target);
+        if (IsActive) target.Focus();
+        return true;
+    }
+
     private void CycleTemplate()
     {
         Apply(_session.CycleTemplate(PromptTemplates.Cycle(_settings)));
@@ -496,7 +614,9 @@ internal partial class ReverseInputWindow : Window
     }
 
     private void OnInputChanged(object sender, TextChangedEventArgs e)
-        => Apply(_session.TextChanged(InputBox.Text));
+    {
+        if (!_ending) Apply(_session.TextChanged(InputBox.Text));
+    }
 
     // 候选上屏前 TextBox 可能已经含有最终文字。提交或取消时未必再发 TextChanged，
     // 因此组字状态改变后也要同步防抖计时器；关窗失焦不能再启动请求。
@@ -531,6 +651,10 @@ internal partial class ReverseInputWindow : Window
         if (step.Run is { } run)
         {
             _logged = false;
+            KeepExpression.Content = "收藏表达";
+            KeepExpression.IsEnabled = true;
+            AutomationProperties.SetName(KeepExpression, "收藏表达");
+            OutputDoc.ResetSelection();
             StartRun(run);
         }
 
@@ -538,7 +662,7 @@ internal partial class ReverseInputWindow : Window
         ArmTick();
 
         // Enter 等待的译文若在交出焦点后才到，只展示。不能抢回前台贴进其他窗口。
-        if (step.Paste is { } text && IsVisible && IsActive && !_openingEditor && _editor is null)
+        if (step.Paste is { } text && IsVisible && IsActive && !_openingEditor && _editor is null && !LookingUp)
         {
             Commit(text);
         }
@@ -647,15 +771,25 @@ internal partial class ReverseInputWindow : Window
 
     // --- 回贴 ---------------------------------------------------------------------------
 
-    /// <summary>
-    /// 回贴链路（复用窄条粘贴模式那条路，只补缺的两块）：隐藏自己 → 回到原窗口（前台已对什么都不发；
-    /// 不对时 <see cref="ForegroundWindow.Restore"/> 走 F24 强制序列）→ 快照 → 写入 → 发 Ctrl+V →
-    /// 400ms 后有条件还原。回不到原窗口就不敢发 Ctrl+V（会贴进别的窗口），译文留在剪贴板上，说一声。
-    /// 时序沿用窄条的，没发现需要额外等待——实机若出现第一个字丢失，再加 Xtranslate 的 60ms。
-    /// </summary>
+    private void EnterResult()
+    {
+        if (_ending || !IsVisible || _session.Composing || LookingUp) return;
+        // 400ms 内又贴一次时先结清上一次的借用。按 Enter 的时刻才是用户的意图，
+        // 不能等到译文生成完才记下序列号，那会把等待期间的新复制当成可覆盖的旧内容。
+        FlushPendingRestore();
+        _enterSequence = _paste.ClipboardSequence;
+        Apply(_session.Enter());
+    }
+
     private void Commit(string text)
     {
         var target = _returnTo;
+        var sequence = _enterSequence;
+        if (sequence == 0 || sequence != _paste.ClipboardSequence)
+        {
+            HintText.Text = "剪贴板已有新内容，未粘贴。再按 Enter 可重试。";
+            return;
+        }
 
         // 翻译记录：贴回的就是这一次的结果，贴不贴得成都记（用户要的是这段文字）。记模型给的原文。
         LogSettled();
@@ -669,10 +803,6 @@ internal partial class ReverseInputWindow : Window
             HideNow();
         }
 
-        // 上一次的还原还没轮到（400ms 内又贴了一次）：先结清，让这次的快照是用户真正的剪贴板，
-        // 而不是上一次的译文。
-        FlushPendingRestore();
-
         // 「自动复制译文」（用户需求 2026-10-05）：只管翻译——看实际发给后端的模板，改写类
         // （提示词优化等）的结果照旧只是运输。开着时译文不出声地存入历史（窄条里就能找到），
         // 贴完也留在剪贴板上、不还原。贴不贴得成都存：用户要的是这段译文。
@@ -682,36 +812,10 @@ internal partial class ReverseInputWindow : Window
             _keepTranslation?.Invoke(_session.Text, text);
         }
 
-        // 目标窗口以管理员身份运行（v3 票 30 / 评审 2026-10-16 F-03）：拾语发的 Ctrl+V 会被 Windows 静默
-        // 吞掉，约 0.4 秒后剪贴板又被还原——译文既没贴上、也不在剪贴板里。那就不发、不还原：前台还给它，
-        // 译文留在剪贴板上，说一声；用户自己按的 Ctrl+V 不受这个限制。
-        if (target.IsSomething && target.RunsElevated)
+        var result = _paste.Send(text, target, sequence, keep);
+        if (result.Outcome != PasteOutcome.Pasted)
         {
-            target.Restore();
-            _tell(_paste.Leave(text)
-                ? "目标程序以管理员身份运行，拾语无法直接粘贴；译文已放在剪贴板，请按 Ctrl+V。"
-                : "目标程序以管理员身份运行，拾语无法直接粘贴；译文也没能放进剪贴板。");
-            return;
-        }
-
-        if (!target.IsSomething || target.BelongsToThisProcess || !target.Restore())
-        {
-            _tell(_paste.Leave(text)
-                ? "没能回到原来的输入框，译文已放进剪贴板，请手动粘贴。"
-                : "没能回到原来的输入框，译文也没能放进剪贴板。");
-            return;
-        }
-
-        var result = _paste.Send(text, keep);
-        switch (result.Outcome)
-        {
-            case ReversePasteOutcome.ClipboardUnavailable:
-                _tell("没能写入剪贴板（可能被别的程序占着），请再试一次。");
-                break;
-
-            case ReversePasteOutcome.KeystrokeFailed:
-                _tell("译文已放进剪贴板，但没能发出粘贴，请手动粘贴。");
-                break;
+            _tell(result.Delivery.Feedback("译文"));
         }
 
         if (result.Pending is { } pending)
@@ -766,7 +870,9 @@ internal partial class ReverseInputWindow : Window
         TemplateChip.ToolTip = $"{_session.RuntimeTemplate.Name} · 点击选择提示词模板，Ctrl+E 切换";
         AutomationProperties.SetName(TemplateChip, _session.TemplateChipName);
 
-        HintText.Text = _session.Hint;
+        LookupButton.Visibility = Expressions is null ? Visibility.Collapsed : Visibility.Visible;
+        HintText.Text = Expressions is not null && _session.Status == ReverseInputStatus.Empty
+            ? "Ctrl+F 查表达 · Enter 贴回" : _session.Hint;
 
         EnterButton.IsEnabled = _session.CanEnter;
         EnterButton.ToolTip = $"{_session.EnterAction}（Enter）";
@@ -779,6 +885,7 @@ internal partial class ReverseInputWindow : Window
     {
         var failed = _session.Status == ReverseInputStatus.Failed;
         var output = _session.Output;
+        var follow = _session.Running && StreamScroll.ShouldFollow(OutputScroll, !OutputDoc.Selection.IsEmpty);
 
         // 旧输出淡显：次级色（读得清、又明显不是"现在的答案"）。
         OutputDoc.SetResourceReference(ForegroundProperty, _session.OutputFaded ? "Brush.TextSecondary" : "Brush.Text");
@@ -790,6 +897,8 @@ internal partial class ReverseInputWindow : Window
         OutputDoc.Show(output, streaming: _session.Running);
         OutputDoc.Visibility = output.Length > 0 || _session.Running ? Visibility.Visible : Visibility.Collapsed;
         ResultActions.Visibility = _session.SettledOutput is not null && !_session.WantCommit
+            ? Visibility.Visible : Visibility.Collapsed;
+        KeepExpression.Visibility = Expressions is not null && _session.Template.Kind == PromptTemplateKind.Translate
             ? Visibility.Visible : Visibility.Collapsed;
 
         if (failed)
@@ -809,12 +918,15 @@ internal partial class ReverseInputWindow : Window
             ErrorActions.Visibility = Visibility.Collapsed;
         }
 
-        OutputScroll.Visibility = OutputDoc.Visibility == Visibility.Visible || failed
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        var visibility = OutputDoc.Visibility == Visibility.Visible || failed ? Visibility.Visible : Visibility.Collapsed;
+        if (OutputScroll.Visibility != visibility)
+        {
+            OutputScroll.Visibility = visibility;
+            FitHeightCap();
+        }
 
-        // 流式像对话：跟随最新一行（只在流式中；静止的输出不被拽走）。
-        if (_session.Running && OutputScroll.ScrollableHeight > 0)
+        // 正在回读或选字时，下一段回答不能夺走阅读位置。
+        if (follow)
         {
             OutputScroll.ScrollToEnd();
         }
@@ -823,13 +935,14 @@ internal partial class ReverseInputWindow : Window
     private void OnEditOutput(object sender, RoutedEventArgs e)
     {
         if (!IsVisible || _ending || _openingEditor || _session.SettledOutput is null || _session.WantCommit) return;
+        if (OutputTarget() is not { } target) return;
         DetachEditor();
         _openingEditor = true;
         try
         {
             // Show 既可能同步引起 Deactivated，也可能先返回。只保护这次交接，不钉住、
             // 不重开会话、不改贴回目标；独立编辑器关闭也不向这里写回。
-            if (App.EditResult(OutputDoc.EditableText) is { IsVisible: true } editor && !_ending)
+            if (App.EditResult(target) is { IsVisible: true } editor && !_ending)
             {
                 _editor = editor;
                 editor.Deactivated += OnEditorDeactivated;
@@ -874,9 +987,16 @@ internal partial class ReverseInputWindow : Window
     private void OnCopyOutput(object sender, RoutedEventArgs e)
     {
         if (_session.SettledOutput is null || _session.WantCommit) return;
-        var text = OutputDoc.EditableText;
-        if (text.Length == 0) return;
+        if (OutputTarget() is not { } text) return;
         HintText.Text = _paste.Leave(text) ? "已复制" : "复制失败，请重试";
+    }
+
+    private string? OutputTarget()
+    {
+        var text = OutputDoc.EditableText;
+        if (text.Length > 0) return text;
+        HintText.Text = "译文已更新，请重新选择文字";
+        return null;
     }
 
     // --- 回车按钮 -------------------------------------------------------------------------
@@ -887,14 +1007,7 @@ internal partial class ReverseInputWindow : Window
     /// 按钮不拿焦点，点完键盘还在输入框里，接着打字、再按 Enter 都照旧。
     /// </summary>
     private void OnEnterButtonClick(object sender, RoutedEventArgs e)
-    {
-        if (_session.Composing)
-        {
-            return;
-        }
-
-        Apply(_session.Enter());
-    }
+        => EnterResult();
 
     // --- chip -----------------------------------------------------------------------------
 

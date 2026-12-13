@@ -24,6 +24,7 @@ try
         throw new InvalidDataException($"Expected a newer build, got {oldVersion.Text} -> {newVersion.Text}.");
 
     var before = Fingerprint(install);
+    var initialDirectories = Directories(install);
     var next = Fingerprint(candidate);
     foreach (var file in new[] { "Shiyu.App.exe", "Shiyu.App.dll", "Shiyu.App.runtimeconfig.json",
                                 "coreclr.dll", "PresentationFramework.dll", "e_sqlite3.dll", "Assets/dictionary.db" })
@@ -39,7 +40,9 @@ try
         if (Swap() != ApplyOutcome.RolledBack) throw new InvalidDataException("Expected rollback on a locked file.");
     }
     Verify(before, install);
-    Console.WriteLine($"Rollback verified: {before.Count} original files unchanged ({oldVersion.Text}).");
+    if (Fingerprint(install).Count != before.Count || !initialDirectories.SetEquals(Directories(install)))
+        throw new InvalidDataException("Rollback left extra files or changed the directory tree.");
+    Console.WriteLine($"Rollback verified: {before.Count} original files unchanged, same directory tree ({oldVersion.Text}).");
 
     if (Swap() != ApplyOutcome.Applied || Directory.Exists(backup))
         throw new InvalidDataException("Swap or backup cleanup failed.");
@@ -64,6 +67,10 @@ static string Hash(string path)
 static Dictionary<string, string> Fingerprint(string folder) =>
     Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories)
         .ToDictionary(file => Path.GetRelativePath(folder, file).Replace('\\', '/'), Hash, StringComparer.OrdinalIgnoreCase);
+
+static HashSet<string> Directories(string folder) =>
+    Directory.EnumerateDirectories(folder, "*", SearchOption.AllDirectories)
+        .Select(dir => Path.GetRelativePath(folder, dir)).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
 static void Verify(Dictionary<string, string> expected, string folder)
 {

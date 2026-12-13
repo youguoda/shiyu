@@ -93,6 +93,51 @@ public class ExclusionTests
     }
 
     [Fact]
+    public void Trial_reports_the_first_effective_rule_without_returning_the_input()
+    {
+        var policy = new ExclusionPolicy([
+            ExclusionRule.ForSourceApp("private editor"),
+            ExclusionRule.ForContentPattern("("),
+            ExclusionRule.ForContentPattern("^local-")]);
+        var sample = new ClipboardSnapshot("LOCAL-sample only", "notes", false);
+        var trial = policy.Check(sample);
+        Assert.Equal(ExclusionMatch.ContentPattern, trial.Match);
+        Assert.Equal(2, trial.PatternNumber);
+        Assert.Equal(1, trial.InvalidPatterns);
+        Assert.Equal(policy.Excludes(sample), trial.Excluded);
+        Assert.DoesNotContain(sample.Text, trial.ToString());
+        Assert.DoesNotContain(sample.SourceApp!, trial.ToString());
+
+        var app = policy.Check(sample with { SourceApp = "Private Editor 2" });
+        Assert.Equal(ExclusionMatch.SourceApp, app.Match);
+        Assert.Equal(0, app.InvalidPatterns);
+        Assert.Equal(ExclusionMatch.Marker, policy.Check(sample with { ExcludedByMarker = true }).Match);
+    }
+
+    [Fact]
+    public void Trial_uses_the_saved_policy_including_presets_and_never_adds_a_rule()
+    {
+        var policy = new AppSettings
+        {
+            ExclusionRules = [new StoredExclusionRule(ExclusionRuleKind.ContentPattern, "[")],
+        }.BuildExclusionPolicy();
+        var before = policy.Rules.ToArray();
+        var allowed = policy.Check(new ClipboardSnapshot("hello", "editor", false));
+        Assert.False(allowed.Excluded);
+        Assert.Equal(1, allowed.InvalidPatterns);
+        Assert.Equal(ExclusionMatch.BuiltInApp, policy.Check(new ClipboardSnapshot("", "KeePassXC", false)).Match);
+        Assert.Equal(before, policy.Rules);
+    }
+
+    [Fact]
+    public void A_cancelled_trial_does_not_continue_evaluating()
+    {
+        var policy = ExclusionPolicy.WithPresets();
+        Assert.Throws<OperationCanceledException>(() =>
+            policy.Check(new ClipboardSnapshot("hello", null, false), new CancellationToken(true)));
+    }
+
+    [Fact]
     public void A_rule_added_while_running_applies_to_the_very_next_copy()
     {
         using var database = new TempDatabase();

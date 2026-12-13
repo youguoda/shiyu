@@ -11,6 +11,8 @@
 #   - flow:bar-dock-start-strip     remembered at the top: the bar is up as a strip of at most
 #                                   4 DIP, without focus
 #   - flow:bar-dock-start-hover     the pointer entering the strip slides it out (not a summon)
+#   - flow:bar-dock-start-fullscreen  when blocked at dispatch, verify it stays a strip
+#                                    and report the ordinary hover as SKIP
 #   - flow:bar-dock-start-away      remembered mid-screen: no strip comes up on start
 #
 # ASCII only (see lib.ps1 header).
@@ -68,14 +70,24 @@ if ($null -eq $lines) {
     Add-Check 'flow:bar-dock-start-strip' 'FAIL' ("the command threw {0}" -f $lines['error']['type'])
 } else {
     $start = $lines['start']
-    $ok = $start -and $start['visible'] -eq 'True' -and ([double]$start['strip'] -le 4) -and $start['active'] -eq 'False'
+    $ok = $start -and $start['visible'] -eq 'True' -and ([double]$start['strip'] -gt 0) -and ([double]$start['strip'] -le 4) -and $start['active'] -eq 'False'
     $detail = if ($start -and $start['visible'] -eq 'True') { "strip after start: {0} DIP, took focus {1}" -f $start['strip'], $start['active'] } else { 'the bar did not come up on start' }
     Add-Check 'flow:bar-dock-start-strip' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
     $hover = $lines['starthover']
-    $ok = $hover -and $hover['expanded'] -eq 'True' -and $hover['top'] -eq '0'
-    $detail = if ($hover) { "pointer entering the strip: expanded {0}, top {1} (work-area top)" -f $hover['expanded'], $hover['top'] } else { 'no starthover line' }
-    Add-Check 'flow:bar-dock-start-hover' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+    $dispatch = $lines['dispatch']
+    if ($dispatch -and $dispatch['blocked'] -eq 'True') {
+        $protected = $hover -and $dispatch['expanded'] -eq 'False' -and $dispatch['sliding'] -eq 'False' `
+            -and $hover['expanded'] -eq 'False' -and $hover['sliding'] -eq 'False' -and $hover['unchanged'] -eq 'True'
+        Add-Check 'flow:bar-dock-start-fullscreen' $(if ($protected) { 'PASS' } else { 'FAIL' }) 'fullscreen guard must leave the HWND unchanged'
+        Add-Check 'flow:bar-dock-start-hover' 'SKIP' 'fullscreen overlay at dispatch; repeat on a normal desktop'
+    } else {
+        $ok = $hover -and $dispatch -and $dispatch['blocked'] -eq 'False' -and $dispatch['expanded'] -eq 'True' `
+            -and $hover['expanded'] -eq 'True' -and $hover['sliding'] -eq 'False' `
+            -and $hover['pixelTop'] -match '^-?\d+$' -and $hover['pixelTop'] -eq $hover['workTop']
+        $detail = if ($hover) { "expanded={0}, pixelTop={1}, workTop={2}, leaves={3}" -f $hover['expanded'], $hover['pixelTop'], $hover['workTop'], $hover['leaves'] } else { 'no starthover line' }
+        Add-Check 'flow:bar-dock-start-hover' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+    }
 }
 
 $away = Invoke-DockStart 'bar-dock-start-away' 300

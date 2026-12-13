@@ -1,3 +1,6 @@
+using System.Runtime.CompilerServices;
+using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Animation;
 using Shiyu.Core;
 using Shiyu.Windows;
@@ -18,6 +21,80 @@ namespace Shiyu.App;
 /// </summary>
 internal static class Motion
 {
+    public static bool Allowed { get; private set; } = UiAnimation.Allowed();
+
+    // One current transition per visual. Retargeting, recycling and closing
+    // invalidate old completions. A dead visual must never be kept alive here.
+    private static readonly ConditionalWeakTable<UIElement, Action> Pending = new();
+
+    public static void SetPreference(bool allowed)
+    {
+        if (Allowed == allowed) return;
+        Allowed = allowed;
+        if (!allowed)
+            foreach (var (element, finish) in Pending.ToArray()) Finish(element, finish);
+    }
+
+    public static void Track(UIElement element, Action finish) => Pending.AddOrUpdate(element, finish);
+    public static void Cancel(UIElement element) => Pending.Remove(element);
+
+    private static void Finish(UIElement element, Action finish)
+    {
+        if (!Pending.TryGetValue(element, out var current) || !ReferenceEquals(current, finish)) return;
+        Cancel(element);
+        finish();
+    }
+
+    public static void CancelFade(Window window)
+    {
+        Cancel(window);
+        window.BeginAnimation(UIElement.OpacityProperty, null);
+    }
+
+    // A zero-duration animation still needs a composition tick. In reduced
+    // motion the hide (and any associated cleanup) must finish synchronously.
+    public static void FadeOut(Window window, Action hide)
+    {
+        if (!Allowed)
+        {
+            CancelFade(window);
+            hide();
+            return;
+        }
+
+        var fade = Fade(0);
+        Track(window, hide);
+        fade.Completed += (_, _) => Finish(window, hide);
+        window.BeginAnimation(UIElement.OpacityProperty, fade);
+    }
+
+    public static void Handover(UIElement element, double opacity, double offset)
+    {
+        var slide = element.RenderTransform as TranslateTransform;
+        void Land()
+        {
+            element.BeginAnimation(UIElement.OpacityProperty, null);
+            element.Opacity = opacity;
+            if (slide is null) return;
+            slide.BeginAnimation(TranslateTransform.XProperty, null);
+            slide.X = offset;
+        }
+
+        if (!Allowed)
+        {
+            Cancel(element);
+            Land();
+            return;
+        }
+
+        Action finish = Land;
+        Track(element, finish);
+        var fade = Fade(opacity);
+        fade.Completed += (_, _) => Finish(element, finish);
+        element.BeginAnimation(UIElement.OpacityProperty, fade);
+        slide?.BeginAnimation(TranslateTransform.XProperty, Double(offset));
+    }
+
     private static readonly IEasingFunction Standard = new CubicEase { EasingMode = EasingMode.EaseOut };
     private static readonly IEasingFunction Feature = new QuinticEase { EasingMode = EasingMode.EaseOut };
 
@@ -35,7 +112,7 @@ internal static class Motion
     /// </summary>
     public static DoubleAnimation Double(double to, bool feature = false)
     {
-        var allowed = UiAnimation.Allowed();
+        var allowed = Allowed;
 
         return new DoubleAnimation
         {

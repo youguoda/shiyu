@@ -58,9 +58,6 @@ internal sealed partial class BarModule
         }
 
         _bar!.SummonForPaste();
-
-        // 试一试的清单只问用户会不会唤起窄条（§5.3）。
-        _shell!.NoteBarSummoned();
     }
 
     /// <summary>
@@ -100,18 +97,15 @@ internal sealed partial class BarModule
         _bar = new BarWindow(
             shell.Store, shell.Icons, shell.Writer, shell.Capture, shell.Settings,
             shell.FileIcons, shell.FileProbe);
+        _bar.FollowRecording(shell.Recording);
         _bar.GeometryChanged += OnBarGeometryChanged;
-
-        // 引导「试一试」的两个信号（票 25/§5.3）：呼出与粘贴都经壳中转，
-        // 窄条不知道引导，引导不知道窄条。
-        _bar.Pasted += shell.NoteBarPasted;
 
         // 深链进设置的数据页：条不知道设置的内部，只知道条目 Id。
         _bar.DataSettingsRequested += itemId => shell.OpenSettingsAt?.Invoke(itemId);
         _bar.DeadDragNotice += notice => shell.TellUser(notice);
 
         // 「复制图中文字」（评审 2026-10-16 F-07）：条只管要字，认与存都在 OcrModule。
-        _bar.OcrTextOf = id => shell.Ocr?.TextOfAsync(id) ?? Task.FromResult<string?>(null);
+        if (shell.Ocr is { } ocr) _bar.OcrTextOf = ocr.TextOfAsync;
 
         // 品牌钮打开管理窗（票 21 §6.1 第 1 行）：窄条管"拿回"，
         // 整理归管理窗。
@@ -162,8 +156,9 @@ internal sealed partial class BarModule
         // write entirely: every store update re-applies settings everywhere,
         // and exit has no use for that.
         var settings = shell.Settings;
-        if (settings.BarLeft == _bar.BarLeft
-            && settings.BarTop == _bar.BarTop
+        var (left, top) = _bar.SavedPosition();
+        if (settings.BarLeft == left
+            && settings.BarTop == top
             && settings.BarHeight == _bar.BarHeight
             && settings.BarWidth == _bar.BarWidth)
         {
@@ -172,8 +167,8 @@ internal sealed partial class BarModule
 
         shell.TryUpdateSettings(s => s with
         {
-            BarLeft = _bar.BarLeft,
-            BarTop = _bar.BarTop,
+            BarLeft = left,
+            BarTop = top,
             BarHeight = _bar.BarHeight,
             BarWidth = _bar.BarWidth,
         });

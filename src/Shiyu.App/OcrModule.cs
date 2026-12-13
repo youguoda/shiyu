@@ -5,6 +5,9 @@ using Shiyu.Windows;
 
 namespace Shiyu.App;
 
+/// <summary>空串是已识别但没有可复制的文字；读不到图片或缺语言包时单独说明原因。</summary>
+internal readonly record struct OcrRead(string? Text, string? Problem = null);
+
 /// <summary>
 /// 图里的字（评审 2026-10-16 F-07）：新记下的图在后台认字，记进库、进全文索引，复制过的截图搜其中的词也搜得到；
 /// 启动一分钟后，再把最近还没认过的图补上（一张一张来，每张之间歇一下，不和用户抢机器）。
@@ -12,7 +15,7 @@ namespace Shiyu.App;
 /// 认出来的字过一遍排除名单的内容规则——排除名单说"这种东西别存"，截图里的也一样。全在线程池上，界面线程不碰。
 /// 这台机器没有可用的识别语言就什么都不做。
 /// </summary>
-internal sealed class OcrModule
+internal sealed partial class OcrModule
 {
     /// <summary>启动后补认最近多少张：更早的图搜得少，留给用户需要时再说（「复制图中文字」会当场认）。</summary>
     private const int BackfillLimit = 200;
@@ -51,27 +54,43 @@ internal sealed class OcrModule
 
     /// <summary>
     /// 窄条「复制图中文字」：认过就用存下的；还没认（新图还在排队、或更早的图）就当场认一次，认完也记进库。
-    /// 认不了（没有识别语言、原图已按保留期清掉）为 null。
+    /// 查库、访问原图路径和解码都在后台，数据目录可能在慢盘上。
     /// </summary>
-    public async Task<string?> TextOfAsync(long id)
+    public Task<OcrRead> TextOfAsync(long id) => Task.Run(() => ReadAsync(id, ImageText.Available));
+
+    private async Task<OcrRead> ReadAsync(long id, bool available)
     {
         var shell = _shell!;
         if (shell.Store.Get(id) is not { Kind: EntryKind.Image } entry)
         {
-            return null;
+            return new(null, "这张图片已不在历史中");
         }
 
         if (entry.OcrText is { } known)
         {
-            return known;
+            return new(known);
         }
 
-        if (!ImageText.Available || entry.OriginalPath is not { } path || !File.Exists(path))
+        if (entry.OriginalPath is not { Length: > 0 } path)
         {
-            return null;
+            return new(null, "原图已清理，只剩缩略图，无法识别");
         }
 
-        return await Task.Run(() => RecognizeAndKeepAsync(id, File.ReadAllBytes(path)));
+        if (!available)
+        {
+            return new(null, "请先安装 Windows 文字识别语言包");
+        }
+
+        try
+        {
+            var bytes = await File.ReadAllBytesAsync(path);
+            return new(await RecognizeAndKeepAsync(id, bytes));
+        }
+        catch (Exception failure) when (failure is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // expected: retention or an external cleanup can remove the file after the database read.
+            return new(null, "找不到原图，无法识别");
+        }
     }
 
     private async Task WorkAsync(CancellationToken stop)

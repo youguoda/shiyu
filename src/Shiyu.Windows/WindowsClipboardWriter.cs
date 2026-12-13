@@ -1,15 +1,31 @@
-using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Shiyu.Core;
 
 namespace Shiyu.Windows;
 
+internal sealed record ClipboardWritePort(
+    Func<bool> Open, Action Close, Action<TimeSpan> Wait, Func<uint> Sequence, Func<bool> Empty,
+    Func<byte[], IntPtr> Allocate, Func<uint, IntPtr, bool> Publish, Action<IntPtr> Free);
+
 /// <summary>
 /// Puts text on the clipboard on Shiyu's behalf — re-copying an entry from the
 /// library, and later restoring what a capture borrowed.
 /// </summary>
-public sealed class WindowsClipboardWriter(MessageWindow window)
+public sealed class WindowsClipboardWriter : IHistoryClipboard
 {
+    private readonly ClipboardWritePort _port;
+
+    public WindowsClipboardWriter(MessageWindow window)
+        : this(new ClipboardWritePort(
+            () => NativeMethods.OpenClipboard(window.Handle), () => NativeMethods.CloseClipboard(),
+            Thread.Sleep, NativeMethods.GetClipboardSequenceNumber, NativeMethods.EmptyClipboard, AllocateBytes,
+            (format, handle) => NativeMethods.SetClipboardData(format, handle) != IntPtr.Zero,
+            handle => NativeMethods.GlobalFree(handle)))
+    {
+    }
+
+    internal WindowsClipboardWriter(ClipboardWritePort port) => _port = port;
+
     private const int OpenAttempts = 8;
     private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(15);
 
@@ -35,55 +51,57 @@ public sealed class WindowsClipboardWriter(MessageWindow window)
 
     private const uint CfDib = 8;
 
+    public uint SequenceNumber() => _port.Sequence();
+
     /// <summary>
     /// Returns whether the text made it onto the clipboard. Failure here is
     /// ordinary contention — another process holding the clipboard — and the
     /// caller is expected to tell the user rather than pretend it worked.
     /// </summary>
-    public bool SetText(string text)
+    public bool SetText(string text, uint? expectedSequence = null) => SetRich(text, null, null, expectedSequence);
+
+    // Compare after acquiring the clipboard, including after retries. A new
+    // copy while preparing the data or waiting for a lock always wins.
+    private bool WithClipboard(uint? expectedSequence, Func<bool> write)
     {
         for (var attempt = 0; attempt < OpenAttempts; attempt++)
         {
-            // Opening with our own window makes Shiyu the clipboard owner,
-            // which is exactly how the monitor recognises this write as its
-            // own and declines to record it.
-            if (!NativeMethods.OpenClipboard(window.Handle))
+            if (!_port.Open())
             {
-                Thread.Sleep(RetryDelay);
+                if (attempt + 1 < OpenAttempts) _port.Wait(RetryDelay);
                 continue;
             }
 
             try
             {
-                if (!NativeMethods.EmptyClipboard())
-                {
-                    return false;
-                }
-
-                var handle = AllocateUnicode(text);
-                if (handle == IntPtr.Zero)
-                {
-                    return false;
-                }
-
-                if (NativeMethods.SetClipboardData(NativeMethods.CfUnicodeText, handle) == IntPtr.Zero)
-                {
-                    // Ownership did not transfer, so the block is still ours to
-                    // account for; there is nothing useful left to do with it.
-                    throw new InvalidOperationException(
-                        "Could not place text on the clipboard.",
-                        new Win32Exception(Marshal.GetLastWin32Error()));
-                }
-
-                return true;
+                if (expectedSequence is { } expected && (expected == 0 || _port.Sequence() != expected)) return false;
+                return write();
             }
             finally
             {
-                NativeMethods.CloseClipboard();
+                _port.Close();
             }
         }
-
         return false;
+    }
+
+    // A failed placement does not transfer ownership to Windows. Release the
+    // allocation in that case, including when clearing the old payload fails.
+    private bool Place(uint format, byte[] data, bool replace = false)
+    {
+        if (format == 0) return false;
+        var handle = _port.Allocate(data);
+        if (handle == IntPtr.Zero) return false;
+        var transferred = false;
+        try
+        {
+            transferred = (!replace || _port.Empty()) && _port.Publish(format, handle);
+            return transferred;
+        }
+        finally
+        {
+            if (!transferred) _port.Free(handle);
+        }
     }
 
     /// <summary>
@@ -94,59 +112,15 @@ public sealed class WindowsClipboardWriter(MessageWindow window)
     /// copy of the key.
     /// </summary>
     public bool SetSecret(string text)
-    {
-        for (var attempt = 0; attempt < OpenAttempts; attempt++)
+        => WithClipboard(null, () =>
         {
-            if (!NativeMethods.OpenClipboard(window.Handle))
-            {
-                Thread.Sleep(RetryDelay);
-                continue;
-            }
-
-            try
-            {
-                if (!NativeMethods.EmptyClipboard())
-                {
-                    return false;
-                }
-
-                var handle = AllocateUnicode(text);
-                if (handle == IntPtr.Zero
-                    || NativeMethods.SetClipboardData(NativeMethods.CfUnicodeText, handle) == IntPtr.Zero)
-                {
-                    return false;
-                }
-
-                // The markers are best effort: the key is already on the
-                // clipboard, and a marker that fails to land must not turn
-                // the copy into a failure the user cannot act on.
-                SetMarker(ExcludeFromMonitorsFormat, []);
-                SetMarker(HistoryFormat, BitConverter.GetBytes(0));
-                SetMarker(CloudFormat, BitConverter.GetBytes(0));
-                return true;
-            }
-            finally
-            {
-                NativeMethods.CloseClipboard();
-            }
-        }
-
-        return false;
-    }
-
-    private static void SetMarker(uint format, byte[] data)
-    {
-        if (format == 0)
-        {
-            return;
-        }
-
-        var handle = AllocateBytes(data.Length == 0 ? [0] : data);
-        if (handle != IntPtr.Zero)
-        {
-            NativeMethods.SetClipboardData(format, handle);
-        }
-    }
+            if (!Place(NativeMethods.CfUnicodeText, Unicode(text), replace: true)) return false;
+            // Markers are best effort and must be placed before closing.
+            Place(ExcludeFromMonitorsFormat, [0]);
+            Place(HistoryFormat, BitConverter.GetBytes(0));
+            Place(CloudFormat, BitConverter.GetBytes(0));
+            return true;
+        });
 
     /// <summary>
     /// Writes a rich entry back: the plain text always, the HTML and RTF forms
@@ -155,68 +129,18 @@ public sealed class WindowsClipboardWriter(MessageWindow window)
     /// blank, and a plain editor reading only the HTML format would otherwise
     /// find nothing it understands.
     /// </summary>
-    public bool SetRich(string text, string? html, string? rtf)
-    {
-        for (var attempt = 0; attempt < OpenAttempts; attempt++)
+    public bool SetRich(string text, string? html, string? rtf, uint? expectedSequence = null)
+        => WithClipboard(expectedSequence, () =>
         {
-            if (!NativeMethods.OpenClipboard(window.Handle))
-            {
-                Thread.Sleep(RetryDelay);
-                continue;
-            }
-
-            try
-            {
-                if (!NativeMethods.EmptyClipboard())
-                {
-                    return false;
-                }
-
-                var placed = false;
-
-                // All formats in one open: the clipboard raises a single
-                // change notification, and the monitor's owner check plus the
-                // text fingerprint together keep the write from being recorded.
-                var textHandle = AllocateUnicode(text);
-                if (textHandle != IntPtr.Zero
-                    && NativeMethods.SetClipboardData(NativeMethods.CfUnicodeText, textHandle) != IntPtr.Zero)
-                {
-                    placed = true;
-                }
-
-                if (html is { Length: > 0 })
-                {
-                    Place(HtmlFormat, System.Text.Encoding.UTF8.GetBytes(
-                        ClipboardHtml.WrapFragment(html) + '\0'));
-                }
-
-                if (rtf is { Length: > 0 })
-                {
-                    Place(RtfFormat, System.Text.Encoding.UTF8.GetBytes(rtf + '\0'));
-                }
-
-                return placed;
-            }
-            finally
-            {
-                NativeMethods.CloseClipboard();
-            }
-        }
-
-        return false;
-
-        void Place(uint format, byte[] bytes)
-        {
-            var handle = AllocateBytes(bytes);
-            if (handle != IntPtr.Zero)
-            {
-                // Ownership rules as for text: a failure to place is tolerated
-                // rather than throwing, because the plain fallback carries the
-                // paste on its own.
-                NativeMethods.SetClipboardData(format, handle);
-            }
-        }
-    }
+            if (!Place(NativeMethods.CfUnicodeText, Unicode(text), replace: true)) return false;
+            // Nonessential formats share the open. If one is refused,
+            // the Unicode text is still available.
+            if (html is { Length: > 0 })
+                Place(HtmlFormat, System.Text.Encoding.UTF8.GetBytes(ClipboardHtml.WrapFragment(html) + '\0'));
+            if (rtf is { Length: > 0 })
+                Place(RtfFormat, System.Text.Encoding.UTF8.GetBytes(rtf + '\0'));
+            return true;
+        });
 
     /// <summary>
     /// Writes an image back as both the "PNG" registered format and CF_DIB:
@@ -224,7 +148,7 @@ public sealed class WindowsClipboardWriter(MessageWindow window)
     /// DIB. The bytes are decoded and packed before the clipboard is opened —
     /// the expensive half never runs under the open.
     /// </summary>
-    public bool SetImage(byte[] png)
+    public bool SetImage(byte[] png, uint? expectedSequence = null)
     {
         byte[] dib;
         try
@@ -243,137 +167,40 @@ public sealed class WindowsClipboardWriter(MessageWindow window)
             return false;
         }
 
-        for (var attempt = 0; attempt < OpenAttempts; attempt++)
+        return WithClipboard(expectedSequence, () =>
         {
-            if (!NativeMethods.OpenClipboard(window.Handle))
-            {
-                Thread.Sleep(RetryDelay);
-                continue;
-            }
-
-            try
-            {
-                if (!NativeMethods.EmptyClipboard())
-                {
-                    return false;
-                }
-
-                var placed = false;
-
-                // PNG first (exact bytes, alpha intact), DIB as the universal
-                // fallback — the same pair applications publish when a user
-                // copies an image, and the same order the reader takes them.
-                Place(PngFormat, png);
-                Place(CfDib, dib);
-                if (NativeMethods.GetClipboardData(PngFormat) != IntPtr.Zero)
-                {
-                    placed = true;
-                }
-
-                return placed;
-            }
-            finally
-            {
-                NativeMethods.CloseClipboard();
-            }
-        }
-
-        return false;
-
-        void Place(uint format, byte[] bytes)
-        {
-            var handle = AllocateBytes(bytes);
-            if (handle != IntPtr.Zero)
-            {
-                // Ownership rules as for text: a failure to place is tolerated
-                // — the other format carries the paste on its own.
-                NativeMethods.SetClipboardData(format, handle);
-            }
-        }
+            // Always offer both formats. Either one is a valid image.
+            var pngPlaced = Place(PngFormat, png, replace: true);
+            var dibPlaced = Place(CfDib, dib, replace: !pngPlaced);
+            return pngPlaced || dibPlaced;
+        });
     }
 
     /// <summary>
     /// Writes a file list back as CF_HDROP, so a paste into Explorer produces
     /// the files themselves.
     /// </summary>
-    public bool SetFiles(IReadOnlyList<string> paths)
+    public bool SetFiles(IReadOnlyList<string> paths, uint? expectedSequence = null)
     {
         if (paths.Count == 0)
         {
             return false;
         }
 
-        for (var attempt = 0; attempt < OpenAttempts; attempt++)
-        {
-            if (!NativeMethods.OpenClipboard(window.Handle))
-            {
-                Thread.Sleep(RetryDelay);
-                continue;
-            }
-
-            try
-            {
-                if (!NativeMethods.EmptyClipboard())
-                {
-                    return false;
-                }
-
-                // DROPFILES: a 20-byte header whose offset field points past
-                // itself, followed by a wide double-null-terminated list.
-                var list = new System.Text.StringBuilder();
-                foreach (var path in paths)
-                {
-                    list.Append(path).Append('\0');
-                }
-
-                list.Append('\0');
-                var content = System.Text.Encoding.Unicode.GetBytes(list.ToString());
-
-                var bytes = new byte[20 + content.Length];
-                BitConverter.GetBytes(20).CopyTo(bytes, 0);
-                BitConverter.GetBytes(1).CopyTo(bytes, 16); // fWide
-
-                content.CopyTo(bytes, 20);
-
-                var handle = AllocateBytes(bytes);
-                return handle != IntPtr.Zero
-                    && NativeMethods.SetClipboardData(NativeMethods.CfHdrop, handle) != IntPtr.Zero;
-            }
-            finally
-            {
-                NativeMethods.CloseClipboard();
-            }
-        }
-
-        return false;
+        // DROPFILES: 20-byte header and a wide double-null-terminated list.
+        var content = Unicode(string.Join('\0', paths) + '\0');
+        var bytes = new byte[20 + content.Length];
+        BitConverter.GetBytes(20).CopyTo(bytes, 0);
+        BitConverter.GetBytes(1).CopyTo(bytes, 16); // fWide
+        content.CopyTo(bytes, 20);
+        return WithClipboard(expectedSequence, () => Place(NativeMethods.CfHdrop, bytes, replace: true));
     }
 
     /// <summary>Leaves the clipboard empty, as opposed to holding an empty string.</summary>
-    public bool Clear()
-    {
-        for (var attempt = 0; attempt < OpenAttempts; attempt++)
-        {
-            if (!NativeMethods.OpenClipboard(window.Handle))
-            {
-                Thread.Sleep(RetryDelay);
-                continue;
-            }
+    public bool Clear(uint? expectedSequence = null)
+        => WithClipboard(expectedSequence, _port.Empty);
 
-            try
-            {
-                return NativeMethods.EmptyClipboard();
-            }
-            finally
-            {
-                NativeMethods.CloseClipboard();
-            }
-        }
-
-        return false;
-    }
-
-    private static IntPtr AllocateUnicode(string text)
-        => AllocateBytes(System.Text.Encoding.Unicode.GetBytes(text + '\0'));
+    private static byte[] Unicode(string text) => System.Text.Encoding.Unicode.GetBytes(text + '\0');
 
     private static IntPtr AllocateBytes(byte[] bytes)
     {
@@ -388,6 +215,7 @@ public sealed class WindowsClipboardWriter(MessageWindow window)
         var pointer = NativeMethods.GlobalLock(handle);
         if (pointer == IntPtr.Zero)
         {
+            NativeMethods.GlobalFree(handle);
             return IntPtr.Zero;
         }
 

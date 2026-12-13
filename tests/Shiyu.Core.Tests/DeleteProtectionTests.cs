@@ -45,6 +45,20 @@ public class DeleteProtectionTests
     }
 
     [Fact]
+    public void A_bar_delete_checks_protection_at_write_time_even_if_the_row_looked_unprotected()
+    {
+        using var bench = new Bench();
+        var stale = bench.Store.Get(bench.Plain)!;
+        bench.Store.SetFavorite(stale.Id, true);
+
+        Assert.False(bench.Store.Delete(stale.Id, keepFavorites: true, keepPinned: false));
+        Assert.False(bench.Store.Delete(bench.Pinned, keepFavorites: false, keepPinned: true));
+        Assert.Equal(3, bench.Store.Count());
+        Assert.True(bench.Store.Delete(stale.Id, keepFavorites: false, keepPinned: true));
+        Assert.Equal(2, bench.Store.Count());
+    }
+
+    [Fact]
     public void A_range_delete_sparves_favourites_and_pins_under_protection()
     {
         using var bench = new Bench();

@@ -69,29 +69,14 @@ internal sealed class HandoverText : TextBlock
         RenderTransform = new TranslateTransform();
     }
 
-    public void Yield()
-    {
-        BeginAnimation(OpacityProperty, Motion.Fade(0));
+    public void Yield() => Motion.Handover(this, 0, -8);
 
-        if (RenderTransform is TranslateTransform slide)
-        {
-            slide.BeginAnimation(TranslateTransform.XProperty, Motion.Double(-8));
-        }
-    }
-
-    public void Return()
-    {
-        BeginAnimation(OpacityProperty, Motion.Fade(1));
-
-        if (RenderTransform is TranslateTransform slide)
-        {
-            slide.BeginAnimation(TranslateTransform.XProperty, Motion.Double(0));
-        }
-    }
+    public void Return() => Motion.Handover(this, 1, 0);
 
     /// <summary>Snaps back to the resting state, recycling-safe.</summary>
     public void Reset()
     {
+        Motion.Cancel(this);
         BeginAnimation(OpacityProperty, null);
         Opacity = 1;
 
@@ -110,10 +95,18 @@ internal sealed class HandoverText : TextBlock
 /// </summary>
 internal sealed class RowKeyBadge : Border
 {
-    public RowKeyBadge()
+    // Collapsed badges are never measured. Keep the row unbound until Ctrl
+    // actually exposes the number; a recycled badge follows its DataContext.
+    protected override Size MeasureOverride(Size constraint)
+    {
+        if (Child is null) CreateLabel();
+        return base.MeasureOverride(constraint);
+    }
+
+    private void CreateLabel()
     {
         SetResourceReference(CornerRadiusProperty, "Radius.Thumb");
-        SetResourceReference(BackgroundProperty, "Brush.Accent");
+        SetResourceReference(BackgroundProperty, "Brush.AccentFill");
 
         var label = new TextBlock
         {
@@ -123,7 +116,7 @@ internal sealed class RowKeyBadge : Border
         // 键帽数字走 Type.KeyCap（12，票 19 字阶 v2 的键帽专用档）。
         label.SetResourceReference(TextBlock.FontSizeProperty, "Type.KeyCap");
         label.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextOnAccent");
-        label.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding("RowKeyText"));
+        label.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(BarCard.RowKeyText)));
         Child = label;
     }
 }
@@ -133,7 +126,7 @@ internal sealed class RowKeyBadge : Border
 /// exactly the moment recycling hands this container to another row — the
 /// issue 02 spike's finding about animation state following containers.
 /// </summary>
-internal sealed class BarCardContainer : ListBoxItem
+internal sealed partial class BarCardContainer : ListBoxItem
 {
     private BarCard? _subscribed;
 
@@ -151,16 +144,24 @@ internal sealed class BarCardContainer : ListBoxItem
         Loaded += (_, _) => PrepareTray();
     }
 
+    internal void DetachCard()
+    {
+        if (_subscribed is null) return;
+        _subscribed.PropertyChanged -= OnCardChanged;
+        _subscribed = null;
+        Tree.FindDescendant<ActionTray>(this)?.DetachCard();
+    }
+
     public void PrepareTray()
     {
-        var tray = Tree.FindDescendant<ActionTray>(this);
-        var handover = Tree.FindDescendant<HandoverText>(this);
-        var badge = Tree.FindDescendant<RowKeyBadge>(this);
-
-        if (DataContext is not BarCard card || tray is null)
+        if (DataContext is not BarCard card)
         {
+            DetachCard();
             return;
         }
+
+        var tray = Tree.FindDescendant<ActionTray>(this);
+        if (tray is null) return;
 
         if (!ReferenceEquals(card, _subscribed))
         {
@@ -185,14 +186,14 @@ internal sealed class BarCardContainer : ListBoxItem
             tray.MoreRequested += host.OpenTrayMore;
 
             // A row realized while Ctrl is held must arrive with its badge.
-            host.ApplyKeyHintsTo(badge, tray);
+            host.ApplyKeyHintsTo(card, Tree.FindDescendant<RowKeyBadge>(this), tray);
 
             // 上屏的图片卡换上按屏幕像素解码的原图（用户实录 2026-10-14：图片模糊）。
             host.RequestSharpImage(card);
         }
 
         tray.Reset();
-        handover?.Reset();
+        Tree.FindDescendant<HandoverText>(this)?.Reset();
 
         // Reconfigured while the pointer never left (favouriting flips delete
         // protection): the tray reopens rather than snapping shut under the
@@ -204,16 +205,43 @@ internal sealed class BarCardContainer : ListBoxItem
     }
 
     /// <summary>
-    /// Favouriting toggles delete protection, and the tray's actions are
-    /// chosen when the row was built — without this, a card starred a second
-    /// ago keeps showing the delete button the promise says is gone.
+    /// The lock and the delete slot must change together. Favourite changes
+    /// also raise this notification when protection is off (the star changes).
     /// </summary>
     private void OnCardChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(BarCard.Favorite))
+        if (e.PropertyName == nameof(BarCard.ProtectionVisibility))
         {
             PrepareTray();
         }
+        else if (e.PropertyName == nameof(BarCard.RowKeyText) && Window.GetWindow(this) is BarWindow host)
+        {
+            host.ApplyKeyHintsTo(_subscribed, Tree.FindDescendant<RowKeyBadge>(this), null);
+        }
+    }
+}
+
+/// <summary>
+/// Reserve at least half of the card area for normal history. The constraint
+/// already excludes the header, group chips, notices, footer and fallback rim.
+/// Short pin lists keep their natural height without a resize feedback loop.
+/// </summary>
+internal sealed class PinnedSection : Border
+{
+    public static readonly DependencyProperty ShareSpaceProperty = DependencyProperty.Register(
+        nameof(ShareSpace), typeof(bool), typeof(PinnedSection),
+        new FrameworkPropertyMetadata(false, FrameworkPropertyMetadataOptions.AffectsMeasure));
+
+    public bool ShareSpace
+    {
+        get => (bool)GetValue(ShareSpaceProperty);
+        set => SetValue(ShareSpaceProperty, value);
+    }
+
+    protected override Size MeasureOverride(Size constraint)
+    {
+        if (ShareSpace) constraint.Height *= 0.5;
+        return base.MeasureOverride(constraint);
     }
 }
 
@@ -236,7 +264,7 @@ internal sealed class BarCardsList : ListBox
     {
         if (element is BarCardContainer card)
         {
-            card.PrepareTray();
+            card.DetachCard();
         }
 
         base.ClearContainerForItemOverride(element, item);

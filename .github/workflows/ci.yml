@@ -29,6 +29,9 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          # verify-library 从固定的 v0.18.5 提交构建旧 Core，不下载旧版安装包。
+          fetch-depth: 0
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -40,15 +43,67 @@ jobs:
       - name: 构建（Release）
         run: dotnet build Shiyu.sln -c Release --no-restore
 
-      - name: Core 单测
+      - name: Core 单测与源码行覆盖
         id: test
-        run: dotnet test tests/Shiyu.Core.Tests/Shiyu.Core.Tests.csproj -c Release --no-build --logger "trx;LogFileName=core-tests.trx" --results-directory TestResults
+        run: >-
+          dotnet test tests/Shiyu.Core.Tests/Shiyu.Core.Tests.csproj -c Release --no-build
+          --settings tests/coverlet.runsettings --collect:"XPlat Code Coverage"
+          --logger "trx;LogFileName=core-tests.trx" --results-directory TestResults/Core
 
       # 测试矩阵 G-01：平台层测试只用不显示的窗口、从不注册真热键，构建机上能跑。
       - name: 平台层单测
         id: windows-test
         if: success() || steps.test.outcome == 'failure'
         run: dotnet test tests/Shiyu.Windows.Tests/Shiyu.Windows.Tests.csproj -c Release --no-build --logger "trx;LogFileName=windows-tests.trx" --results-directory TestResults
+
+      - name: App 组件测试（不启动桌面）
+        id: app-test
+        if: success() || steps.test.outcome == 'failure' || steps.windows-test.outcome == 'failure'
+        run: >-
+          dotnet test tests/Shiyu.App.Tests -c Release --no-build
+          --settings tests/app.runsettings --collect:"XPlat Code Coverage"
+          --logger "trx;LogFileName=app-tests.trx" --results-directory TestResults/App
+
+      - name: 覆盖率门禁自身的失败与边界回归
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/checks/test-coverage-gate.ps1
+
+      - name: Core 总行覆盖至少 90%，每个文件至少 60%
+        id: coverage
+        run: >-
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+          -File tools/checks/coverage-gate.ps1 -Results TestResults/Core
+          -MinLine 90 -MinFile 60 -Summary TestResults/Core/coverage-summary.json
+
+      - name: SettingsBindings.cs 行覆盖 100%（仅该文件）
+        run: >-
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+          -File tools/checks/coverage-gate.ps1 -AppBindings -Results TestResults/App
+          -Summary TestResults/App/bindings-summary.json
+
+      - name: 保留 App 组件覆盖报告和设置绑定统计
+        if: always() && steps.app-test.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-coverage
+          path: |
+            TestResults/App/**/coverage.cobertura.xml
+            TestResults/App/bindings-summary.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 保留每次 Core 覆盖报告及逐文件统计
+        if: always() && steps.test.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-coverage
+          path: |
+            TestResults/Core/**/coverage.cobertura.xml
+            TestResults/Core/coverage-summary.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 与 v0.18.5 双向验证历史库、设置和加密备份
+        run: dotnet run --file tools/checks/verify-library.cs
 
       # O-41：Release 程序集里不许有任何 SHIYU_ 字面量——调试开关的名字都不能留。
       - name: Release 产物不带调试开关
@@ -61,8 +116,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit 1 }
           }
 
-      # 探针钩子（Probe* 成员）只许住在 #if DEBUG 的 *Probes.cs 里，Release 程序集里一个都不许有。
-      - name: Release 产物不带探针钩子
+      - name: 探针隔离门禁自身的跨程序集与缺文件回归
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/checks/test-release-probes.ps1
+
+      # 各程序集只允许自己正式使用的 Probe* 名称。
+      - name: App、Windows 与 Core 发布产物不带探针钩子
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/checks/no-release-probes.ps1
 
       # O-24：catch (Exception) 块必须接日志或声明 expected——静默即失败。
@@ -79,14 +137,37 @@ jobs:
       - name: 调试探针编译
         run: dotnet build src/Shiyu.App/Shiyu.App.csproj -c Debug --no-restore
 
+      - name: Debug 组件及模拟响应取消（离线）
+        id: app-debug-test
+        run: dotnet test tests/Shiyu.App.Tests -c Debug --no-restore --logger "trx;LogFileName=app-debug-tests.trx" --results-directory TestResults/AppDebug
+
       - name: 通过当前框架的 Debug 程序集生成合成测试库
         run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/seed.ps1 -DataDir "${{ runner.temp }}\shiyu-ci-seed"
 
       - name: 探针汇总和退出码（无桌面）
         run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-run-all.ps1
 
+      # Only the offline checker and synthetic evidence. Never sign a manual path in CI.
+      - name: v7 候选记录、实机矩阵与连续版本判定（仅合成数据）
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/checks/test-manual-acceptance.ps1
+
+      - name: 免费翻译响应完整性和退出码（仅合成响应，不请求外部服务）
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-free-response.ps1
+
+      - name: 大库清理和资源采样的判定规则（合成日志，无桌面）
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-performance.ps1
+
+      - name: 长稳验收时序、资源、日志和 24 小时预算（合成数据，无桌面）
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-resources.ps1
+
+      - name: 托盘、窄条与取词分段计时（无桌面）
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-latency.ps1
+
+      - name: 性能趋势、缺样与预算判定（无桌面）
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/benchmarks/test-trend.ps1
+
       - name: 单测失败时上传结果
-        if: failure() && (steps.test.outcome == 'failure' || steps.windows-test.outcome == 'failure')
+        if: failure() && (steps.test.outcome == 'failure' || steps.windows-test.outcome == 'failure' || steps.app-test.outcome == 'failure' || steps.app-debug-test.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: test-results

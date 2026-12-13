@@ -18,6 +18,11 @@ public sealed record ReversePlacement(int X, int Edge, bool Above)
         top = Math.Clamp(top, workArea.Top, Math.Max(workArea.Top, workArea.Bottom - height));
         return new ScreenPoint(X, top);
     }
+
+    /// <summary>Late layout/DPI changes can also change the physical width.
+    /// Clamp the displayed X without replacing the user's original anchor.</summary>
+    public ScreenPoint PositionFor(int width, int height, ScreenRect workArea)
+        => PositionFor(height, workArea) with { X = Math.Clamp(X, workArea.Left, Math.Max(workArea.Left, workArea.Right - width)) };
 }
 
 public static class ReverseInputPlacement
@@ -25,8 +30,19 @@ public static class ReverseInputPlacement
     /// <summary>整窗高度的下限（DIP）。</summary>
     public const int MinHeightDip = 80;
 
-    /// <summary>整窗高度的上限（DIP）：输入框 52→180、输出再往下长，再高就该滚动了。</summary>
+    /// <summary>整窗高度的上限（DIP），再高时输入与结果分别滚动。</summary>
     public const int MaxHeightDip = 800;
+
+    /// <summary>Keep the saved preference, but never let an old, very short
+    /// cap hide the command strip or the only line of translated text.</summary>
+    public static (double Window, double Input) ComposeHeights(
+        double preferred, double workHeight, double chromeHeight, bool hasOutput)
+    {
+        const double outputReserve = 8 + 60 + 4 + 32; // gap, readable viewport, gap, actions
+        var reserved = chromeHeight + (hasOutput ? outputReserve : 0);
+        var height = ClampHeightDip(Math.Max(preferred, reserved + 52), workHeight);
+        return (height, Math.Clamp(height - reserved, 44, 160));
+    }
 
     /// <summary>
     /// 第一次摆放。<paramref name="anchor"/> 是插入符的左下角（取不到插入符时是鼠标）；

@@ -54,9 +54,28 @@
 
 ### 0.4 交互回归（2026-12-12 起）
 
+- `ui-layout`：用真实的控件几何与裁切边界核对窄条、预览、翻译、反向输入、历史与设置。明暗主题和五档字号分开断言，正文与紧凑正文采用独立预期值。额外检查小窗危险确认与焦点、长模板与长词、缩小后的输出视口、写盘失败时的真实值、工具栏按键不误贴或误删，以及已撤销请求不交付。模拟降级外壳，不改系统 DPI、动效或高对比度。
+- `monitors`：在已配置的桌面上用固定锚点检查工作区左上、右下及往返。窗口像素边界不得越出工作区；小屏暂时限宽高不改保存偏好，回到原屏能恢复。检查细条重建、模拟上邻屏、文字草稿、滚轮和图片一比一恢复。无第二屏、无混合 DPI 均分别跳过对应验收，不把模拟结果算作设备实测。
+- `accessibility`：模拟两组反色系统配色、同主题替换高亮色和动效开关；核对文字选区、草稿、开关、按钮和浮层的实际属性，打断滑动、淡出、卡片交接和备份等待动画。通过 WPF AutomationPeer 与真实命令按钮，核对钉住、单选、两种混选顺序、全选标记与取消、空选择、警告更新与撤销。真实讲述人、系统切换及桌面合成另验。
+- `practice`：首启练习只把当前示例送到本窗口，检查数字、组字、错选、按键、鼠标与空结果；主动确认前不写翻译设置，服务变动不覆盖，锁文件失败后可重试。由设置实际打开重看，对照前后配置文件和历史数量。旧版按「下一步」或卡片选择即提交的测试已弃用，改以真实保存、返回、Esc、跳过和重看路径为准。首用 4/5 人在 60 秒内独立找回是另一项验收。
+- `settings-more`：检查窄窗搜索入口、变宽变窄、选到最后一行仍可见、组字与 Esc、按钮可访问名称、按任务词定位折叠项、父开关关闭时只提示前提，不替用户改值。`SettingsSearchTests` 对所有设置名和固定任务词检验排序。
+- `Shiyu.App.Tests` 直接引用界面程序集，核对 63 个设置项的读写归属、语言、增量更新、提示次数、启动与隔离决策。`SettingsBindings.cs` 单文件行覆盖门禁见 [L3 复现命令](testing/test-plan.md)。`settings-more` 另在实际打开的设置页写入外部变更，核对排除草稿、动作顺序、写入失败和迟到事件。此处不运行真实卸载、不改系统自启。
+- `StaHost` 在独立 STA 线程测 WPF 实际控件和模板，不显示窗口。`MarkdownBoxTests`、`MarkdownStreamTests` 核对显示、选区、增量重排与整段原文；`ControlLayoutTests`、`BarCardLayoutTests` 核对菜单滚动、设置说明和单位、提示条及正文限高。`settings-more` 另测数值草稿在外部更新、写入失败和失焦重试时的行为。
+- `recording`：定时或手动暂停、到期恢复、不同窗口和徽标联动，核对已有筛选、选中和历史可取用。`RecordingPauseTests`、`ClipboardReadQueueTests` 用替身验证暂停时的通知与重读、到期边界、时区与唤醒消息。不得将模拟广播当作真实休眠与系统剪贴板竞争通过。
+- `ClipboardMonitorTests`：在 Windows 消息处理入口注入模拟剪贴板与定时器。每条消息最多尝试打开一次；模拟占用 700 ms 时切前台不换来源，新通知、变更序号或所属窗口、暂停和退出都能挡住过期读取。排除标记先于正文，关闭后才交付。内存 SQLite 核对来源排除与徽标，另以临时原图目录核对 100 次文字、图片、文件轮换的顺序。系统实测按 v7 X1 另记。
+- `location`：当前目录、待重启目录、未应用修改三者分别核对。确认前不写入，取消、改选或目标无效保留原配置；占用设置文件后可重试，切换前可撤回。进程内重载设置、替换目录并驱动恢复窗口，确认退出不换库、原库和接回的目标库分别找得到正确记录。并行启动时验证开库不在 UI 线程、主题仍在 UI 线程；主题失败时关闭已打开的库，开库失败保留原始异常。`LibraryFileIdTests` 核对 Windows 文件与目录标识；`DataLocationTests`、`LibraryStartupTests` 核对旧库、替换、文件占用、缺表及新建失败。`UserDataRemovalTests` 只在临时目录检查待切换库与身份不符时的清理边界。
+- `ListPreviewTests`：对照旧的按行折叠规则验证窄条 500、历史与翻译记录 300 的显示上限。截断不得拆开 UTF-16 代理对，正文里的连续空格不合并，只有尾部空白不追加省略号。`bar-newest` 用同一长表格构建两种行，全文不变且合计托管分配小于 64 KiB；此值不是进程工作集或整页内存。
+- `BackupTests` 和 `LibraryStartupTests`：用 SQLite `max_page_count` 限制临时库，核对建库、追加、合并和覆盖的 `SQLITE_FULL`，检查事务、原件、变更通知与重试。加密导出在写入头部后注入满盘异常，要求上次备份逐字节不变、旧口令仍可导入。模拟原图动作被同名文件阻挡，再次合并只补图。物理卷写满、外置盘拔插和断电仍需在专用环境验证。
+- `SettingsIntegrityTests`：区别旧字段省略、允许的空值和无效数据。校验启动重试间隙文件暂缺、损坏的 UTF-8、重复字段、错误类型、排除项和库身份不完整。`location` 以独立 Debug 进程确认拒绝时目录仅保留原文件；正式提示窗口按 v7 X7 手验。
+- 覆盖导入遇到设置损坏或同名文档重复，`BackupTests` 要求库、原图和变更通知不动，合并仍可用。提交后写设置失败另由 `backup-nonempty` 验证「保留当前设置」「仅重试设置」和同步异常：已入库的历史不二次覆盖，设置重试不得清除原图缺失提示。
 - `interactions`：数字键按意图分流，不发送粘贴键；查询防抖与方向键、组字与 Esc、钉住与退出、撤销与后续反馈；同一隔离库的窄条和历史窗口用 ID 对比筛选交集、改名、隐藏、空组和删除。
 - `panel-templates`、`overlay-pin`：模拟前台归属、取消、迟到响应、后台 Esc 和反向输入编辑交接。真实 IME 和外部应用焦点仍需人工复核。
 - `result-editor`、`preview-workbench`、`preview-multipin`：选区范围、返回再问、草稿关闭保护、钉住上限、操作按钮真实可见性。用假模型与合成数据，不能作为线上响应时间证据。
+- `editor-flow`：跨窗口点击复制和编辑入口，核对每次解释送出的字符串。验证逐句回整段、历史正文与 AI 合并来源、反向回读、预览草稿、Markdown 尾部重排、空刷新后的失效选区、文本与行拖动的起点。仅用本进程端口，不代表跨应用真实拖放或朗读听感。
+- `expressions`：只有主动保存的原文与译文可复用；窗口联测窄条贴译文、复制原文、编辑和撤销关闭、本地查找、查找不触发翻译或贴回、窄窗及返回草稿。`ExpressionBookTests`、`BackupTests` 和 `ExportTests` 另验词界、排除变化、清理保护、迁移、合并和损坏数据。另做 5 人隔日找回，自动回归不计入 4/5 的门槛。
+- `UpgradeFixtureTests`：使用[历史写入器生成的样本](../tests/Shiyu.Core.Tests/Fixtures/Upgrades/README.md)分别打开第 1–17 版库，检查版本、内容、外键、索引触发器、插入删除、OCR 和二次启动；覆盖 23 个正式版本的设置加载、保存和重载。新迁移和新可写设置字段要补充样本。普通测试不需要旧版本源码。
+- 从仓库根目录运行 `dotnet run --file tools/checks/verify-library.cs`。CI 与发布工作流在单测后执行，需本地有 v0.18.5 的 `2032689` Git 对象、.NET 10 SDK 和已缓存依赖。分别加载旧版与当前 Core，用临时数据库核对旧版建库、切换确认前后库内容、成功打开后提交设置、新版显式配对、加密备份双向导入、旧版再写后重新升级。目录标识用替身，旧版仅识别普通条目；这不是安装器、下载或文件替换回滚测试。
+- `library-ai`：多选面板与窄窗菜单在确认前均零请求，确认后只发送界面所示范围。旧按钮、删除、换模型、改语向及规则不能沿用旧确认。重试只选失败项，跨过第一页后也要能找回。断流保留可读部分，不当作完成。`TranslationHistoryTests` 另验缺终态、服务端错误、截断、过滤、撤销配置和来源备注；`StreamingTimeoutTests` 分开验证持续慢流与结束标记。
 - `test-run-all.ps1`：不启动应用，验证真实子进程退出码和报告。发布前仍需隔离环境做安装、升级、备份恢复演练。
 
 ---
@@ -276,16 +295,21 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/probes/run-all.ps1
   `flow:dictionary-offline-fast`（实测首查 5.8ms、热查 0.4ms）、例句卡齐全
   `flow:dictionary-card-example`、屈折变化卡 `flow:dictionary-card-inflection`、
   星标进生词本 `flow:vocabulary-star`。
-- **probe-panel-speech**——朗读 2 检查：WinRT 自带音色 `flow:speech-winrt-voice`、
-  朗读中按钮变停止 `flow:speech-button-stop`（静音合成，不出声）。
+- **probe-panel-speech**——英文整段、中文选区分别检查本机 WinRT 音色和朗读按钮的开始／结束状态。
+  使用静音合成。缺少目标语 WinRT 音色时，回退到 SAPI 不算 WinRT 通过。
 - **probe-ocr**——离线 OCR 2 检查：认出指定短语 `flow:ocr-reads-the-image`
   （实测首查 59ms）、识别期间 UI 线程针 ≤150ms `flow:ocr-keeps-ui-responsive`
   （实测最长 0.9ms）。
-- **probe-stream-jank**——LLM 流式不卡 UI 3 检查：整段渲染完整
+- **probe-model-speed**——自备模型测速，真实设置窗口配内存 HTTP 响应。确认前不请求，每次仅一条固定样例；
+  核对首段进入可见 WPF 帧、用量、复测与首测分组，以及停止、切页、切模型和关窗后无迟到回填。
+  免费引擎状态行另验本地到期刷新、切页停表、返回重读和关闭后的排队通知；不触发网络重试。
+  `ModelSpeedTestTests` 另用分片流和独立时钟核对首包、可读正文、绘制和结束时间。
+  线上实测须经用户确认，不能把离线测试数值当作服务商延迟。
+- **probe-stream-jank**——LLM 流式不卡 UI 4 检查：整段和逐句渲染完整
   `flow:stream-renders-everything`、输入针预算 `perf:stream-input-latency`
-  （max≤150 / p95≤50）、最长单次操作 ≤150ms `perf:stream-longest-ui-work`。
-- **probe-markdown**——Markdown 渲染 3 检查：光标位、不吞选区、
-  `flow:markdown-*` 三项。
+  （每轮至少 100 针，max≤150 / p95≤50）、最长单次操作 ≤100ms `perf:stream-longest-ui-work`、停止与重试 `flow:stream-stop`。
+- **probe-markdown**——翻译面板与固定位置打开的非激活反向输入窗分别检查块、标记、换行和链接，
+  另验光标块、保留选区及日志完整性；不验证系统前台激活。
 - **probe-translation-log**——两框可拖 + 翻译记录 8 检查：面板/反向框的拖动把手
   `flow:panel-grip / flow:drag-grip`、拖后位置保持 `flow:drag-kept`、两框翻译都进
   记录 `flow:log-panel / flow:log-reverse`、记录进管理窗 `flow:log-library`、
@@ -312,9 +336,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/probes/run-all.ps1
   掩码显示 `flow:credential-masked`、按需明文 `flow:credential-reveal`、
   切换随行 `flow:credential-switch`、磁盘不落明文 `flow:credential-disk`、
   新鲜会话仍掩码 `flow:credential-fresh`、标记当前 `flow:credential-marks`。
-- **probe-vocabulary**——生词本 3 检查：星三词筛选恰三
-  `flow:vocabulary-filter`、库内开关列出三 `flow:vocabulary-toggle`、
-  CSV 导出带 Anki 头与词条 `flow:vocabulary-csv-export`。
+- **probe-vocabulary**——星标、筛选和 Anki CSV，导出弹窗选中、匹配、整本和取消，
+  移出生词后保持旧文件完整，普通记录 Markdown、筛选中的清空保护与确认期间新增记录。
+  `VocabularyTests` 另验 1,003 条同时间记录、通配符按字面搜索、范围内去重和确认时星标发生变化。
 - **probe-auto-backup**——定期备份 4 检查：写密封档 `flow:auto-backup-written`、
   只留最新几个 `flow:auto-backup-pruned`、不动别人文件、损坏/锁文件容错
   `flow:auto-backup-locked`、手动导入 `flow:auto-backup-import`。
@@ -353,18 +377,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/probes/run-all.ps1
 
 ## 3. 性能测量与预算
 
-**独立测量脚本**（不判 PASS/FAIL，出 P50/P95/Max 读数）：
-- `measure-cold-summon.ps1`：进程冷启动 → 窄条可见的全程毫秒数。
-- `measure-hot-summon.ps1`：常驻进程里呼出到界面空闲的毫秒数（走
-  `summon-timing` DEBUG 命令，轻量模式开/关各 20 次，弃首轮）。
+**独立测量脚本**（计时与 JSONL 趋势见[复测手册](../tools/probes/README.md)）：
+- `measure-cold-summon.ps1`：20 个独立进程；启动到托盘注册最慢 ≤ 1.5 秒。进程启动到窄条可操作、首次呼出本身、轻量释放后再开分别记录 P95，预算各 600 ms，不合并。
+- `measure-capture-to-panel.ps1`：内存模拟取词、恢复及假后端，首次建窗单列，随后 100 次到面板可见 P95 ≤ 400 ms，不含系统热键。
+- `measure-memory.ps1`：从进程外每 30 秒采样，满 1 小时的工作集 ≤ 120 MiB，短测只算冒烟。
+- `measure-hot-summon.ps1`：2 万条，常驻进程里从呼出到搜索框可输入、首行布局和选中正确。轻量模式开关各 100 次，另弃每档首轮，P95 超过 150 ms 报错。`-LocalFocus` 只覆盖 WPF，不能代替系统前台验收；见[运行说明](../tools/probes/README.md)。
 
 **预算表（探针内断言，超出即红）**
 
 | 预算 | 阈值 | 所在检查 | 最新实测 |
 |---|---|---|---|
 | 流式输入延迟 | max≤150ms、p95≤50ms | perf:stream-input-latency | 绿 |
-| 流式最长 UI 操作 | ≤150ms | perf:stream-longest-ui-work | 绿 |
-| 呼出耗时 | 记录比对（cold/hot 脚本） | measure-* | 按次记录 |
+| 流式最长 UI 操作 | ≤100ms | perf:stream-longest-ui-work | [逐句对照复测](../.scratch/experience-1212/stability.md) |
+| 呼出耗时 | 热呼出 P95 ≤ 150 ms，冷启动另列 | measure-* | [进程内 WPF 复测](../.scratch/experience-1212/stability.md)，系统前台待验 |
 | 预览缩放/平移输入延迟 | max≤150、p95≤50 | defect:preview-zoom-jank-* | **边缘**（见下） |
 | 预览变换 UI 成本 | longestOp≤150 | perf:preview-transform-ui-cost | 1–10ms 绿 |
 | 渲染帧隙 | max≤150、p95≤50 | 同上段的 gap* | 17–31ms 绿 |

@@ -38,9 +38,13 @@ internal static class TranslationLogRow
 
         void Refresh()
         {
-            var total = shell()?.Store.CountTranslationLog() ?? 0;
-            count.Text = total > 0 ? $"共 {total} 条" : "还没有记录";
-            clear.IsEnabled = total > 0;
+            var store = shell()?.Store;
+            var total = store?.CountTranslationLog() ?? 0;
+            var kept = store?.CountTranslationLog(vocabularyOnly: true) ?? 0;
+            count.Text = total == 0 ? "还没有记录" : total == kept ? $"仅生词 {kept} 条" : $"共 {total} 条";
+            clear.IsEnabled = total > kept;
+            clear.ToolTip = "只清空普通翻译记录，保留生词和剪贴板历史";
+            ToolTipService.SetShowOnDisabled(clear, true);
         }
 
         void OnLogChanged()

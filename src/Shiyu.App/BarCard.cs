@@ -1,7 +1,9 @@
 using System.ComponentModel;
+using System.IO;
 using System.Windows;
 using System.Windows.Media;
 using Shiyu.Core;
+using Shiyu.Windows;
 
 namespace Shiyu.App;
 
@@ -19,6 +21,12 @@ internal sealed class BarCard : INotifyPropertyChanged
     public required string Text { get; init; }
 
     public string? SourceApp { get; init; }
+    public ExpressionInfo? Expression { get; init; }
+    public string? ExpressionPreview => Expression is { } pair ? TranslationLogText.OneLine(pair.Original) : null;
+
+    public IReadOnlyList<SearchHighlight>? SearchHits { get; init; }
+    public Visibility SearchVisibility => SearchHits is { Count: > 0 } || Expression is not null
+        ? Visibility.Visible : Visibility.Collapsed;
 
     public string Preview { get; init; } = string.Empty;
 
@@ -69,11 +77,22 @@ internal sealed class BarCard : INotifyPropertyChanged
     /// <summary>The absolute stamp (and usage count) behind the relative one.</summary>
     public string WhenToolTip { get; init; } = string.Empty;
 
+    private string? _rowKeyText;
+
     /// <summary>
     /// The number key that pastes this row, when it is one of the first ten
     /// displayed rows; null otherwise. Assigned from display position.
     /// </summary>
-    public string? RowKeyText { get; set; }
+    public string? RowKeyText
+    {
+        get => _rowKeyText;
+        set
+        {
+            if (_rowKeyText == value) return;
+            _rowKeyText = value;
+            Changed(nameof(RowKeyText));
+        }
+    }
 
     public ImageSource? Icon { get; init; }
 
@@ -177,6 +196,8 @@ internal sealed class BarCard : INotifyPropertyChanged
             // The watermark binds the visibility, not the flag — without this
             // the star never appears, and un-favouriting looks impossible.
             Changed(nameof(FavoriteVisibility));
+            Changed(nameof(ProtectionVisibility));
+            Changed(nameof(WatermarkVisibility));
         }
     }
 
@@ -196,6 +217,7 @@ internal sealed class BarCard : INotifyPropertyChanged
             _groupBadge = value;
             Changed(nameof(GroupBadge));
             Changed(nameof(GroupBadgeVisibility));
+            Changed(nameof(WatermarkVisibility));
         }
     }
 
@@ -248,9 +270,6 @@ internal sealed class BarCard : INotifyPropertyChanged
 
     public int FileCount { get; init; }
 
-    public Visibility FilesVisibility =>
-        Kind == EntryKind.Files ? Visibility.Visible : Visibility.Collapsed;
-
     /// <summary>The quiet count line under the file rows.</summary>
     public string FileTail => FileCount switch
     {
@@ -290,11 +309,28 @@ internal sealed class BarCard : INotifyPropertyChanged
 
     public bool IsPinned { get; init; }
 
+    // A lock only appears on a favourite or pinned row. Changing protection
+    // alone therefore never needs to construct the watermark template.
+    public Visibility WatermarkVisibility =>
+        Favorite || IsPinned || IsTranslation || HasOcrText || !string.IsNullOrEmpty(GroupBadge)
+            ? Visibility.Visible : Visibility.Collapsed;
+
     /// <summary>
     /// True while delete protection covers this card (票 39's 🔐 corner slot):
     /// the lock watermark binds the visibility, not the flag.
     /// </summary>
-    public bool IsProtected { get; init; }
+    public bool IsProtected => (_protectFavorites && Favorite) || (_protectPinned && IsPinned);
+
+    private bool _protectFavorites;
+    private bool _protectPinned;
+
+    public void ApplyProtection(AppSettings settings)
+    {
+        var wasProtected = IsProtected;
+        _protectFavorites = settings.ProtectEntries && settings.ProtectFavorites;
+        _protectPinned = settings.ProtectEntries && settings.ProtectPinned;
+        if (IsProtected != wasProtected) Changed(nameof(ProtectionVisibility));
+    }
 
     public Visibility ProtectionVisibility => IsProtected
         ? Visibility.Visible
@@ -307,9 +343,6 @@ internal sealed class BarCard : INotifyPropertyChanged
     /// 2026-10-14：什么都不放，不再拿拾语的标志顶上）。
     /// </summary>
     public Visibility IconSlotVisibility => ShowIcon ? Visibility.Visible : Visibility.Collapsed;
-
-    public Visibility ImageVisibility =>
-        Kind == EntryKind.Image ? Visibility.Visible : Visibility.Collapsed;
 
     public Visibility PinnedVisibility => IsPinned ? Visibility.Visible : Visibility.Collapsed;
 
@@ -332,35 +365,48 @@ internal sealed class BarCard : INotifyPropertyChanged
 }
 
 /// <summary>
-/// One row of a file card: a name, its type icon, and whether the path still
-/// exists. A class with a notifying <see cref="Dead"/> flag because the flag
-/// is rendered from the existence cache and corrected when the background
-/// probe answers (O-36).
+/// A bar or preview row asks for an icon only when WPF actually binds it.
+/// Type and existence are initially estimates from the shared path cache.
 /// </summary>
-internal sealed class FileRow : INotifyPropertyChanged
+internal sealed class FileRow(string path, FileVerdict? verdict, FileTypeIcons icons) : INotifyPropertyChanged
 {
-    public FileRow(string name, string fullPath, ImageSource? icon, bool dead)
+    private bool _directory = verdict?.IsDirectory ?? false;
+    private Task<ImageSource?>? _icon;
+
+    public string Name { get; } = Path.GetFileName(path) is { Length: > 0 } name ? name : path;
+    public string FullPath { get; } = path;
+    public bool Dead { get; private set; } = verdict is { Exists: false };
+    public ImageSource? Icon
     {
-        Name = name;
-        FullPath = fullPath;
-        Icon = icon;
-        _dead = dead;
+        get
+        {
+            if (_icon is null)
+            {
+                _icon = icons.ForAsync(FullPath, _directory);
+                if (!_icon.IsCompleted) NotifyWhenReady(_icon);
+            }
+            return _icon.IsCompletedSuccessfully ? _icon.Result : null;
+        }
     }
 
-    public string Name { get; }
-
-    public string FullPath { get; }
-
-    public ImageSource? Icon { get; }
-
-    private bool _dead;
-
-    public bool Dead
+    private async void NotifyWhenReady(Task<ImageSource?> pending)
     {
-        get => _dead;
-        set
+        await pending;
+        // A late extension icon must never replace a confirmed directory.
+        if (_icon == pending) Changed(nameof(Icon));
+    }
+
+    public void Update(FileVerdict actual)
+    {
+        if (_directory != actual.IsDirectory)
         {
-            _dead = value;
+            _directory = actual.IsDirectory;
+            _icon = null;
+            Changed(nameof(Icon));
+        }
+        if (Dead != !actual.Exists)
+        {
+            Dead = !actual.Exists;
             Changed(nameof(Dead));
             Changed(nameof(DeadVisibility));
         }

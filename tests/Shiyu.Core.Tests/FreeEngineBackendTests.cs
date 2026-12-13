@@ -93,6 +93,17 @@ public class FreeEngineBackendTests
 
     // --- 分块渐进输出 ---------------------------------------------------------------
 
+    [Theory]
+    [InlineData("https://example.invalid/a_b/123456789")]
+    [InlineData("abcdefgh👩🏽‍💻abcdefgh🇨🇳abcdefgh")]
+    [InlineData("version3.14159265358979")]
+    public async Task Hard_cuts_are_not_word_separators(string token)
+    {
+        var rig = new Rig(bing: ScriptedTranslator.Identity(), firstChunkChars: 10, chunkChars: 11);
+        Assert.Equal(token, await rig.Run(token, target: "English"));
+        Assert.True(rig.Bing.Calls > 1);
+    }
+
     [Fact]
     public async Task Chunks_are_translated_in_order_and_the_text_rebuilds_exactly()
     {
@@ -288,6 +299,107 @@ public class FreeEngineBackendTests
         Assert.False(rig.Health.BingHealthy);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Tencent_timeout_during_a_network_cooldown_allows_bing_on_the_next_request_only(bool explicitTimeout)
+    {
+        var rig = new Rig(
+            bing: new ScriptedTranslator((text, call, _) => call == 1
+                ? throw new HttpRequestException(HttpRequestError.ConnectionError)
+                : Task.FromResult("B:" + text)),
+            tencent: new ScriptedTranslator((text, call, _) => call == 1
+                ? Task.FromResult("T:" + text)
+                : throw (explicitTimeout
+                    ? new TimeoutException("private detail")
+                    : new TaskCanceledException("private detail"))));
+
+        Assert.Equal("T:first", await rig.Run("first"));
+        var failure = await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("second"));
+        Assert.Equal(["first"], rig.Bing.Texts);
+        Assert.Equal(["first", "second"], rig.Tencent.Texts);
+
+        // 恢复机会留给新翻译，而非徽标触发的后台预热。
+        var web = new ScriptedHandler(_ => FreeEngineWeb.BingPage());
+        using var http = new HttpClient(web);
+        await FreeEngineBackend.WarmUpAsync(
+            new AppSettings { TranslationBackend = TranslationBackendKind.Free },
+            new BingSessionCache(http, rig.Clock), rig.Health);
+        Assert.Empty(web.Requests);
+
+        // 每次翻译都新建后端；恢复必须跨实例生效，不能把刚超时的文本再发一遍。
+        var next = new TranslationSession(new FreeEngineBackend(rig.Bing, rig.Tencent, rig.Health));
+        await next.RunAsync(new TranslationRequest("third", "Chinese") { SourceLanguage = "English" });
+        Assert.Equal("B:third", next.Text);
+        Assert.Equal(["first", "third"], rig.Bing.Texts);
+        Assert.Equal(2, rig.Tencent.Calls);
+        Assert.Contains("腾讯交互翻译超时", failure.Message);
+        var timeout = Assert.IsType<TimeoutException>(failure.InnerException);
+        Assert.Contains("腾讯", timeout.Message);
+        Assert.Contains("8000", timeout.Message);
+        Assert.DoesNotContain("private detail", failure.ToString());
+    }
+
+    [Fact]
+    public async Task Two_timeouts_do_not_keep_sending_to_a_hung_fallback_on_each_retry()
+    {
+        var rig = new Rig(
+            bing: new ScriptedTranslator((_, _, _) => throw new TaskCanceledException()),
+            tencent: new ScriptedTranslator((text, call, _) => call == 1
+                ? throw new TaskCanceledException()
+                : Task.FromResult("T:" + text)));
+
+        var first = await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("first"));
+        var causes = Assert.IsType<AggregateException>(first.InnerException);
+        Assert.Collection(causes.InnerExceptions,
+            bing => Assert.Contains("微软必应", bing.Message),
+            tencent => Assert.Contains("腾讯交互翻译", tencent.Message));
+        Assert.Equal(1, rig.Bing.Calls);
+        Assert.Equal(1, rig.Tencent.Calls);
+
+        await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("second"));
+        rig.Clock.Advance(TimeSpan.FromSeconds(29));
+        await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("third"));
+        Assert.Equal(2, rig.Bing.Calls);
+        Assert.Equal(1, rig.Tencent.Calls);
+
+        rig.Clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal("T:fourth", await rig.Run("fourth"));
+        Assert.Equal(2, rig.Bing.Calls);
+        Assert.Equal(["first", "fourth"], rig.Tencent.Texts);
+    }
+
+    [Fact]
+    public async Task A_tencent_timeout_cannot_shorten_a_bing_service_refusal()
+    {
+        var rig = new Rig(bing: ScriptedTranslator.Failing("必应返回 HTTP 429"),
+            tencent: new ScriptedTranslator((_, _, _) => throw new TaskCanceledException()));
+
+        await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("first"));
+        rig.Clock.Advance(TimeSpan.FromSeconds(30));
+        await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("second"));
+        Assert.Equal(1, rig.Bing.Calls);
+        Assert.Equal(2, rig.Tencent.Calls);
+        rig.Clock.Advance(TimeSpan.FromSeconds(270));
+        Assert.True(rig.Health.BingHealthy);
+    }
+
+    [Fact]
+    public async Task Cancelling_a_hung_tencent_request_does_not_change_either_cooldown()
+    {
+        var rig = new Rig(bing: new ScriptedTranslator((_, _, _) => throw new TimeoutException()));
+        using var cancel = new CancellationTokenSource();
+        var paused = new FreeEngineBackend(rig.Bing, ScriptedTranslator.Hanging(), rig.Health);
+        var session = new TranslationSession(paused);
+        var pending = session.RunAsync(new TranslationRequest("first", "Chinese"), cancel.Token);
+        await cancel.CancelAsync();
+        await pending;
+        Assert.Equal(TranslationState.Cancelled, session.State);
+        Assert.False(rig.Health.BingHealthy);
+        Assert.Equal("T:second", await rig.Run("second"));
+        Assert.Single(rig.Bing.Texts);
+    }
+
     [Fact]
     public async Task An_empty_answer_for_real_text_counts_as_a_failure()
     {
@@ -307,7 +419,7 @@ public class FreeEngineBackendTests
         var failure = await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("hello"));
 
         Assert.Equal(
-            "免费引擎暂时不可用：微软和腾讯都没有响应，稍后再试，或在 设置 → 翻译 换一种翻译方式。",
+            "免费引擎暂时不可用：微软和腾讯都未能提供译文，稍后再试，或在 设置 → 翻译 换一种翻译方式。",
             failure.Message);
 
         // 内部异常照常挂上，供「复制错误详情」使用：两家各自的原因都在。

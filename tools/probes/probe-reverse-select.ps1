@@ -9,6 +9,7 @@
 # reverse-select.png lands in the data dir for a human look.
 #
 # Checks:
+#   - flow:reverse-select-isolated        no activation, target, clipboard write or paste
 #   - flow:reverse-output-selectable      the settled output is the read-only box; the label is gone
 #   - flow:reverse-output-copyable        the selection holds the expected text and Copy can execute
 #   - flow:reverse-output-same-line-pitch the box uses the compact content line height
@@ -23,15 +24,17 @@ param([string]$Exe = '')
 if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
-$dataDir = Join-Path $env:TEMP 'shiyu-probe-run\reverse-select'
+$dataDir = Join-Path $env:TEMP ('shiyu-probe-run\reverse-select-' + [guid]::NewGuid().ToString('N'))
 & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
 $log = Join-Path $dataDir 'reverse-select.log'
-Remove-Item $log -ErrorAction SilentlyContinue
 
-$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'reverse-select' -ExtraEnv @{ SHIYU_FAKE_BACKEND = '1' }
+$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'reverse-select' -ExtraEnv @{
+    SHIYU_PROBE_CLIPBOARD = '0'
+    SHIYU_FAKE_BACKEND = '1'
+}
 try {
     $deadline = (Get-Date).AddSeconds(40)
-    while (-not (Test-Path $log) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    while (-not (Test-Path $log) -and (Get-Date) -lt $deadline) { if ($p.WaitForExit(150)) { break } }
 } finally {
     if ($p) { Stop-ProbeApp $p }
 }
@@ -45,7 +48,11 @@ if (-not (Test-Path $log)) {
 $settled = $null
 $selected = $null
 $pitch = $null
-$lines = Get-Content $log
+$lines = @(Get-Content $log -Encoding UTF8)
+$isolated = $lines[-1] -ceq 'done' -and @($lines -cmatch '^isolated\|').Count -eq 1 -and
+    $lines -ccontains 'isolated|active=False|target=False|writes=0|pastes=0|visible=True' -and !($lines -match '^error=')
+Add-Check 'flow:reverse-select-isolated' $(if ($isolated) { 'PASS' } else { 'FAIL' }) `
+    "$(@($lines -match '^(isolated\||error=)') -join ', ') log=$log"
 foreach ($line in $lines) {
     if ($line -match '^settled\|box=(\w+)\|readOnly=(\w+)\|label=(\w+)\|text=(.*)$') {
         $settled = @{ Box = $Matches[1]; ReadOnly = $Matches[2]; Label = $Matches[3]; Text = $Matches[4] }

@@ -10,11 +10,26 @@ internal partial class BarWindow
 {
     // --- filters ----------------------------------------------------------------
 
+    // IMEs can put undecided text in the box for longer than the debounce.
+    // A commit may not change the string again, so resume on composition end.
+    private void SetSearchComposition(bool composing)
+    {
+        if (_composingSearch == composing) return;
+        _composingSearch = composing;
+        ScheduleSearch();
+    }
+
+    private void ScheduleSearch()
+    {
+        _searchDebounce.Stop();
+        if (IsVisible && !_edgeCollapsed && !_composingSearch && SearchBox.Text != _browser.Query)
+            _searchDebounce.Start();
+    }
+
     private void OnSearchChanged(object sender, TextChangedEventArgs e)
     {
         if (SearchBox.Text.Length > 0) SetSearchIntent(true);
-        _searchDebounce.Stop();
-        _searchDebounce.Start();
+        ScheduleSearch();
 
         // 有查询时搜索描边转 1 DIP Accent（§6.1 搜索框）；聚焦态的 Accent
         // 由 SearchBox 模板自己的焦点触发器负责。
@@ -69,7 +84,7 @@ internal partial class BarWindow
 
     private void SetSubtype(int index)
     {
-        _subtypeIndex = Math.Clamp(index, 0, 4);
+        _subtypeIndex = Math.Clamp(index, 0, 6);
 
         // The button speaks for a facet hidden inside it: accented while a
         // subtype is active, quiet otherwise（状态矩阵：漏斗 accent）。
@@ -85,7 +100,7 @@ internal partial class BarWindow
             return;
         }
 
-        var labels = new[] { "子类型（全部）", "链接", "邮箱", "颜色", "路径" };
+        var labels = new[] { "子类型（全部）", "链接", "邮箱", "颜色", "路径", "双语表达", "术语" };
         var host = new StackPanel { MinWidth = 132 };
 
         for (var index = 0; index < labels.Length; index++)
@@ -126,7 +141,8 @@ internal partial class BarWindow
     private HistoryFilter CurrentBarFilter()
         => new()
         {
-            Query = SearchBox.Text,
+            Query = _composingSearch ? _browser.Query : SearchBox.Text,
+            Expressions = ExpressionUi.Filter(_subtypeIndex),
             Tag = _selectedTag != AnyTag ? _selectedTag : null,
             Kind = _kindIndex switch
             {
@@ -150,9 +166,18 @@ internal partial class BarWindow
     private void ApplyFilter()
     {
         _searchDebounce.Stop();
+        if (!_storeRefresh.Active) return;
+#if DEBUG
+        _filterStarting?.Invoke();
+#endif
         _browser.Filter = CurrentBarFilter();
         UpdateFilterChrome();
         Rebuild();
+
+        // A fresh query selects the best match. Leaving either list at its
+        // previous offset would make Enter act on an off-screen result.
+        // Store refreshes during browsing use ReloadData and keep their place.
+        if (KeyFocus == BarKeyboard.Focus.Search) ScrollToNewest();
     }
 
     /// <summary>
@@ -193,6 +218,9 @@ internal partial class BarWindow
     {
         var filtered = _selectedTag != AnyTag;
         TagName.Text = filtered ? _selectedTag : string.Empty;
+        var label = filtered ? $"标签筛选：{_selectedTag}" : "标签筛选";
+        TagFilter.ToolTip = $"{label}（{KeyMap.BadgeText("tag")} 循环）";
+        System.Windows.Automation.AutomationProperties.SetName(TagFilter, label);
         TagFilter.SetResourceReference(ForegroundProperty,
             filtered ? "Brush.Accent" : "Brush.TextSecondary");
     }

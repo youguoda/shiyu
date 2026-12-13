@@ -186,7 +186,9 @@ public class SelectionCaptureTests
     {
         var (platform, capture) = Build("anything");
 
-        Assert.True(capture.Paste("text to paste"));
+        var result = capture.PasteTo(platform, capture.ClipboardSequence,
+            expected => platform.WriteClipboardText("text to paste", expected));
+        Assert.Equal(PasteOutcome.Pasted, result.Outcome);
 
         Assert.Equal("text to paste", platform.CurrentClipboard);
         Assert.Equal(1, platform.PasteKeystrokes);
@@ -198,7 +200,9 @@ public class SelectionCaptureTests
         var (platform, capture) = Build("anything");
         platform.WriteFails = true;
 
-        Assert.False(capture.Paste("text to paste"));
+        var result = capture.PasteTo(platform, capture.ClipboardSequence,
+            expected => platform.WriteClipboardText("text to paste", expected));
+        Assert.Equal(PasteOutcome.ClipboardUnavailable, result.Outcome);
 
         // Pressing paste after a failed write would paste whatever happened to
         // be on the clipboard instead — the wrong text, silently.
@@ -419,9 +423,36 @@ public class CaptureWaitsForModifierReleaseTests
         // 窄条里 Ctrl+Enter 粘贴为纯文本：手指还在 Ctrl 上。
         var (platform, capture) = Build(heldForChecks: 2);
 
-        Assert.True(capture.Paste("译文"));
+        var result = capture.PasteTo(platform, capture.ClipboardSequence,
+            expected => platform.WriteClipboardText("译文", expected));
+        Assert.Equal(PasteOutcome.Pasted, result.Outcome);
 
         Assert.Equal(["wait", "wait", "write", "paste"], platform.Events);
+    }
+
+    [Fact]
+    public void A_new_copy_while_waiting_for_modifiers_must_not_be_pasted_or_overwritten()
+    {
+        var (platform, capture) = Build(heldForChecks: 2);
+        platform.WriteClipboardText("expected");
+        platform.UserCopy = (1, "newer");
+        var result = capture.PasteTo(platform, capture.ClipboardSequence, _ => true);
+        Assert.Equal(PasteOutcome.ClipboardChanged, result.Outcome);
+        Assert.Equal("newer", platform.CurrentClipboard);
+        Assert.Equal(0, platform.PasteKeystrokes);
+    }
+
+    [Fact]
+    public void An_intervening_copy_while_waiting_cancels_a_plain_text_paste_too()
+    {
+        var (platform, capture) = Build(heldForChecks: 2);
+        platform.PutOnClipboard("old");
+        platform.UserCopy = (1, "newer");
+        var result = capture.PasteTo(platform, capture.ClipboardSequence,
+            expected => platform.WriteClipboardText("requested", expected));
+        Assert.Equal(PasteOutcome.ClipboardChanged, result.Outcome);
+        Assert.Equal("newer", platform.CurrentClipboard);
+        Assert.Equal(0, platform.PasteKeystrokes);
     }
 
     [Fact]
@@ -429,7 +460,10 @@ public class CaptureWaitsForModifierReleaseTests
     {
         var (platform, capture) = Build(heldForChecks: 2);
 
-        Assert.True(capture.PasteCurrentClipboard());
+        platform.WriteClipboardText("already staged");
+        platform.Events.Clear();
+        var result = capture.PasteTo(platform, capture.ClipboardSequence, _ => true);
+        Assert.Equal(PasteOutcome.Pasted, result.Outcome);
 
         Assert.Equal(["wait", "wait", "paste"], platform.Events);
     }

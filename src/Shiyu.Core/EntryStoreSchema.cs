@@ -1,0 +1,563 @@
+namespace Shiyu.Core;
+
+public sealed partial class EntryStore
+{
+    /// <summary>
+    /// The shape the code expects. Bumped whenever a migration is added below.
+    /// </summary>
+    internal const int SchemaVersion = 18;
+
+    /// <summary>
+    /// What <see cref="EntrySubtype.None"/> is stored as. A value rather than
+    /// NULL, so "classified, nothing specific" and "not yet classified" are
+    /// different rows: the NULLs are exactly the ones an older build left
+    /// behind, and once the migration has filled them, plain text is never
+    /// rescanned on startup again (O-22).
+    /// </summary>
+    private const string SubtypeSentinel = "None";
+
+    private void CreateSchema()
+    {
+        // WAL keeps readers from blocking the writer and leaves the database
+        // consistent if the process is killed — the history must survive that.
+        Execute("PRAGMA journal_mode = WAL;");
+
+        // Off by default in SQLite, and without it the cascade that removes an
+        // entry's tags when the entry goes would silently not happen.
+        Execute("PRAGMA foreign_keys = ON;");
+        Execute("""
+            CREATE TABLE IF NOT EXISTS entries (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                text        TEXT    NOT NULL,
+                source_app  TEXT    NULL,
+                created_at  INTEGER NOT NULL
+            );
+            """);
+        Execute("CREATE INDEX IF NOT EXISTS idx_entries_created_at ON entries (created_at DESC);");
+
+        Migrate();
+    }
+
+    /// <summary>
+    /// Brings an older database up to date in place.
+    ///
+    /// The history is the point of this application, so migrations only ever
+    /// add: a user who upgrades must find everything they had, not an empty
+    /// list and no explanation.
+    /// </summary>
+    private void Migrate()
+    {
+        var from = ReadSchemaVersion();
+
+        if (from < 2)
+        {
+            // Text entries predate images, so they default to kind 0 and carry
+            // no thumbnail or original — exactly what an existing row means.
+            Execute("ALTER TABLE entries ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;");
+            Execute("ALTER TABLE entries ADD COLUMN thumbnail BLOB NULL;");
+            Execute("ALTER TABLE entries ADD COLUMN original_path TEXT NULL;");
+        }
+
+        if (from < 3)
+        {
+            Execute("ALTER TABLE entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
+
+            // Tags are their own rows rather than a comma-separated column, so
+            // renaming one is a single update and filtering by one is an index
+            // lookup instead of a scan with string matching.
+            Execute("""
+                CREATE TABLE IF NOT EXISTS tags (
+                    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL COLLATE NOCASE UNIQUE
+                );
+                """);
+            Execute("""
+                CREATE TABLE IF NOT EXISTS entry_tags (
+                    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+                    tag_id   INTEGER NOT NULL REFERENCES tags(id)    ON DELETE CASCADE,
+                    PRIMARY KEY (entry_id, tag_id)
+                );
+                """);
+            Execute("CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags (tag_id);");
+        }
+
+        if (from < 4)
+        {
+            // One row per source application: its icon, or a tombstone saying
+            // none was found. A thousand entries share one cached copy, and an
+            // uninstalled application keeps showing what was extracted while
+            // it was still alive.
+            Execute("""
+                CREATE TABLE IF NOT EXISTS applications (
+                    name TEXT PRIMARY KEY,
+                    icon BLOB NULL
+                );
+                """);
+        }
+
+        if (from < 5)
+        {
+            // What a text entry is — link, email, colour, path — recorded at
+            // write time so lists and filters never re-derive it per row.
+            Execute("ALTER TABLE entries ADD COLUMN sub_type TEXT NULL;");
+        }
+
+        if (from < 6)
+        {
+            // The formatted forms of a rich copy, kept for pasting back with
+            // formatting. Existing rows have none, and stay as they are.
+            Execute("ALTER TABLE entries ADD COLUMN html TEXT NULL;");
+            Execute("ALTER TABLE entries ADD COLUMN rtf TEXT NULL;");
+        }
+
+        if (from < 7)
+        {
+            // A file copy's paths, newline-joined and capped. Existing rows
+            // have none, and stay as they are.
+            Execute("ALTER TABLE entries ADD COLUMN files TEXT NULL;");
+        }
+
+        if (from < 8)
+        {
+            // Organisation, not content: a favourite belongs to a collection
+            // without moving; a note is the entry's public face; a use count
+            // remembers how often the entry came back.
+            Execute("ALTER TABLE entries ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;");
+            Execute("ALTER TABLE entries ADD COLUMN note TEXT NULL;");
+            Execute("ALTER TABLE entries ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0;");
+        }
+
+        if (from < 9)
+        {
+            // Groups are vertical containment — "this entry belongs to that
+            // pile" — as against tags, which are horizontal labels for
+            // filtering. Deleting a group orphans nothing: the foreign key
+            // nulls the column and the entry simply returns to ungrouped.
+            Execute("""
+                CREATE TABLE IF NOT EXISTS groups (
+                    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name     TEXT    NOT NULL,
+                    icon     TEXT    NULL,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    hidden   INTEGER NOT NULL DEFAULT 0
+                );
+                """);
+            Execute("ALTER TABLE entries ADD COLUMN group_id INTEGER NULL REFERENCES groups(id) ON DELETE SET NULL;");
+            Execute("CREATE INDEX IF NOT EXISTS idx_entries_group ON entries (group_id);");
+        }
+
+        if (from < 10)
+        {
+            // A translation the user chose to keep, linked to the entry it
+            // came from. The link is a reference, not a leash: delete the
+            // original and the translation stays, merely unlinked.
+            Execute("ALTER TABLE entries ADD COLUMN translated_from INTEGER NULL REFERENCES entries(id) ON DELETE SET NULL;");
+        }
+
+        if (from < 11)
+        {
+            // The original image's pixel size, so the preview panel can pick
+            // its final size from the database without loading a thing. Rows
+            // that predate the column get theirs read back out of the
+            // thumbnail header — same aspect, and it is already in the row.
+            Execute("ALTER TABLE entries ADD COLUMN image_width INTEGER NOT NULL DEFAULT 0;");
+            Execute("ALTER TABLE entries ADD COLUMN image_height INTEGER NOT NULL DEFAULT 0;");
+            BackfillImageSizes();
+        }
+
+        if (from < 12)
+        {
+            // Every list path — Recent, Page, Find, Search — orders by this
+            // exact triple. Without the index each of those is a full scan
+            // plus a sort; with it, a page is an index walk that stops at the
+            // limit (O-22). It lives here rather than in CreateSchema because
+            // the last column of the triple only exists from version 9 on.
+            Execute("""
+                CREATE INDEX IF NOT EXISTS idx_entries_order
+                ON entries (pinned DESC, created_at DESC, id DESC);
+                """);
+
+            // One-time version of the subtype backfill that used to run on
+            // every open. Rows written since subtypes existed store a value at
+            // write time — 'None' when there is nothing more specific — so the
+            // only rows with a NULL are ones an older build left behind. This
+            // pass classifies those and stamps the rest, after which NULL never
+            // recurs and the every-startup rescan is gone (O-22).
+            BackfillSubtypesOnce();
+        }
+
+        if (from < 13)
+        {
+            // The wide payloads — thumbnails, HTML, RTF — leave the entries
+            // table for a side table keyed by the same id. In the old layout
+            // they sat before pinned and note in every record, so listing a
+            // page walked each row's overflow pages even though the list
+            // never wanted the payloads (O-22).
+            SplitBlobsIntoSideTable();
+        }
+
+        if (from < 14)
+        {
+            // The trigram full-text index that finally makes Chinese search
+            // indexable (O-22): the default tokeniser refuses to segment
+            // Chinese, which is why search was a LIKE scan for so long. A
+            // trigram index keeps substring semantics — every three-character
+            // window of the text is a token — so 剪贴板 finds 剪贴板历史
+            // exactly as LIKE did, without walking the table.
+            CreateFullTextIndex();
+        }
+
+        if (from < 15)
+        {
+            // 翻译记录（用户需求 2026-10-09）：翻译框与反向输入框的每次翻译一行，与剪贴板
+            // 条目分开——它们不进窄条，按自己的周期清空，删掉也不碰任何条目。
+            Execute("""
+                CREATE TABLE IF NOT EXISTS translation_log (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    original    TEXT    NOT NULL,
+                    translated  TEXT    NOT NULL,
+                    origin      TEXT    NOT NULL,
+                    template    TEXT    NOT NULL,
+                    created_at  INTEGER NOT NULL
+                );
+                """);
+            Execute("CREATE INDEX IF NOT EXISTS idx_translation_log_created_at ON translation_log (created_at DESC);");
+        }
+
+        // 生词本（评审 2026-10-16 F-09）：翻译记录多一列，存收进生词本时那张词典卡的要点（JSON）。按列在不在判断，
+        // 不按版本号：旧版拾语打开过新库会把 user_version 改回去，再回到新版时不能因为"列已存在"起不来。
+        if (from < 16 && !HasColumn("vocabulary", "translation_log"))
+        {
+            Execute("ALTER TABLE translation_log ADD COLUMN vocabulary TEXT NULL;");
+        }
+
+        // 图里的字（评审 2026-10-16 F-07）：条目多一列 ocr_text（NULL = 还没认过，空串 = 认过、没有字），全文索引
+        // 加这一列，复制过的截图搜其中的词也能搜到。同样按列在不在判断。
+        if (from < 17)
+        {
+            WidenFullTextIndex();
+        }
+
+        // translated_from 指向原条目、删原条目时置空（ON DELETE SET NULL）：没有索引时，每删一行 SQLite 都要扫一遍
+        // 全表找指向它的行——两万条的库按保留期清掉一万七千条要一分多钟（QA F-03，2026-10-23）。不看版本号：
+        // 旧版打开过的库也该有，IF NOT EXISTS 让它只建一次。
+        Execute("CREATE INDEX IF NOT EXISTS idx_entries_translated_from ON entries (translated_from);");
+
+        // A saved pair is metadata on its translation, not a second history.
+        // Never infer consent from old translations, favorites or log entries.
+        // Each step also tolerates a previous version resetting user_version.
+        if (from < 18)
+        {
+            if (!HasColumn("expression_original")) Execute("ALTER TABLE entries ADD COLUMN expression_original TEXT NULL;");
+            if (!HasColumn("expression_app")) Execute("ALTER TABLE entries ADD COLUMN expression_app TEXT NULL;");
+            if (!HasColumn("expression_term")) Execute("ALTER TABLE entries ADD COLUMN expression_term INTEGER NOT NULL DEFAULT 0;");
+            Execute("""
+                CREATE INDEX IF NOT EXISTS idx_entries_expression ON entries (pinned DESC, created_at DESC, id DESC)
+                WHERE expression_original IS NOT NULL;
+                """);
+        }
+
+        if (from != SchemaVersion)
+        {
+            Execute($"PRAGMA user_version = {SchemaVersion};");
+        }
+    }
+
+    /// <summary>
+    /// Fills <c>image_width</c>/<c>image_height</c> for image rows that have
+    /// neither, from the thumbnail's IHDR chunk. Idempotent by the WHERE
+    /// clause, so a database that arrives half-backfilled finishes the job on
+    /// the next open.
+    /// </summary>
+    private void BackfillImageSizes()
+    {
+        using var read = _connection.CreateCommand();
+        read.CommandText = "SELECT id, thumbnail FROM entries WHERE kind = 1 AND image_width = 0;";
+        var pending = new List<(long Id, int Width, int Height)>();
+
+        using (read)
+        {
+            using var reader = read.ExecuteReader();
+            while (reader.Read())
+            {
+                if (reader.GetValue(1) is byte[] { Length: > 0 } png
+                    && PngSize.Read(png) is { } size)
+                {
+                    pending.Add((reader.GetInt64(0), size.Width, size.Height));
+                }
+            }
+        }
+
+        if (pending.Count == 0)
+        {
+            return;
+        }
+
+        using var write = _connection.CreateCommand();
+        write.CommandText = """
+            UPDATE entries SET image_width = $w, image_height = $h WHERE id = $id;
+            """;
+        var id = write.CreateParameter();
+        id.ParameterName = "$id";
+        var width = write.CreateParameter();
+        width.ParameterName = "$w";
+        var height = write.CreateParameter();
+        height.ParameterName = "$h";
+        write.Parameters.AddRange([id, width, height]);
+
+        foreach (var (rowId, w, h) in pending)
+        {
+            id.Value = rowId;
+            width.Value = w;
+            height.Value = h;
+            write.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>
+    /// Classifies any rows recorded before subtypes existed, and stamps the
+    /// rest with the 'None' sentinel — see <see cref="SubtypeSentinel"/>.
+    ///
+    /// Runs once, from the migration that owns it, not on every open: the
+    /// every-open version re-selected all plain text forever because plain
+    /// text was stored as NULL and NULL was exactly what it looked for.
+    /// Interrupted mid-run it simply runs again — version 12 is only stamped
+    /// after the last row is non-NULL — so a killed upgrade finishes itself on
+    /// the next open.
+    /// </summary>
+    private void BackfillSubtypesOnce()
+    {
+        var updates = new List<(long id, string subtype)>();
+
+        // The reader is fully closed before any write: SQLite allows one
+        // statement at a time per connection, and a cursor held open across
+        // the update turns a routine backfill into a lock error.
+        using (var read = _connection.CreateCommand())
+        {
+            read.CommandText = "SELECT id, text FROM entries WHERE sub_type IS NULL AND kind = 0;";
+
+            using var reader = read.ExecuteReader();
+            while (reader.Read())
+            {
+                updates.Add((reader.GetInt64(0), SubtypeClassifier.Detect(reader.GetString(1)).ToString()));
+            }
+        }
+
+        if (updates.Count == 0)
+        {
+            return;
+        }
+
+        using var transaction = _connection.BeginTransaction();
+
+        using var update = _connection.CreateCommand();
+        update.Transaction = transaction;
+        update.CommandText = "UPDATE entries SET sub_type = $subtype WHERE id = $id;";
+        var subtypeParameter = update.CreateParameter();
+        subtypeParameter.ParameterName = "$subtype";
+        update.Parameters.Add(subtypeParameter);
+        var idParameter = update.CreateParameter();
+        idParameter.ParameterName = "$id";
+        update.Parameters.Add(idParameter);
+
+        foreach (var (id, subtype) in updates)
+        {
+            subtypeParameter.Value = subtype;
+            idParameter.Value = id;
+            update.ExecuteNonQuery();
+        }
+
+        transaction.Commit();
+    }
+
+    /// <summary>
+    /// Copies thumbnail/html/rtf from the entries table into
+    /// <c>entry_blobs</c>, then drops the old columns.
+    ///
+    /// The copy runs in batches, each its own transaction, so an upgrade of a
+    /// large history never holds one unbounded transaction open. Both
+    /// statements of a batch are keyed on "has a payload AND already has a
+    /// side-table row", which makes the whole pass idempotent: interrupted at
+    /// any point, the next open simply continues with the rows that still
+    /// carry payloads — version 13 is stamped only after the last one moved.
+    ///
+    /// The copy is pure SQL (INSERT…SELECT) rather than read-into-memory:
+    /// a batch of five hundred rich entries can be half a gigabyte, and the
+    /// per-batch payload never needs to exist in the process at all.
+    /// </summary>
+    private void SplitBlobsIntoSideTable()
+    {
+        Execute("""
+            CREATE TABLE IF NOT EXISTS entry_blobs (
+                entry_id  INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                thumbnail BLOB NULL,
+                html      TEXT NULL,
+                rtf       TEXT NULL
+            );
+            """);
+
+        // A database arriving here through the version ladder always has the
+        // three columns — version 2 added them long before this step runs. The
+        // guard is for the one shape that can arrive without them: a database
+        // whose version was set back by hand (tests simulate old versions that
+        // way), where there is simply nothing to move.
+        if (!HasColumn("thumbnail"))
+        {
+            return;
+        }
+
+        const int batch = 500;
+
+        while (true)
+        {
+            using var write = _connection.BeginTransaction();
+
+            long copied;
+            using (var copy = _connection.CreateCommand())
+            {
+                copy.Transaction = write;
+                copy.CommandText = $"""
+                    INSERT INTO entry_blobs (entry_id, thumbnail, html, rtf)
+                    SELECT id, thumbnail, html, rtf FROM entries
+                    WHERE (thumbnail IS NOT NULL OR html IS NOT NULL OR rtf IS NOT NULL)
+                      AND NOT EXISTS (SELECT 1 FROM entry_blobs b WHERE b.entry_id = entries.id)
+                    LIMIT {batch}
+                    RETURNING entry_id;
+                    """;
+                using var reader = copy.ExecuteReader();
+                copied = 0;
+                while (reader.Read())
+                {
+                    copied++;
+                }
+            }
+
+            using (var clear = _connection.CreateCommand())
+            {
+                clear.Transaction = write;
+                clear.CommandText = """
+                    UPDATE entries SET thumbnail = NULL, html = NULL, rtf = NULL
+                    WHERE (thumbnail IS NOT NULL OR html IS NOT NULL OR rtf IS NOT NULL)
+                      AND EXISTS (SELECT 1 FROM entry_blobs b WHERE b.entry_id = entries.id);
+                    """;
+                clear.ExecuteNonQuery();
+            }
+
+            write.Commit();
+
+            if (copied < batch)
+            {
+                break;
+            }
+        }
+
+        // Drop rather than abandon: a column left in the schema would keep
+        // collecting writes. DROP COLUMN hides the column but leaves its bytes
+        // in the file, so old rows would still pay the overflow-page walk —
+        // VACUUM rewrites every row through the new schema, which is what
+        // turns "narrow rows" from an aspiration into a property of the file.
+        // It runs once, here, outside any transaction, as VACUUM requires.
+        Execute("ALTER TABLE entries DROP COLUMN thumbnail;");
+        Execute("ALTER TABLE entries DROP COLUMN html;");
+        Execute("ALTER TABLE entries DROP COLUMN rtf;");
+        Execute("VACUUM;");
+    }
+
+    /// <summary>
+    /// The trigram full-text index over the entries' text, and the triggers
+    /// that keep it in step with every write path — including the ones inside
+    /// an import transaction, which is exactly why sync lives in triggers
+    /// rather than at call sites: a rollback rolls the index back with the
+    /// rows, and no future write path can forget it.
+    ///
+    /// External content (<c>content='entries'</c>): the text is stored once,
+    /// in the table that owns it; the index holds only the trigrams. The
+    /// 'delete' commands in the triggers hand FTS the old text because with
+    /// external content it cannot re-read what is already gone.
+    ///
+    /// The rebuild command repopulates from the content table in one atomic
+    /// statement, so a database that arrives mid-upgrade either has the whole
+    /// index or none of it, and the migration simply runs again.
+    /// </summary>
+    private void CreateFullTextIndex()
+    {
+        // 索引里有图里认出来的字（评审 2026-10-16 F-07），外部内容表按列名回 entries 取，列得先在。
+        if (!HasColumn("ocr_text"))
+        {
+            Execute("ALTER TABLE entries ADD COLUMN ocr_text TEXT NULL;");
+        }
+
+        Execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+                text,
+                ocr_text,
+                tokenize = 'trigram',
+                content = 'entries',
+                content_rowid = 'id');
+            """);
+
+        Execute("""
+            CREATE TRIGGER IF NOT EXISTS entries_fts_insert AFTER INSERT ON entries BEGIN
+                INSERT INTO entries_fts (rowid, text, ocr_text) VALUES (new.id, new.text, new.ocr_text);
+            END;
+            """);
+        Execute("""
+            CREATE TRIGGER IF NOT EXISTS entries_fts_delete AFTER DELETE ON entries BEGIN
+                INSERT INTO entries_fts (entries_fts, rowid, text, ocr_text) VALUES ('delete', old.id, old.text, old.ocr_text);
+            END;
+            """);
+        Execute("""
+            CREATE TRIGGER IF NOT EXISTS entries_fts_update AFTER UPDATE OF text, ocr_text ON entries BEGIN
+                INSERT INTO entries_fts (entries_fts, rowid, text, ocr_text) VALUES ('delete', old.id, old.text, old.ocr_text);
+                INSERT INTO entries_fts (rowid, text, ocr_text) VALUES (new.id, new.text, new.ocr_text);
+            END;
+            """);
+
+        Execute("INSERT INTO entries_fts (entries_fts) VALUES ('rebuild');");
+    }
+
+    /// <summary>
+    /// 全文索引从一列（text）换成两列（text、ocr_text）（评审 2026-10-16 F-07）：拆掉旧的表与三个触发器、照新样子
+    /// 重建、整表重灌。已经是两列的（旧版改回过版本号的库）不动——按索引里有没有那一列判断，不按版本号。
+    /// </summary>
+    private void WidenFullTextIndex()
+    {
+        if (HasColumn("ocr_text", "entries_fts"))
+        {
+            return;
+        }
+
+        Execute("DROP TRIGGER IF EXISTS entries_fts_insert;");
+        Execute("DROP TRIGGER IF EXISTS entries_fts_delete;");
+        Execute("DROP TRIGGER IF EXISTS entries_fts_update;");
+        Execute("DROP TABLE IF EXISTS entries_fts;");
+        CreateFullTextIndex();
+    }
+
+    private int ReadSchemaVersion()
+    {
+        using var command = _connection.CreateCommand();
+        command.CommandText = "PRAGMA user_version;";
+        var version = Convert.ToInt32(command.ExecuteScalar());
+
+        // A database created before versioning began still has the original
+        // three columns and reports zero; treat it as version 1.
+        return version == 0 && HasColumn("kind") ? 2 : Math.Max(version, 1);
+    }
+
+    private bool HasColumn(string name, string table = "entries")
+    {
+        using var command = _connection.CreateCommand();
+        command.CommandText = "SELECT COUNT(*) FROM pragma_table_info($table) WHERE name = $name;";
+        command.Parameters.AddWithValue("$table", table);
+        command.Parameters.AddWithValue("$name", name);
+        return Convert.ToInt32(command.ExecuteScalar()) > 0;
+    }
+
+    private void Execute(string sql)
+    {
+        using var command = _connection.CreateCommand();
+        command.CommandText = sql;
+        command.ExecuteNonQuery();
+    }
+}

@@ -10,6 +10,8 @@
 # the data dir for a human look.
 #
 # Checks:
+#   - flow:reverse-enter-isolated         no activation, target, clipboard write or paste
+#   - flow:reverse-enter-lost             a late edit after focus loss cannot revive a closed session
 #   - flow:reverse-enter-button           the button sits right of the hint, shows the Enter
 #                                         glyph, takes no focus and is not a drag handle
 #   - flow:reverse-enter-follows-state    greyed while empty; on a settled translation it is
@@ -31,15 +33,17 @@ param([string]$Exe = '')
 if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
-$dataDir = Join-Path $env:TEMP 'shiyu-probe-run\reverse-enter'
+$dataDir = Join-Path $env:TEMP ('shiyu-probe-run\reverse-enter-' + [guid]::NewGuid().ToString('N'))
 & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
 $log = Join-Path $dataDir 'reverse-enter.log'
-Remove-Item $log -ErrorAction SilentlyContinue
 
-$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'reverse-enter' -ExtraEnv @{ SHIYU_FAKE_BACKEND = '1' }
+$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'reverse-enter' -ExtraEnv @{
+    SHIYU_PROBE_CLIPBOARD = '0'
+    SHIYU_FAKE_BACKEND = '1'
+}
 try {
     $deadline = (Get-Date).AddSeconds(40)
-    while (-not (Test-Path $log) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    while (-not (Test-Path $log) -and (Get-Date) -lt $deadline) { if ($p.WaitForExit(150)) { break } }
 } finally {
     if ($p) { Stop-ProbeApp $p }
 }
@@ -49,8 +53,16 @@ if (-not (Test-Path $log)) {
     return $script:Checks
 }
 
+$raw = @(Get-Content $log -Encoding UTF8)
+$isolated = $raw[-1] -ceq 'done' -and @($raw -cmatch '^isolated\|').Count -eq 1 -and
+    $raw -ccontains 'isolated|active=False|target=False|writes=0|pastes=0|visible=True' -and !($raw -match '^error=')
+Add-Check 'flow:reverse-enter-isolated' $(if ($isolated) { 'PASS' } else { 'FAIL' }) `
+    "$(@($raw -match '^(isolated\||error=)') -join ', ') log=$log"
+$lost = @($raw -cmatch '^lost\|').Count -eq 1 -and $raw -ccontains 'lost|visible=False|ending=True|status=Empty|armed=False|commit=False'
+Add-Check 'flow:reverse-enter-lost' $(if ($lost) { 'PASS' } else { 'FAIL' }) `
+    "closed before input: $(@($raw -match '^lost\|') -join ', ')"
 $lines = @{}
-foreach ($line in Get-Content $log) {
+foreach ($line in $raw) {
     if ($line -match '^([\w-]+)\|(.*)$') {
         $fields = @{}
         foreach ($pair in $Matches[2].Split('|')) {

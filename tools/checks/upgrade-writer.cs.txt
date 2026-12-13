@@ -1,0 +1,86 @@
+// Compiled by generate-upgrades.cs in a disposable copy of one historical
+// Core project. No reference to the current product is available here.
+using Microsoft.Data.Sqlite;
+using Shiyu.Core;
+
+var path = args[0];
+if (File.Exists(path)) throw new IOException("Fixture target is not empty.");
+#if SETTINGS
+var settings = new AppSettings
+{
+    TargetLanguage = "French",
+    Theme = AppTheme.Dark,
+    QuickBarHotkey = "Ctrl+Alt+9",
+    ImageRetentionDays = 7,
+    RecordImages = false,
+};
+void SetIfPresent(string name, object value)
+{
+    if (typeof(AppSettings).GetProperty(name) is { } prop)
+        prop.SetValue(settings, prop.PropertyType.IsEnum ? Enum.Parse(prop.PropertyType, (string)value) : value);
+}
+SetIfPresent("ContentFontSize", "Large");
+SetIfPresent("BarPinned", true);
+SetIfPresent("BarEdgeDock", true);
+SetIfPresent("HistoryRetentionDays", 90);
+SetIfPresent("HardwareAcceleration", false);
+settings.Save(path);
+#else
+var at = DateTimeOffset.UnixEpoch;
+using (var writer = EntryStore.Open(path))
+{
+    const string text = "会议记录 1042";
+#if V6
+    writer.Append(text, "fixture", at, "<b>1042</b>", @"{\rtf1 1042}");
+#else
+    writer.Append(text, "fixture", at);
+#endif
+    writer.Append("team@example.org", "fixture", at.AddSeconds(1));
+#if V2
+    var png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+#if V11
+    writer.AppendImage("截图", png, "sample.png", "fixture", at.AddSeconds(2), 640, 360);
+#else
+    writer.AppendImage("截图", png, "sample.png", "fixture", at.AddSeconds(2));
+#endif
+#endif
+#if V3
+    writer.SetPinned(1, true);
+    writer.AddTag(1, "工作");
+#endif
+#if V4
+    writer.SaveApplicationIcon("fixture", [9, 8, 7]);
+#endif
+#if V7
+    writer.AppendFiles(["fixture.txt"], "fixture", at.AddSeconds(3));
+#endif
+#if V8
+    writer.SetFavorite(1, true);
+    writer.SetNote(1, "沿用备注");
+#endif
+#if V9
+    writer.SetEntryGroup(1, writer.CreateGroup("项目甲", "甲"));
+#endif
+#if V10
+    writer.AppendTranslation("Meeting notes 1042", "Shiyu", at.AddSeconds(4), 1);
+#endif
+#if V15
+    writer.LogTranslation("example", "例子", TranslationOrigin.Panel, "standard", at.AddSeconds(5));
+#endif
+#if V16
+    writer.SetVocabulary(1, new VocabularyWord("example", null, "例子", "An example.", ["样本"]));
+#endif
+#if V17
+    writer.SetOcrText(3, "截图内容 712");
+#endif
+}
+SqliteConnection.ClearAllPools();
+var version = int.Parse(args[1]);
+using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+    { DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+db.Open();
+using var query = db.CreateCommand();
+query.CommandText = "PRAGMA user_version;";
+if (Convert.ToInt32(query.ExecuteScalar()) != (version == 1 ? 0 : version))
+    throw new InvalidDataException($"Wrong historical writer for schema {version}");
+#endif

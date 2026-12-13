@@ -106,22 +106,33 @@ public class StreamingTimeoutTests
         return pieces;
     }
 
-    [Fact]
-    public async Task A_slow_but_steady_stream_runs_longer_than_the_first_byte_budget()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_slow_but_steady_stream_runs_longer_than_the_first_byte_budget(bool complete)
     {
         // 20 events × 60 ms = 1.2 s total against a 300 ms first-byte budget:
         // only possible when the budget bounds waiting, not length.
         var body = string.Join("{{SPLIT}}",
             Enumerable.Range(0, 20).Select(i => $"data: {Chunk(i)}\n\n"));
+        if (complete) body += "data: [DONE]\n\n";
         using var backend = new OpenAiCompatibleBackend(
             Configured,
             httpClient: new HttpClient(new ScriptedHandler(TimeSpan.Zero, TimeSpan.FromMilliseconds(60), body)),
             firstByteTimeout: TimeSpan.FromMilliseconds(300),
             idleTimeout: TimeSpan.FromMilliseconds(500));
 
-        var pieces = await Drain(backend);
-
-        Assert.Equal(20, pieces.Count);
+        // The original EOF-only fixture must still deliver every chunk, but
+        // callers that file results must not mistake it for a complete reply.
+        var pieces = new List<string>();
+        var failure = await Record.ExceptionAsync(async () =>
+        {
+            await foreach (var part in backend.StreamAsync(new ModelRequest("sys", "user"), default))
+                pieces.Add(part);
+        });
+        Assert.Equal(Enumerable.Range(0, 20).Select(i => i.ToString()), pieces);
+        if (complete) Assert.Null(failure);
+        else Assert.Contains("提前结束", Assert.IsType<TranslationFailedException>(failure).Message);
     }
 
     [Fact]

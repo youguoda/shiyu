@@ -1,9 +1,8 @@
 namespace Shiyu.Core;
 
 /// <summary>
-/// 键位表覆盖的窗口（§5.2「各窗口的按键」）：窄条、设置、管理窗三列。
-/// 管理窗与窄条一套动词、跨窗同键，只有两处有意不同——没有粘贴目标
-/// （Enter 是复制）、Tab 留给焦点导航（标签 T）。
+/// 键位按实际接收输入的区域区分。历史和翻译记录虽是同一窗口，
+/// 但字母、预览等按键的含义并不相同。
 /// </summary>
 public enum KeySurface
 {
@@ -18,6 +17,8 @@ public enum KeySurface
     /// 全部从这列渲染（票 24 的静态表已收编于此）。
     /// </summary>
     Library,
+    TranslationLog,
+    ReverseInput,
 }
 
 /// <summary>
@@ -32,6 +33,8 @@ public enum KeySurfaceSet
     Bar = 1,
     Settings = 2,
     Library = 4,
+    TranslationLog = 8,
+    ReverseInput = 16,
 }
 
 /// <summary>
@@ -49,6 +52,8 @@ public enum KeySurfaceSet
 /// Ctrl+F，而键帽浮出时 Ctrl 正被按住，帽上只写 F。
 /// </param>
 /// <param name="Condition">按键成立的条件（"删除后的片刻内"），速查行如实转述。</param>
+/// <param name="Log">翻译记录独有的键；共用动作按历史列回落。</param>
+/// <param name="Reverse">反向输入的键，不继承卡片动作。</param>
 public sealed record KeyMapRow(
     string Id,
     string Name,
@@ -58,7 +63,9 @@ public sealed record KeyMapRow(
     string? Library = null,
     KeySurfaceSet On = KeySurfaceSet.Bar,
     string? Badge = null,
-    string? Condition = null);
+    string? Condition = null,
+    string? Log = null,
+    string? Reverse = null);
 
 /// <summary>
 /// 键位的单一来源（§5.2、O-42）：窗口内按键是一张静态表，全局热键按
@@ -78,8 +85,9 @@ public static class KeyMap
         // （EffectiveKey 回落 Bar）；只在与窄条真正不同处写：复制多了
         // Enter 主动作、删除认 Delete、撤销认 Ctrl+Z。
         new("search", "搜索", "E721", Bar: "Ctrl+F", Settings: "Ctrl+F",
-            On: KeySurfaceSet.Bar | KeySurfaceSet.Settings | KeySurfaceSet.Library, Badge: "F"),
+            On: KeySurfaceSet.Bar | KeySurfaceSet.Settings | KeySurfaceSet.Library | KeySurfaceSet.TranslationLog, Badge: "F"),
         new("paste", "粘贴（主动作）", "E77F", Bar: "Enter", Condition: "对选中的卡片"),
+        new("plain", "纯文本粘贴", "E8D2", Bar: "Ctrl+Enter", Condition: "选中文字卡片时，不带 HTML 和 RTF 格式"),
         new("open-result", "打开搜索结果（主动作）", "E721", Settings: "Enter",
             On: KeySurfaceSet.Settings, Condition: "搜索有结果时"),
 
@@ -87,15 +95,15 @@ public static class KeyMap
         // 命令栏与 ⋯ 菜单读同一批字母（Library 列回落 Bar）。
         new("copy", "复制", "E8C8", Bar: "C", Library: "C / Enter",
             On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
-        new("open", "打开", "E8E5", Bar: "O", On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
+        new("open", "打开", "E8E5", Bar: "O", Condition: "仅适用于可打开的条目"),
         new("pin", "置顶", "E718", Bar: "P", On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
         new("favorite", "收藏", "E735", Bar: "S", On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
         new("note", "备注", "E70B", Bar: "N", On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
         new("group", "归组", "E8B7", Bar: "G", On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
         new("delete", "删除", "E74D", Bar: "D", Library: "D / Delete",
-            On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
+            On: KeySurfaceSet.Bar | KeySurfaceSet.Library | KeySurfaceSet.TranslationLog),
         new("undo", "撤销", "E10E", Bar: "Z", Library: "Z / Ctrl+Z",
-            On: KeySurfaceSet.Bar | KeySurfaceSet.Library, Condition: "删除后的片刻内"),
+            On: KeySurfaceSet.Bar | KeySurfaceSet.Library | KeySurfaceSet.TranslationLog, Condition: "删除后的片刻内"),
         new("preview", "预览全文", "E823", Bar: "按住 Space",
             On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
         new("pin-preview", "钉住预览", "E718", Bar: "Ctrl+T", Condition: "开着的预览直接钉；没开就把选中的卡片钉成一扇，可同时钉多扇"),
@@ -107,24 +115,42 @@ public static class KeyMap
         new("favorite-filter", "只看收藏", "E734", Bar: "Alt+S"),
         new("tag", "标签", "E8EC", Bar: "Tab", Library: "T",
             On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
+        new("bar-commands", "切换操作区", Bar: "F6", Condition: "操作区内 Tab 选按钮，F6 返回搜索"),
 
-        // 管理窗独有的导航与窗口动作（§5.2 表 1 的管理窗列）。
-        new("move-selection", "移动选择", null, Library: "↑ ↓", On: KeySurfaceSet.Library),
-        new("extend-selection", "连选", null, Library: "Shift+↑ ↓", On: KeySurfaceSet.Library),
-        new("select-all", "全选", "E8FD", Library: "Ctrl+A", On: KeySurfaceSet.Library),
+        // 两个列表页共用导航和部分动作，字母 O 只在翻译记录中复制原文。
+        new("move-selection", "移动选择", Bar: "↑ ↓", On: KeySurfaceSet.Bar | KeySurfaceSet.Library | KeySurfaceSet.TranslationLog),
+        new("extend-selection", "连选", Library: "Shift+↑ / Shift+↓", On: KeySurfaceSet.Library | KeySurfaceSet.TranslationLog),
+        new("select-all", "全选", "E8FD", Library: "Ctrl+A", On: KeySurfaceSet.Library | KeySurfaceSet.TranslationLog),
         new("cycle-region", "区域循环", null, Library: "F6", On: KeySurfaceSet.Library),
-        new("close-window", "关闭窗口", null, Library: "Ctrl+W", On: KeySurfaceSet.Library),
+        new("close-window", "关闭窗口", null, Library: "Ctrl+W", On: KeySurfaceSet.Library | KeySurfaceSet.TranslationLog),
         new("switch-page", "切换页签", null, Library: "Ctrl+Tab", Condition: "剪贴板历史 / 翻译记录",
-            On: KeySurfaceSet.Library),
+            On: KeySurfaceSet.Library | KeySurfaceSet.TranslationLog),
+        new("copy-translation", "复制译文", "E8C8", Log: "C / Enter", On: KeySurfaceSet.TranslationLog),
+        new("copy-original", "复制原文", "E8C8", Log: "O", On: KeySurfaceSet.TranslationLog),
+
+        new("reverse-enter", "翻译或贴回", Reverse: "Enter", On: KeySurfaceSet.ReverseInput,
+            Condition: "改写先生成，再按一次贴回；查找表达时只复制"),
+        new("reverse-line", "换行", Reverse: "Shift+Enter", On: KeySurfaceSet.ReverseInput),
+        new("reverse-direction", "切换方向", Reverse: "Tab", On: KeySurfaceSet.ReverseInput,
+            Condition: "在输入框中使用；改写时切换输出语言"),
+        new("reverse-commands", "切换操作区", Reverse: "F6", On: KeySurfaceSet.ReverseInput,
+            Condition: "操作区用 Tab 或 Shift+Tab 选按钮，F6 返回输入"),
+        new("reverse-lookup", "查找表达", Reverse: "Ctrl+F", On: KeySurfaceSet.ReverseInput,
+            Condition: "在本地查找已保存的表达和术语"),
+        new("reverse-template", "切换提示词模板", Reverse: "Ctrl+E", On: KeySurfaceSet.ReverseInput,
+            Condition: "仅自备密钥模式"),
+        new("reverse-escape", "分层退出", Reverse: "Esc", On: KeySurfaceSet.ReverseInput,
+            Condition: "先退出查找或菜单；钉住时先取消钉住，同时取消待贴回"),
 
         // 两窗共用的教学与速查动作（§5.2 四级教学 L1）。
         new("hints", "显示键帽", "E765", Bar: "按住 Ctrl", Settings: "按住 Ctrl",
-            Condition: "窄条的卡片字母：搜索时按 Ctrl+字母，点卡片或空搜索按 ↑↓ 后直接按",
             On: KeySurfaceSet.Bar | KeySurfaceSet.Settings | KeySurfaceSet.Library),
-        new("cheatsheet", "键位速查", "E765", Settings: "? 或 F1", Library: "F1 / ?",
-            On: KeySurfaceSet.Settings | KeySurfaceSet.Library),
-        new("nav", "切换设置页", null, Settings: "Ctrl+1–6", On: KeySurfaceSet.Settings),
-        new("escape", "分层退出", null, Bar: "Esc", On: KeySurfaceSet.Bar | KeySurfaceSet.Library),
+        new("cheatsheet", "键位速查", "E765", Settings: "F1 / ?", Library: "F1 / ?", Log: "F1",
+            Condition: "输入文字时请用 F1",
+            On: KeySurfaceSet.Settings | KeySurfaceSet.Library | KeySurfaceSet.TranslationLog),
+        new("nav", "切换设置页", null, Settings: $"Ctrl+1–{SettingsSchema.Tree.Count}", On: KeySurfaceSet.Settings),
+        new("search-move", "选择搜索结果", Settings: "↑ ↓", On: KeySurfaceSet.Settings),
+        new("escape", "分层退出", null, Bar: "Esc", On: KeySurfaceSet.Bar | KeySurfaceSet.Library | KeySurfaceSet.TranslationLog),
     ];
 
     /// <summary>托盘菜单里全局动作的行文（§5.2 的菜单结构）。</summary>
@@ -151,8 +177,8 @@ public static class KeyMap
         => string.IsNullOrWhiteSpace(text) ? null : text.Trim();
 
     /// <summary>
-    /// Win32 托盘菜单的一行：标签 + 制表符 + 加速键（菜单惯例里 \t 之后的
-    /// 文本右对齐成列）。未设键的行只有标签——空列比没列诚实。
+    /// 静态配置预览，未设键的行只有标签。此处无法得知注册是否成功；
+    /// 实际托盘菜单的加速键必须读取 SettingsStore.RegisteredHotkeys()。
     /// </summary>
     public static string TrayMenuLine(HotkeyAction action, AppSettings settings)
         => Combination(action, settings) is { Length: > 0 } key
@@ -160,8 +186,8 @@ public static class KeyMap
             : TrayLabel(action);
 
     /// <summary>
-    /// 悬停托盘按钮与 ⋯ 菜单的字母（键帽、tooltip、加速键列三处共用）。
-    /// 没有字母的动作（粘贴走 Enter、纯文本/定位无键）给 null。
+    /// 悬停按钮的小键帽只显示单个字母。粘贴和纯文本粘贴保留图标，
+    /// 菜单与工具提示另用 HintKey 展示 Enter 和 Ctrl+Enter。
     /// </summary>
     public static string? TrayKey(string actionId) => actionId switch
     {
@@ -184,21 +210,9 @@ public static class KeyMap
     public static string CheatSheetLine(KeyMapRow row)
     {
         var surfaces = new List<string>();
-        if (row.Bar is { Length: > 0 })
+        foreach (var surface in Enum.GetValues<KeySurface>())
         {
-            surfaces.Add($"窄条 {row.Bar}");
-        }
-
-        if (row.Settings is { Length: > 0 })
-        {
-            surfaces.Add($"设置 {row.Settings}");
-        }
-
-        // 历史窗口与窄条同键的行走回落（EffectiveKey），速查行不重复印一遍
-        // 相同的键；只有 Library 列真正写了不同键的行才多一段。
-        if (row.Library is { Length: > 0 } && row.Library != row.Bar)
-        {
-            surfaces.Add($"历史 {row.Library}");
+            if (EffectiveKey(row, surface) is { } key) surfaces.Add($"{SurfaceName(surface)} {key}");
         }
 
         var line = $"{row.Name}：{string.Join(" · ", surfaces)}";
@@ -213,17 +227,26 @@ public static class KeyMap
     public static KeyMapRow? Find(string id)
         => Rows.FirstOrDefault(row => row.Id == id);
 
-    /// <summary>
-    /// 一个动作在某个窗上真正生效的键：管理窗与窄条同键的行走 Bar 回落
-    /// （行里不写 Library 列），其余窗直接取自己的列。键帽、菜单加速键列、
-    /// 各窗速查都从这里取，与 <see cref="AutomationName"/> 同一口径。
-    /// </summary>
+    public static string SurfaceName(KeySurface surface) => surface switch
+    {
+        KeySurface.Bar => "窄条",
+        KeySurface.Library => "历史",
+        KeySurface.TranslationLog => "翻译记录",
+        KeySurface.ReverseInput => "反向输入",
+        KeySurface.Settings => "设置",
+        _ => throw new ArgumentOutOfRangeException(nameof(surface)),
+    };
+
+    /// <summary>先判断动作是否属于当前页面，再解析共享按键。设置和反向输入不继承列表键。</summary>
     public static string? EffectiveKey(KeyMapRow row, KeySurface surface)
         => surface switch
         {
-            KeySurface.Settings => row.Settings,
-            KeySurface.Library => row.Library ?? row.Bar,
-            _ => row.Bar,
+            KeySurface.Bar when row.On.HasFlag(KeySurfaceSet.Bar) => row.Bar,
+            KeySurface.Settings when row.On.HasFlag(KeySurfaceSet.Settings) => row.Settings,
+            KeySurface.Library when row.On.HasFlag(KeySurfaceSet.Library) => row.Library ?? row.Bar,
+            KeySurface.TranslationLog when row.On.HasFlag(KeySurfaceSet.TranslationLog) => row.Log ?? row.Library ?? row.Bar,
+            KeySurface.ReverseInput when row.On.HasFlag(KeySurfaceSet.ReverseInput) => row.Reverse,
+            _ => null,
         };
 
     /// <summary>
@@ -239,14 +262,7 @@ public static class KeyMap
             return null;
         }
 
-        var flag = surface switch
-        {
-            KeySurface.Settings => KeySurfaceSet.Settings,
-            KeySurface.Library => KeySurfaceSet.Library,
-            _ => KeySurfaceSet.Bar,
-        };
-
-        if (!row.On.HasFlag(flag) || EffectiveKey(row, surface) is not { Length: > 0 } key)
+        if (EffectiveKey(row, surface) is not { Length: > 0 } key)
         {
             return null;
         }
@@ -261,18 +277,7 @@ public static class KeyMap
     /// （同键不重写）由 <see cref="EffectiveKey"/> 判定，两件事分开。
     /// </summary>
     public static IReadOnlyList<KeyMapRow> ForSurface(KeySurface surface)
-    {
-        var flag = surface switch
-        {
-            KeySurface.Settings => KeySurfaceSet.Settings,
-            KeySurface.Library => KeySurfaceSet.Library,
-            _ => KeySurfaceSet.Bar,
-        };
-
-        return Rows
-            .Where(row => row.On.HasFlag(flag) && EffectiveKey(row, surface) is { Length: > 0 })
-            .ToList();
-    }
+        => Rows.Where(row => EffectiveKey(row, surface) is { Length: > 0 }).ToList();
 
     /// <summary>
     /// 辅助技术念出的控件名（票 27 / U-29）：动作名带键，"复制（C）"。

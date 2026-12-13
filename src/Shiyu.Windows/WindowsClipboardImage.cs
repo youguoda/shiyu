@@ -21,7 +21,7 @@ namespace Shiyu.Windows;
 /// transform WPF's own clipboard reader performs internally — is the
 /// fallback.
 /// </summary>
-public sealed class WindowsClipboardImage : IClipboardImage
+public sealed partial class WindowsClipboardImage : IClipboardImage
 {
     /// <summary>
     /// Wide enough to recognise a screenshot at a glance in the list, small

@@ -39,13 +39,17 @@
             <ScrollViewer x:Name="PageScroller" VerticalScrollBarVisibility="Visible"
                           HorizontalScrollBarVisibility="Disabled"/>
 
-            <!-- 搜索结果弹层（§6.3）：最多 8 行，带面包屑；Enter 跳转并脉冲。 -->
+            <!-- 搜索结果带面包屑；短窗可滚动，键盘选中项始终在视口里。 -->
             <Border x:Name="ResultsHost" Visibility="Collapsed"
                     VerticalAlignment="Top" Margin="0,6,32,0" MaxHeight="360"
                     Background="{DynamicResource Brush.Surface}"
                     BorderBrush="{DynamicResource Brush.Border}" BorderThickness="1"
                     CornerRadius="{DynamicResource Radius.Overlay}" Padding="4">
-                <StackPanel x:Name="ResultsList"/>
+                <ScrollViewer x:Name="ResultsScroller" HorizontalScrollBarVisibility="Disabled"
+                              VerticalScrollBarVisibility="Auto" Focusable="False"
+                              AutomationProperties.Name="设置搜索结果">
+                    <StackPanel x:Name="ResultsList"/>
+                </ScrollViewer>
             </Border>
         </Grid>
     </Grid>

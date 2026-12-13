@@ -10,3 +10,12 @@
 动手前先确认面板关闭时是否真的会取消这条查询。
 
 ## Comments
+
+2026-12-12 · 回查 `2032689`：旧面板没有把可取消令牌传给词典调用，关窗只是拒收结果。
+不能凭当时一行 `TaskCanceledException` 判断是用户取消还是超时。现在 `DictionaryCardSession` 为每轮查询持有令牌，
+换词、停止、切改写、关窗会取消正在进行的阶段；切回时复用已经拿到的卡，只续取未完成部分。
+主动停止后即使连接以网络异常收尾，也不记故障、不继续请求备用词典。独立超时和网络故障仍带 `leg`。
+
+`DictionaryCancellationTests` 和 `DictionaryCardSessionTests` 验证取消、超时与迟到。仓库内 Release 的
+`FullyQualifiedName~Dictionary` 共 113 项通过（含随包离线词典）；Debug `panel-templates` 的
+`panel-dictionary-cancel`、`panel-dictionary-resume` 已在隔离窗口通过。后端若自行忽略取消，仍须等它退出才释放资源。

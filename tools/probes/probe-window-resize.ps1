@@ -30,10 +30,13 @@ $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\window-resize'
 $log = Join-Path $dataDir 'window-resize.log'
 Remove-Item $log -ErrorAction SilentlyContinue
 
-$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'window-resize' -ExtraEnv @{ SHIYU_FAKE_BACKEND = '1' }
+$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'window-resize' -ExtraEnv @{ SHIYU_FAKE_BACKEND = '1'; SHIYU_PROBE_CLIPBOARD = '0' }
 try {
     $deadline = (Get-Date).AddSeconds(90)
-    while (-not (Test-Path $log) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
+        if ((Test-Path $log) -and (Select-String -LiteralPath $log -Pattern '^done$' -Quiet)) { break }
+        Start-Sleep -Milliseconds 500
+    }
 } finally {
     if ($p) { Stop-ProbeApp $p }
 }
@@ -43,8 +46,9 @@ if (-not (Test-Path $log)) {
     return $script:Checks
 }
 
+$raw = @(Get-Content $log -Encoding UTF8)
 $lines = @{}
-foreach ($line in Get-Content $log -Encoding UTF8) {
+foreach ($line in $raw) {
     if ($line -match '^(\w+)\|(.*)$') {
         $fields = @{}
         foreach ($pair in $Matches[2].Split('|')) {
@@ -59,6 +63,11 @@ if ($lines['error']) {
     foreach ($n in $names) { Add-Check $n 'FAIL' ("the command threw {0}: {1}" -f $lines['error']['type'], $lines['error']['message']) }
     return $script:Checks
 }
+if ($raw.Count -ne 4 -or $raw[-1] -cne 'done' -or !$lines.ContainsKey('panel') -or
+    !$lines.ContainsKey('reverse') -or !$lines.ContainsKey('bar')) {
+    foreach ($n in $names) { Add-Check $n 'FAIL' 'incomplete or duplicate resize log' }
+    return $script:Checks
+}
 
 function Size([string]$Text) {
     if ($Text -match '^(-?\d+)x(-?\d+)$') { return @([double]$Matches[1], [double]$Matches[2]) }
@@ -67,7 +76,10 @@ function Size([string]$Text) {
 
 function Near([double]$A, [double]$B, [double]$Slack = 2) { return [math]::Abs($A - $B) -le $Slack }
 
-function Show($Key) { if ($lines[$Key]) { ($lines[$Key].GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', ' } else { "no $Key line" } }
+function Show($Key) {
+    if (!$lines[$Key].Count) { return "$Key window missing or no dimensions reported" }
+    ($lines[$Key].GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ', '
+}
 
 # Panel / reverse: the drag shows (+dx, +dy) live; after release the width stays, the height is
 # back to fitting the short content (at most the dragged height), and both are saved.

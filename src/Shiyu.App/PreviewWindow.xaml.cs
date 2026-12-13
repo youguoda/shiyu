@@ -48,7 +48,7 @@ internal partial class PreviewWindow : Window
     private readonly BackfillGate _backfills = new();
 
     /// <summary>The file-row views, for restyling when the probes answer.</summary>
-    private readonly List<(string Path, TextBlock Name)> _fileRows = [];
+    private readonly List<(FileRow File, TextBlock Name)> _fileRows = [];
 
     /// <summary>The entry the panel is showing right now.</summary>
     public long CardId { get; private set; }
@@ -64,16 +64,31 @@ internal partial class PreviewWindow : Window
     public PreviewWindow(FileTypeIcons fileIcons, FileExistenceCache fileProbe)
     {
         InitializeComponent();
+        System.Windows.Automation.AutomationProperties.SetItemStatus(PinButton, "未钉住");
         _fileIcons = fileIcons;
         _fileProbe = fileProbe;
 
         // 变换组只建一次：滚轮/拖拽每拍原地改值（每拍 new 一组既造垃圾又整幅失效重绘）。
         _imageTransform.Children.Add(_imageScaleTransform);
         _imageTransform.Children.Add(_imageOriginTransform);
+        ImageHost.SizeChanged += (_, _) =>
+        {
+            if (_usesRegions) ApplyImageTransform();
+        };
+        ((FrameworkElement)ImageHost.Parent).SizeChanged += (_, _) => RefreshDetail();
+        Closed += (_, _) =>
+        {
+            StopSlide();
+            _backfills.Invalidate();
+            CancelWheel();
+            _zoomSettle?.Stop();
+            CancelDetail();
+            ImageHost.Source = null;
+        };
         EditHost.TextChanged += (_, _) =>
         {
             DraftState.Visibility = HasEditedText ? Visibility.Visible : Visibility.Collapsed;
-            DiscardChoice.Visibility = Visibility.Collapsed;
+            if (DiscardChoice.IsVisible) SetDiscardChoice(false);
         };
     }
 
@@ -115,7 +130,11 @@ internal partial class PreviewWindow : Window
         MouseLeftButtonDown += OnWorkbenchDragWindow;
         MouseMove += OnWorkbenchMove;
         MouseLeftButtonUp += OnWorkbenchRelease;
-        ImageHost.LostMouseCapture += (_, _) => _imageDragging = false;
+        ImageHost.LostMouseCapture += (_, _) =>
+        {
+            _imageDragging = false;
+            RefreshDetail();
+        };
         EditHost.KeyDown += OnWorkbenchEditKey;
     }
 
@@ -148,11 +167,9 @@ internal partial class PreviewWindow : Window
     /// in physical pixels. The size is decided first, the position second, and
     /// the content last — the shape never changes once on screen.
     ///
-    /// The DPI scale comes from the caller: before this window's first show it
-    /// has no presentation source of its own to read one from, and a guessed
-    /// 1.0 would place a 1.5x panel as if it were a third narrower.
+    /// Both scale and work area belong to the anchor, not a previous HWND.
     /// </summary>
-    public void ShowFor(BarCard card, ScreenRect anchor, bool slide, double scaleX, double scaleY, ZBand band)
+    public void ShowFor(BarCard card, ScreenRect anchor, bool slide, ZBand band)
     {
         // Band first, before anything can create the handle: birth style,
         // WPF's own Topmost, and every SetWindowPos below all read it, so the
@@ -162,10 +179,11 @@ internal partial class PreviewWindow : Window
 
         // Called back mid fade-out (Space released and pressed again within
         // the fade): the panel stays, so the fade must not finish by hiding it.
-        if (_takingDown)
+        var resuming = _takingDown;
+        if (resuming)
         {
             _takingDown = false;
-            BeginAnimation(OpacityProperty, null);
+            Motion.CancelFade(this);
             Opacity = 1;
         }
 
@@ -189,16 +207,13 @@ internal partial class PreviewWindow : Window
             TransientWindow.MakeNonActivating(new System.Windows.Interop.WindowInteropHelper(this).Handle, _band);
         }
 
-        var work = ScreenGeometry.WorkAreaAt(new ScreenPoint(
-            (anchor.Left + anchor.Right) / 2,
-            (anchor.Top + anchor.Bottom) / 2));
-        ImageBounds = PreviewSizing.ImageBounds(work.Width / scaleX, work.Height / scaleY);
-        _workArea = work;
-        _workScale = (scaleX, scaleY);
-
-        var (width, height) = Measure(card, scaleX);
-        Width = width;
-        Height = height;
+        StopSlide();
+        var monitor = ScreenGeometry.LayoutAround(anchor);
+        var changedMonitor = _monitor != monitor;
+        UseMonitor(monitor, ShowsTeaching(card));
+        var (width, height) = Measure(card, monitor.ScaleX);
+        Width = monitor.FitWidth(width);
+        Height = Math.Min(height, monitor.HeightDip);
 
         var wasVisible = IsVisible;
 
@@ -207,23 +222,23 @@ internal partial class PreviewWindow : Window
         // thumbnail back over an original that had already landed and dropped
         // the decode in flight — at a key repeat's pace the picture flickered
         // between blurry and sharp (用户实录 2026-10-09).
-        if (!wasVisible || !ReferenceEquals(card, _shown))
+        if (!wasVisible || resuming || !ReferenceEquals(card, _shown) || changedMonitor)
         {
             // Everything this panel had in flight describes the previous card;
             // its results are dropped the moment the panel moves on (O-36).
             _backfills.Invalidate();
             _fullOriginalFor = null;
-            Fill(card, scaleX);
+            Fill(card, monitor.ScaleX);
             _shown = card;
             CardId = card.Id;
         }
 
         var placed = PreviewPlacement.Place(
             anchor,
-            (int)Math.Ceiling(width * scaleX),
-            (int)Math.Ceiling(height * scaleY),
-            work,
-            gap: (int)Math.Round(PreviewPlacement.Gap * scaleX));
+            monitor.PixelsX(Width),
+            monitor.PixelsY(Height),
+            monitor.Work,
+            gap: (int)Math.Round(PreviewPlacement.Gap * monitor.ScaleX));
 
         if (!wasVisible)
         {
@@ -239,7 +254,7 @@ internal partial class PreviewWindow : Window
             return;
         }
 
-        if (slide && UiAnimation.Allowed())
+        if (slide && !changedMonitor && Motion.Allowed)
         {
             // A retarget glides: the same panel carried across reads as one
             // continuous thing, where a close-and-reopen reads as flicker.
@@ -257,6 +272,12 @@ internal partial class PreviewWindow : Window
 
     private System.Windows.Threading.DispatcherTimer? _slide;
 
+    private void StopSlide()
+    {
+        _slide?.Stop();
+        Motion.Cancel(this);
+    }
+
     /// <summary>
     /// Lerps the window to its new spot with SetWindowPos over the standard
     /// fast duration — reduced motion lands here as one instant step, the
@@ -264,8 +285,6 @@ internal partial class PreviewWindow : Window
     /// </summary>
     private void SlideTo(ScreenPoint target)
     {
-        _slide?.Stop();
-
         var handle = new WindowInteropHelper(this).Handle;
         if (Shiyu.Windows.WindowRects.TryGet(handle, out var current))
         {
@@ -280,13 +299,18 @@ internal partial class PreviewWindow : Window
                 Interval = TimeSpan.FromMilliseconds(16),
             };
 
+            void Land()
+            {
+                StopSlide();
+                if (IsVisible && !Pinned && !_takingDown) Step(target);
+            }
+            Motion.Track(this, Land);
             _slide.Tick += (_, _) =>
             {
                 var elapsed = clock.Elapsed;
                 if (elapsed >= duration)
                 {
-                    _slide.Stop();
-                    Step(target);
+                    Land();
                     return;
                 }
 
@@ -325,17 +349,18 @@ internal partial class PreviewWindow : Window
             return;
         }
 
+        StopSlide();
         Pinned = false;
+        _takingDown = true;
 
         // 工作台随会话结束：编辑框（含草稿）、芯片、色块、缩放全还原；图钉与元信息行
         // 一并复位——强拆（删卡）也走这里，否则下一张预览带着上一张的样子（票 29）。
+        _backfills.Invalidate();
         TeardownWorkbench();
         UpdatePinVisual();
 
-        _takingDown = true;
         TemporaryPreviewEnded?.Invoke();
-        var fade = Motion.Fade(0);
-        fade.Completed += (_, _) =>
+        Motion.FadeOut(this, () =>
         {
             if (!_takingDown)
             {
@@ -347,8 +372,16 @@ internal partial class PreviewWindow : Window
             BeginAnimation(OpacityProperty, null);
             Opacity = 1;
             Hide();
-        };
-        BeginAnimation(OpacityProperty, fade);
+            // Only after the fade really ends. A retarget during the fade
+            // still owns its new card, and a pinned preview never comes here.
+            if (IsVisible) return;
+            _shown = null;
+            CardId = 0;
+            TextBody.Text = string.Empty;
+            FilesBody.Children.Clear();
+            _fileRows.Clear();
+            ImageHost.Source = null;
+        });
     }
 
     // --- 钉住（用户需求 2026-10-19）：钉着就不随悬停收起，一直在屏幕最上 ---------
@@ -391,6 +424,8 @@ internal partial class PreviewWindow : Window
             return;
         }
 
+        // 悬停切卡的最后几帧不能把已经钉住、拖走的工作台拉回旧锚点。
+        StopSlide();
         Pinned = true;
 
         // 会话式窗口化：摘掉「永不激活」，点击与打字才进得来（用户点钉就是授权）。
@@ -405,8 +440,8 @@ internal partial class PreviewWindow : Window
     {
         if (HasEditedText)
         {
-            DiscardChoice.Visibility = Visibility.Visible;
-            KeepDraft.Focus();
+            SetDiscardChoice(true);
+            FocusWorkbench(KeepDraft);
             return;
         }
         CloseWorkbench();
@@ -422,15 +457,52 @@ internal partial class PreviewWindow : Window
         }
     }
 
-    private void OnDiscardDraft(object sender, RoutedEventArgs e) => CloseWorkbench();
+    private void SetDiscardChoice(bool asking)
+    {
+        HeaderRow.IsEnabled = ActionRow.IsEnabled = EditHost.IsEnabled = !asking;
+        DiscardChoice.Visibility = asking ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void FocusWorkbench(UIElement element)
+    {
+        FocusManager.SetFocusedElement(this, element);
+        if (IsActive) element.Focus();
+    }
+
+    private void OnWorkbenchCommandKey(object sender, KeyEventArgs e)
+    {
+        if (!Pinned || _square || e.Handled || e.Key == Key.ImeProcessed) return;
+        if (DiscardChoice.IsVisible)
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                if (!e.IsRepeat) OnResumeEdit(this, e);
+            }
+            else if (e.Key == Key.F6 || (e.Key == Key.Enter && e.IsRepeat)) e.Handled = true;
+            return;
+        }
+        if (e.Key != Key.F6 || Keyboard.Modifiers != ModifierKeys.None) return;
+        e.Handled = true;
+        if (e.IsRepeat) return;
+        if (e.OriginalSource == EditHost && EditResultButton.IsVisible) FocusWorkbench(EditResultButton);
+        else if (EditHost.IsVisible) FocusWorkbench(EditHost);
+        else if (ResumeEdit.IsVisible) FocusWorkbench(ResumeEdit);
+        else if (PinButton.IsVisible) FocusWorkbench(PinButton);
+    }
+
+    private void OnDiscardDraft(object sender, RoutedEventArgs e)
+    {
+        if (DiscardChoice.IsVisible && HasEditedText) CloseWorkbench();
+    }
 
     private void OnResumeEdit(object sender, RoutedEventArgs e)
     {
-        DiscardChoice.Visibility = Visibility.Collapsed;
+        SetDiscardChoice(false);
         ResumeEdit.Visibility = Visibility.Collapsed;
         TextHost.Visibility = Visibility.Collapsed;
         EditHost.Visibility = Visibility.Visible;
-        EditHost.Focus();
+        FocusWorkbench(EditHost);
     }
 
     private void CloseWorkbench()
@@ -443,11 +515,13 @@ internal partial class PreviewWindow : Window
 
     private void UpdatePinVisual()
     {
+        PinButton.Focusable = Pinned;
         PinGlyphFull.Visibility = Pinned ? Visibility.Visible : Visibility.Collapsed;
         PinGlyphEmpty.Visibility = Pinned ? Visibility.Collapsed : Visibility.Visible;
         var state = Pinned ? "已钉住 · 点击取消并关闭预览" : "钉住预览（Ctrl+T）";
         PinButton.ToolTip = state;
         System.Windows.Automation.AutomationProperties.SetName(PinButton, state);
+        System.Windows.Automation.AutomationProperties.SetItemStatus(PinButton, Pinned ? "已钉住" : "未钉住");
 
         // 干净模式：钉着只留预览正文，元信息行与教学行都收。
         WhenText.Visibility = Pinned ? Visibility.Collapsed : Visibility.Visible;
@@ -461,7 +535,7 @@ internal partial class PreviewWindow : Window
     {
         if (_shown is not { Kind: EntryKind.Text } card) return;
         App.EditResult(EditHost.IsVisible && EditHost.SelectionLength > 0
-            ? EditHost.SelectedText : EditHost.Text, card.SourceApp);
+            ? EditHost.SelectedText : EditHost.Text, card.SourceApp, card.Expression?.SourceApp);
     }
 
     /// <summary>
@@ -549,7 +623,8 @@ internal partial class PreviewWindow : Window
                 System.Windows.Controls.Primitives.ButtonBase.ClickEvent,
                 new RoutedEventHandler((_, args) =>
                 {
-                    if (args.OriginalSource is System.Windows.Controls.Button { DataContext: WorkbenchChip chip }
+                    if (Pinned && !DiscardChoice.IsVisible
+                        && args.OriginalSource is System.Windows.Controls.Button { DataContext: WorkbenchChip chip }
                         && _shown is { } card)
                     {
                         var text = WorkbenchText();
@@ -578,7 +653,7 @@ internal partial class PreviewWindow : Window
             // 关掉悬停教学时，初次测量没有给底部动作留位置。钉住不能挤掉正文。
             var extra = ShowsTeaching(card) ? 0 : TeachRowHeight;
             var width = isText ? Math.Max(Width, 320) : Width;
-            var height = Math.Min(Height + extra, _workArea.Height / _workScale.Y);
+            var height = Math.Min(Height + extra, _monitor.HeightDip);
             if (width != Width || height != Height)
             {
                 ResizeAround(width, height, 0, 0);
@@ -589,9 +664,11 @@ internal partial class PreviewWindow : Window
     private void TeardownWorkbench()
     {
         CancelWheel();
+        CancelDetail();
         EditHost.Text = string.Empty;   // 草稿不跨显示——下一张不许带着上一张的编辑。
         _savedDraft = string.Empty;
-        DraftState.Visibility = ResumeEdit.Visibility = DiscardChoice.Visibility = Visibility.Collapsed;
+        SetDiscardChoice(false);
+        DraftState.Visibility = ResumeEdit.Visibility = Visibility.Collapsed;
         Root.Padding = ReadingPadding;
         ActionRow.Items.Clear();
         ActionRow.Visibility = Visibility.Collapsed;
@@ -628,6 +705,15 @@ internal partial class PreviewWindow : Window
         _imageScaleTransform.ScaleY = _overflow;
         _imageOriginTransform.X = _imageOrigin.X;
         _imageOriginTransform.Y = _imageOrigin.Y;
+        if (_usesRegions && !_square && _overflow > 1.001 && ImageHost.ActualWidth > 0 && ImageHost.ActualHeight > 0)
+        {
+            // A rounded 20-pixel short edge can otherwise cost hundreds of
+            // pixels on the long edge. Map both axes to the actual source.
+            _imageScaleTransform.ScaleX = _natural.Width * _zoom / ImageHost.ActualWidth;
+            _imageScaleTransform.ScaleY = _natural.Height * _zoom / ImageHost.ActualHeight;
+            _imageOriginTransform.X = Math.Round(_imageOrigin.X * _deviceScale) / _deviceScale;
+            _imageOriginTransform.Y = Math.Round(_imageOrigin.Y * _deviceScale) / _deviceScale;
+        }
         if (!ReferenceEquals(ImageHost.RenderTransform, _imageTransform))
         {
             ImageHost.RenderTransform = _imageTransform;
@@ -636,12 +722,13 @@ internal partial class PreviewWindow : Window
         RenderOptions.SetBitmapScalingMode(
             ImageHost, _overflow > 1.001 || _zoomingUntil > Environment.TickCount64 ? BitmapScalingMode.Linear : BitmapScalingMode.HighQuality);
 
-        // 显示出来的像素比解码出来的多了：换原图的全部像素，放大才是真像素。
-        var shownPixels = _natural.Width * _zoom * Math.Max(1.0, _deviceScale);
-        if (_zoom > _fitZoom * 1.001 && ImageHost.Source is BitmapSource source && shownPixels > source.PixelWidth + 1)
+        var shownPixels = Math.Max(_natural.Width, _natural.Height) * _zoom * Math.Max(1.0, _deviceScale);
+        if (!_square && _zoom > _fitZoom * 1.001 && ImageHost.Source is BitmapSource source
+            && shownPixels > Math.Max(source.PixelWidth, source.PixelHeight) + 1)
         {
             LoadFullOriginal();
         }
+        RefreshDetail();
     }
 
     // --- 弹窗跟着图片走（用户需求 2026-10-28）---------------------------------------------
@@ -652,15 +739,40 @@ internal partial class PreviewWindow : Window
             PreviewSizing.ChromeVertical + (Pinned || TeachHost.Visibility == Visibility.Visible ? TeachRowHeight : 0));
 
     /// <summary>预览所在屏的工作区（物理像素）与它的缩放：图片框能长到多大、窗口往哪儿收，都看它。</summary>
-    private ScreenRect _workArea;
+    private MonitorLayout _monitor;
 
-    private (double X, double Y) _workScale = (1, 1);
+    private void UseMonitor(MonitorLayout monitor, bool extraRow)
+    {
+        _monitor = monitor;
+        var (w, h) = PreviewSizing.ImageBounds(monitor.WidthDip, monitor.HeightDip);
+        ImageBounds = (Math.Max(PreviewSizing.MinWidth, monitor.FitWidth(w)),
+            Math.Max(PreviewSizing.MinHeight, Math.Min(h, monitor.HeightDip - (extraRow ? TeachRowHeight : 0))));
+    }
+
+    // 钉住的窗口不再跟随窄条。只更新屏幕与缩放，不重新 Fill 卡片或重开编辑器。
+    private void FinishWorkbenchDrag(bool moved)
+    {
+        if (!moved || !Pinned || !IsVisible || _shown is not { } card
+            || !WindowRects.TryGet(new WindowInteropHelper(this).Handle, out var rect)) return;
+
+        var monitor = ScreenGeometry.LayoutAround(rect);
+        var changed = monitor != _monitor;
+        UseMonitor(monitor, extraRow: true);
+        if (changed && card.Kind == EntryKind.Image && card.PixelWidth > 0 && card.PixelHeight > 0)
+        {
+            CancelWheel();
+            UpdateImageMetrics(card, monitor.ScaleX);
+            if (_square) EnterSquare();
+            else SetZoom(_zoom, anchor: null, keepPosition: true);
+        }
+        ResizeAround(Width, Height, 0, 0);
+    }
 
     /// <summary>
     /// 缩放到 <paramref name="zoom"/>：光标下（<paramref name="anchor"/>，图片内容坐标；null = 框中心）那一点的
     /// 图像位置不动。框贴着图时挪窗口来保持，框停在上限后改框内平移。窗口最后收进工作区。
     /// </summary>
-    private void SetZoom(double zoom, Point? anchor, bool deferShrink = false)
+    private void SetZoom(double zoom, Point? anchor, bool deferShrink = false, bool keepPosition = false)
     {
         if (_natural.Width <= 0 || _natural.Height <= 0)
         {
@@ -668,17 +780,42 @@ internal partial class PreviewWindow : Window
         }
 
         var (chromeWidth, chromeHeight) = ImageChrome();
-        var maxWidth = _workArea.Width / _workScale.X * 0.96 - chromeWidth;
-        var maxHeight = _workArea.Height / _workScale.Y * 0.96 - chromeHeight;
+        var maxWidth = _monitor.WidthDip * 0.96 - chromeWidth;
+        var maxHeight = _monitor.HeightDip * 0.96 - chromeHeight;
         var (boxWidth, boxHeight, overflow) =
-            PreviewImageZoom.Layout(_natural.Width, _natural.Height, zoom, maxWidth, maxHeight, _deviceScale);
+            PreviewImageZoom.Layout(_natural.Width, _natural.Height, zoom, maxWidth, maxHeight, _deviceScale,
+                cropToViewport: _usesRegions);
 
-        // 光标下的那一点：内容坐标 p → 框里的位置 q = origin + overflow × p，图上的比例 f = p ÷ 旧框。
+        // 用已绘制的两轴变换还原锚点。区域图短边可能已完整显示，只有长边需要平移。
         var oldWidth = ImageHost.ActualWidth > 0 ? ImageHost.ActualWidth : boxWidth;
         var oldHeight = ImageHost.ActualHeight > 0 ? ImageHost.ActualHeight : boxHeight;
         var p = anchor ?? new Point(oldWidth / 2, oldHeight / 2);
         var (fx, fy) = (p.X / oldWidth, p.Y / oldHeight);
-        var (qx, qy) = (_imageOrigin.X + _overflow * p.X, _imageOrigin.Y + _overflow * p.Y);
+        var q = _imageTransform.Transform(p);
+        var (qx, qy) = (q.X, q.Y);
+
+        // A screen-wide cap alone is insufficient: at an edge the window
+        // cannot grow symmetrically around the pointer. Let the viewport
+        // take only the reachable area, keeping the requested pixel scale.
+        if (anchor is not null && (boxWidth > oldWidth || boxHeight > oldHeight)
+            && WindowRects.TryGet(new WindowInteropHelper(this).Handle, out var rect))
+        {
+            var work = _monitor.Work;
+            var padX = Math.Max(0, ActualWidth - chromeWidth - oldWidth) / 2;
+            var padY = Math.Max(0, ActualHeight - chromeHeight - oldHeight) / 2;
+            var displayedWidth = _natural.Width * zoom;
+            var displayedHeight = _natural.Height * zoom;
+            var reachableWidth = PreviewImageZoom.AnchoredExtent(oldWidth, displayedWidth, qx - fx * displayedWidth,
+                (rect.Left - work.Left) / _monitor.ScaleX + padX, (work.Right - rect.Right) / _monitor.ScaleX + padX);
+            var reachableHeight = PreviewImageZoom.AnchoredExtent(oldHeight, displayedHeight, qy - fy * displayedHeight,
+                (rect.Top - work.Top) / _monitor.ScaleY + padY, (work.Bottom - rect.Bottom) / _monitor.ScaleY + padY);
+            if (reachableWidth < boxWidth || reachableHeight < boxHeight)
+            {
+                (boxWidth, boxHeight, overflow) = PreviewImageZoom.Layout(_natural.Width, _natural.Height, zoom,
+                    Math.Min(maxWidth, reachableWidth), Math.Min(maxHeight, reachableHeight), _deviceScale,
+                    cropToViewport: _usesRegions);
+            }
+        }
         var (shownWidth, shownHeight) = (boxWidth * overflow, boxHeight * overflow);
 
         // 分层窗口每次改尺寸都要重建绘制表面。连续缩小时先在现有表面上
@@ -694,60 +831,78 @@ internal partial class PreviewWindow : Window
             return;
         }
 
-        double shiftX = 0, shiftY = 0;
-        if (overflow <= 1.001)
+        if (_usesRegions && overflow > 1.001)
         {
-            _imageOrigin = new Point(0, 0);
-            (shiftX, shiftY) = (qx - fx * shownWidth, qy - fy * shownHeight);
+            if (anchor is null) (qx, qy) = (boxWidth / 2, boxHeight / 2);
+            (shownWidth, shownHeight) = (_natural.Width * zoom, _natural.Height * zoom);
         }
-        else
-        {
-            _imageOrigin = new Point(
-                PreviewImageZoom.ClampOrigin(qx - fx * shownWidth, boxWidth, overflow),
-                PreviewImageZoom.ClampOrigin(qy - fy * shownHeight, boxHeight, overflow));
-        }
+        var width = Math.Max(PreviewSizing.MinWidth, boxWidth + chromeWidth);
+        var height = Math.Max(PreviewSizing.MinHeight, boxHeight + chromeHeight);
+        var dx = qx - fx * shownWidth + PreviewImageZoom.CenteringShift(oldWidth, ActualWidth, boxWidth, width, chromeWidth);
+        var dy = qy - fy * shownHeight + PreviewImageZoom.CenteringShift(oldHeight, ActualHeight, boxHeight, height, chromeHeight);
+        Point PanAt(double x, double y) => new(
+            PreviewImageZoom.ClampOrigin(x, boxWidth, shownWidth / boxWidth),
+            PreviewImageZoom.ClampOrigin(y, boxHeight, shownHeight / boxHeight));
+        _imageOrigin = overflow > 1.001 ? PanAt(dx, dy) : default;
+        // Crossing the cap can leave only a few pixels of internal pan.
+        // Move the window by the residual, including for ordinary images.
+        var moveBox = !keepPosition && (overflow <= 1.001 || anchor is not null);
+        var shiftX = moveBox ? dx - _imageOrigin.X : 0;
+        var shiftY = moveBox ? dy - _imageOrigin.Y : 0;
 
         _zoom = zoom;
         _overflow = overflow;
-        var clock = System.Diagnostics.Stopwatch.StartNew();
+#if DEBUG
+        var started = Stopwatch.GetTimestamp();
+#endif
         ImageHost.MaxWidth = boxWidth;
         ImageHost.MaxHeight = boxHeight;
-        var width = Math.Max(PreviewSizing.MinWidth, boxWidth + chromeWidth);
-        var height = Math.Max(PreviewSizing.MinHeight, boxHeight + chromeHeight);
         if (width != Width || height != Height || shiftX != 0 || shiftY != 0)
         {
-            ResizeAround(width, height, shiftX, shiftY);
+            var moved = ResizeAround(width, height, shiftX, shiftY);
+            // 首次撑满工作区时系统会把外框往回挪。用实际位移补偿图内平移，
+            // 否则光标下的点会跟着窗跳，尤其是在屏幕右下角。
+            if (overflow > 1.001 && anchor is not null)
+                _imageOrigin = PanAt(dx - moved.X, dy - moved.Y);
         }
-        var resized = clock.Elapsed.TotalMilliseconds;
+#if DEBUG
+        var resized = Stopwatch.GetTimestamp();
+#endif
         ApplyImageTransform();
-        NoteZoomCost(resized, clock.Elapsed.TotalMilliseconds - resized);
+#if DEBUG
+        NoteZoomCost(Stopwatch.GetElapsedTime(started, resized).TotalMilliseconds, Stopwatch.GetElapsedTime(resized).TotalMilliseconds);
+#endif
     }
 
     /// <summary>一次缩放的开销：改尺寸、换变换各多久（Debug 探针量；发布构建里不存在）。</summary>
     partial void NoteZoomCost(double resizeMs, double transformMs);
+    partial void NoteResizeStart();
+    partial void NoteResizeEnd(int width, int height);
 
     /// <summary>换窗口大小（DIP），左上角挪 <paramref name="shiftX"/>/<paramref name="shiftY"/> DIP，再整个收进工作区。</summary>
-    private void ResizeAround(double width, double height, double shiftX, double shiftY)
+    private Vector ResizeAround(double width, double height, double shiftX, double shiftY)
     {
         var handle = new WindowInteropHelper(this).Handle;
         if (!WindowRects.TryGet(handle, out var old))
         {
             Width = width;
             Height = height;
-            return;
+            return default;
         }
 
         // 一次更新整窗矩形。分开写 Width、Height 再挪窗，会让分层窗口先后合成两种中间尺寸。
-        var widthPx = (int)Math.Ceiling(width * _workScale.X - 0.001);
-        var heightPx = (int)Math.Ceiling(height * _workScale.Y - 0.001);
-        var left = old.Left + (int)Math.Round(shiftX * _workScale.X);
-        var top = old.Top + (int)Math.Round(shiftY * _workScale.Y);
-        left = Math.Clamp(left, _workArea.Left, Math.Max(_workArea.Left, _workArea.Right - widthPx));
-        top = Math.Clamp(top, _workArea.Top, Math.Max(_workArea.Top, _workArea.Bottom - heightPx));
+        var widthPx = Math.Min(_monitor.Work.Width, _monitor.PixelsX(width));
+        var heightPx = Math.Min(_monitor.Work.Height, _monitor.PixelsY(height));
+        var origin = new ScreenPoint(old.Left + (int)Math.Round(shiftX * _monitor.ScaleX),
+            old.Top + (int)Math.Round(shiftY * _monitor.ScaleY));
+        var (left, top) = _monitor.Clamp(origin, widthPx, heightPx);
         if (left != old.Left || top != old.Top || widthPx != old.Width || heightPx != old.Height)
         {
+            NoteResizeStart();
             WindowRects.ResizeLayered(handle, left, top, widthPx, heightPx);
+            NoteResizeEnd(widthPx, heightPx);
         }
+        return new Vector((left - old.Left) / _monitor.ScaleX, (top - old.Top) / _monitor.ScaleY);
     }
 
     /// <summary>
@@ -757,6 +912,8 @@ internal partial class PreviewWindow : Window
     private void EnterSquare()
     {
         CancelWheel();
+        _zoomSettle?.Stop();
+        _zoomingUntil = 0;
         _square = true;
         HeaderRow.Visibility = Visibility.Collapsed;
         TeachHost.Visibility = Visibility.Collapsed;
@@ -792,16 +949,15 @@ internal partial class PreviewWindow : Window
         ActionRow.Visibility = Pinned ? Visibility.Visible : Visibility.Collapsed;
         TeachHost.Visibility = _shown is { } card && ShowsTeaching(card) && !Pinned ? Visibility.Visible : Visibility.Collapsed;
         Root.Padding = ReadingPadding;
-        ImageHost.Stretch = Stretch.Uniform;
+        ImageHost.Stretch = _usesRegions ? Stretch.Fill : Stretch.Uniform;
         ImageHost.ClipToBounds = false;
         ImageHost.Width = double.NaN;
         ImageHost.Height = double.NaN;
     }
 
     /// <summary>
-    /// 放大时换上原图的全部像素（用户反馈 2026-10-22：放大越看越糊）。面板里的原图只解码到适应框那么多
-    /// 像素，放大的是这张缩过的位图；第一次放大时在后台按原尺寸再解一遍（长边封顶 8192），落位后放大
-    /// 就是真像素。只留当前这一张：4K 截图解开约 33 MB，换下一张就放手。
+    /// 普通图片首次放大时换上原图。超长或大面积图片只加载受预算约束的概览；
+    /// 停手后由可见区域的原始像素接替它（PreviewImageDetail）。
     /// </summary>
     private void LoadFullOriginal()
     {
@@ -816,17 +972,14 @@ internal partial class PreviewWindow : Window
         var generation = _backfills.Epoch;
         var dispatcher = Dispatcher;
 
-        // 长边超了封顶只定长边，另一边按比例；没超就原样（两边给 0）。
-        var (width, height) = Math.Max(card.PixelWidth, card.PixelHeight) <= FullOriginalCap ? (0, 0)
-            : card.PixelWidth >= card.PixelHeight ? (FullOriginalCap, 0)
-            : (0, FullOriginalCap);
+        var size = _usesRegions ? PreviewDetail.Overview(card.PixelWidth, card.PixelHeight) : (0, 0);
 
         System.Threading.Tasks.Task.Run(() =>
         {
             BitmapSource? full = null;
             try
             {
-                full = File.Exists(path) ? DecodeFull(new Uri(path), width, height) : null;
+                full = File.Exists(path) ? Decode(new Uri(path), size) : null;
             }
             catch (Exception failure) when (
                 failure is IOException or UnauthorizedAccessException
@@ -850,41 +1003,34 @@ internal partial class PreviewWindow : Window
         });
     }
 
-    private const int FullOriginalCap = 8192;
-
     /// <summary>已经在为哪张卡解全尺寸原图（每张只解一次，换卡、取消钉住清零）。</summary>
     private long? _fullOriginalFor;
 
-    /// <summary>按原尺寸解（给 0 的一边按比例；两边都 0 就是原样）。</summary>
-    private static BitmapSource DecodeFull(Uri source, int width, int height)
-    {
-        var image = new BitmapImage();
-        image.BeginInit();
-        image.CacheOption = BitmapCacheOption.OnLoad;
-        image.DecodePixelWidth = width;
-        image.DecodePixelHeight = height;
-        image.UriSource = source;
-        image.EndInit();
-        image.Freeze();
-        return image;
-    }
+    // The retiring window stays visible during its fade. Its image must
+    // no longer queue another resize or capture a new drag.
+    private bool AcceptsImageInput => !_takingDown && _shown is { Kind: EntryKind.Image } && ImageHost.IsVisible;
 
     private void OnWorkbenchWheel(object sender, MouseWheelEventArgs e)
     {
         // 钉没钉都能缩放（用户需求 2026-10-28）：悬停的预览也是。
-        if (_shown is not { Kind: EntryKind.Image } || !ImageHost.IsVisible)
-        {
-            return;
-        }
-
+        if (!AcceptsImageInput) return;
         e.Handled = true;
-        var from = _pendingWheel?.Zoom ?? _zoom;
-        var zoom = PreviewImageZoom.Clamp(PreviewImageZoom.Step(from, e.Delta), _natural.Width, _natural.Height, _fitZoom);
-        // 到边界后的滚轮惯性不应继续定位光标、重排计时器或让清晰图迟迟不能落位。
-        if (e.Delta == 0 || (!_square && zoom == from)) return;
-
+        if (NextWheelZoom(e.Delta) is not { } zoom) return;
         // 光标锚点取图像内容坐标，不能用移动/缩放前缓存的事件位置。小方块里按中心。
-        var position = _square ? (Point?)null : LiveDrag.PositionIn(ImageHost, e);
+        QueueWheel(zoom, _square ? null : LiveDrag.PositionIn(ImageHost, e));
+    }
+
+    private double? NextWheelZoom(int delta)
+    {
+        // 到边界后的滚轮惯性不应继续定位光标、重排计时器或让清晰图迟迟不能落位。
+        if (_takingDown || delta == 0) return null;
+        var from = _pendingWheel?.Zoom ?? _zoom;
+        var zoom = PreviewImageZoom.Clamp(PreviewImageZoom.Step(from, delta), _natural.Width, _natural.Height, _fitZoom);
+        return !_square && zoom == from ? null : zoom;
+    }
+
+    private void QueueWheel(double zoom, Point? position)
+    {
         _pendingWheel = (zoom, position);
 
         // 一次调整尺寸可能耗去一整帧。允许同一帧内多格滚轮累积倍率，
@@ -962,10 +1108,7 @@ internal partial class PreviewWindow : Window
 
     private void OnWorkbenchPress(object sender, MouseButtonEventArgs e)
     {
-        if (_shown is not { Kind: EntryKind.Image } || !ImageHost.IsVisible)
-        {
-            return;
-        }
+        if (!AcceptsImageInput) return;
 
         FlushWheel();
         // 框内放大之后才有得拖：框贴着图时拖动没有意义，点击穿到下面去（钉住时就是拖窗）。
@@ -992,12 +1135,17 @@ internal partial class PreviewWindow : Window
         }
 
         var position = LiveDrag.PositionIn(viewport, e);
-        _imageOrigin = new Point(
-            PreviewImageZoom.ClampOrigin(_imageOrigin.X + position.X - _dragStart.X, ImageHost.ActualWidth, _overflow),
-            PreviewImageZoom.ClampOrigin(_imageOrigin.Y + position.Y - _dragStart.Y, ImageHost.ActualHeight, _overflow));
+        PanImage(position - _dragStart);
         _dragStart = position;
-        ApplyImageTransform();
         e.Handled = true;
+    }
+
+    private void PanImage(Vector delta)
+    {
+        _imageOrigin = new Point(
+            PreviewImageZoom.ClampOrigin(_imageOrigin.X + delta.X, ImageHost.ActualWidth, _imageScaleTransform.ScaleX),
+            PreviewImageZoom.ClampOrigin(_imageOrigin.Y + delta.Y, ImageHost.ActualHeight, _imageScaleTransform.ScaleY));
+        ApplyImageTransform();
     }
 
     private void OnWorkbenchRelease(object sender, MouseButtonEventArgs e)
@@ -1013,7 +1161,7 @@ internal partial class PreviewWindow : Window
     private void OnWorkbenchDoubleClick(object sender, MouseButtonEventArgs e)
     {
         // 尊重系统双击时间与距离。三击只切换一次；两个独立的拖动不能拼成双击。
-        if (e.ClickCount != 2 || _shown is not { Kind: EntryKind.Image } || !ImageHost.IsVisible
+        if (e.ClickCount != 2 || !AcceptsImageInput
             || _natural.Width <= 0 || _natural.Height <= 0)
         {
             return;
@@ -1048,6 +1196,7 @@ internal partial class PreviewWindow : Window
         EditHost.Visibility = Visibility.Collapsed;
         TextHost.Visibility = Visibility.Visible;
         ResumeEdit.Visibility = Visibility.Visible;
+        FocusWorkbench(ResumeEdit);
         e.Handled = true;
     }
 
@@ -1067,7 +1216,7 @@ internal partial class PreviewWindow : Window
             return;
         }
 
-        if (LiveDrag.Begin(this, e, () => _band))
+        if (LiveDrag.Begin(this, e, () => _band, FinishWorkbenchDrag))
         {
             e.Handled = true;
         }
@@ -1082,8 +1231,20 @@ internal partial class PreviewWindow : Window
     /// <summary>图片面板此刻的上限（DIP）：按预览所在屏的工作区放宽，见 <see cref="PreviewSizing.ImageBounds"/>。</summary>
     internal (double Width, double Height) ImageBounds { get; private set; } = (PreviewSizing.MaxWidth, PreviewSizing.MaxHeight);
 
-    /// <summary>上一次 Fill 用的屏幕缩放：双击一比一按它换算。</summary>
+    /// <summary>图片所在屏的缩放：双击一比一按它换算。</summary>
     private double _deviceScale = 1.0;
+
+    private (double Width, double Height)? UpdateImageMetrics(BarCard card, double deviceScale)
+    {
+        var display = PreviewSizing.ImageDisplay(card.PixelWidth, card.PixelHeight, deviceScale, ImageBounds);
+        _deviceScale = deviceScale;
+        var device = Math.Max(1.0, deviceScale);
+        _natural = card.PixelWidth > 0 && card.PixelHeight > 0
+            ? (card.PixelWidth / device, card.PixelHeight / device) : (0, 0);
+        _fitZoom = display is { } fitted && _natural.Width > 0
+            ? Math.Max(fitted.Width, fitted.Height) / Math.Max(_natural.Width, _natural.Height) : 1;
+        return display;
+    }
 
     /// <summary>
     /// The panel's final size, from <see cref="PreviewSizing"/> with the
@@ -1191,7 +1352,12 @@ internal partial class PreviewWindow : Window
     {
         // 悬停切换可以直接重用同一扇窗，未必先走 TakeDown。小方块和大图都不能留给下一条。
         CancelWheel();
+        _zoomSettle?.Stop();
+        _zoomingUntil = 0;
+        CancelDetail();
+        _usesRegions = card.Kind == EntryKind.Image && PreviewDetail.NeedsRegion(card.PixelWidth, card.PixelHeight);
         LeaveSquare();
+        ImageHost.Stretch = _usesRegions ? Stretch.Fill : Stretch.Uniform;
         ImageHost.Source = null;
         // The card's label already carries an image's pixel size ("图片 ·
         // 800×500"); appending it here again printed it twice. An image whose
@@ -1222,17 +1388,11 @@ internal partial class PreviewWindow : Window
             // One box for both pictures: the thumbnail and the original fill
             // exactly the same rectangle, so the upgrade never shifts a pixel.
             // The box is the image at one image pixel per screen pixel at most.
-            var display = PreviewSizing.ImageDisplay(card.PixelWidth, card.PixelHeight, deviceScale, ImageBounds);
-            _deviceScale = deviceScale;
+            var display = UpdateImageMetrics(card, deviceScale);
             ImageHost.MaxWidth = display?.Width ?? double.PositiveInfinity;
             ImageHost.MaxHeight = display?.Height ?? double.PositiveInfinity;
 
             // 缩放从「塞进面板的那一档」开始；没有尺寸的旧行不缩放（_natural 为 0）。
-            var device = Math.Max(1.0, deviceScale);
-            _natural = card.PixelWidth > 0 && card.PixelHeight > 0
-                ? (card.PixelWidth / device, card.PixelHeight / device)
-                : (0, 0);
-            _fitZoom = display is { } fitted && _natural.Width > 0 ? fitted.Width / _natural.Width : 1;
             _zoom = _fitZoom;
             _overflow = 1;
             _imageOrigin = new Point(0, 0);
@@ -1268,19 +1428,21 @@ internal partial class PreviewWindow : Window
             // here the same way the card does there. Verdicts come from the
             // cache; the probes for paths nobody has a fresh verdict on run
             // behind the paint and restyle the rows they answer for.
+            var paths = new FileStatusBatch(_fileProbe);
             foreach (var path in card.Files)
             {
                 var row = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 1, 0, 0) };
+                var file = new FileRow(path, paths.Read(path), _fileIcons);
 
                 var icon = new Image
                 {
-                    Source = _fileIcons.For(path, _fileProbe.Lookup(path)?.IsDirectory ?? false),
                     Width = 16,
                     Height = 16,
                     Margin = new Thickness(0, 0, 6, 0),
                     VerticalAlignment = VerticalAlignment.Center,
                     Focusable = false,
                 };
+                icon.SetBinding(Image.SourceProperty, new System.Windows.Data.Binding(nameof(FileRow.Icon)) { Source = file });
                 RenderOptions.SetBitmapScalingMode(icon, BitmapScalingMode.HighQuality);
                 row.Children.Add(icon);
 
@@ -1290,14 +1452,22 @@ internal partial class PreviewWindow : Window
                     FontSize = ThemeManager.Content.Mono,
                     VerticalAlignment = VerticalAlignment.Center,
                 };
-                DressRow(name, dead: !(_fileProbe.Lookup(path)?.Exists ?? true));
+                DressRow(name, file.Dead);
 
                 row.Children.Add(name);
                 FilesBody.Children.Add(row);
-                _fileRows.Add((path, name));
+                _fileRows.Add((file, name));
             }
 
-            ProbeFileRows(card);
+            paths.Resolve(Dispatcher, _backfills, results =>
+            {
+                foreach (var (file, name) in _fileRows)
+                {
+                    if (!results.TryGetValue(file.FullPath, out var verdict)) continue;
+                    file.Update(verdict);
+                    DressRow(name, file.Dead);
+                }
+            });
         }
     }
 
@@ -1307,46 +1477,6 @@ internal partial class PreviewWindow : Window
             dead ? "Brush.TextTertiary" : "Brush.Text");
         name.TextDecorations = dead ? System.Windows.TextDecorations.Strikethrough : null;
         name.ToolTip = dead ? "路径不存在" : null;
-    }
-
-    /// <summary>
-    /// Probes the paths this panel shows and no one has a fresh verdict for,
-    /// then restyles the rows with the answers. On the thread pool: an
-    /// offline network path costs its SMB timeout there, not on the panel.
-    /// </summary>
-    private void ProbeFileRows(BarCard card)
-    {
-        var stale = card.Files.Where(_fileProbe.WantsProbe).ToArray();
-        if (stale.Length == 0)
-        {
-            return;
-        }
-
-        var generation = _backfills.Epoch;
-        var dispatcher = Dispatcher;
-
-        System.Threading.Tasks.Task.Run(() =>
-        {
-            foreach (var path in stale)
-            {
-                var file = File.Exists(path);
-                var directory = !file && Directory.Exists(path);
-                _fileProbe.Record(path, file || directory, directory);
-            }
-
-            dispatcher.BeginInvoke(() =>
-            {
-                if (!_backfills.IsCurrent(generation))
-                {
-                    return;
-                }
-
-                foreach (var (path, name) in _fileRows)
-                {
-                    DressRow(name, dead: !(_fileProbe.Lookup(path)?.Exists ?? true));
-                }
-            });
-        });
     }
 
     /// <summary>
@@ -1443,6 +1573,7 @@ internal partial class PreviewWindow : Window
                         && (shown.PixelWidth > original.PixelWidth || shown.PixelHeight > original.PixelHeight)))
                 {
                     ImageHost.Source = original;
+                    if (_usesRegions && _zoom > _fitZoom) ApplyImageTransform();
                 }
             });
         });

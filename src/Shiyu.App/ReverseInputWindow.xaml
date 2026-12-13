@@ -31,7 +31,13 @@
     <Border x:Name="Shell" CornerRadius="{DynamicResource Radius.Overlay}"
             Background="{DynamicResource Brush.SurfaceMaterial}" BorderThickness="0">
         <Grid>
-        <StackPanel Margin="10">
+        <Grid x:Name="ComposeHost" Margin="10">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
 
             <!-- 输入框：隐式 TextBox 样式（SurfaceInput 底、聚焦转 Accent 描边）。多行：
                  Enter 是"往前走一步"，Shift+Enter 换行（PreviewKeyDown 里拦 Enter）。
@@ -41,7 +47,8 @@
                      VerticalContentAlignment="Top" VerticalScrollBarVisibility="Visible"
                      FontSize="{DynamicResource Type.ContentCompact}"
                      AutomationProperties.Name="反向输入：要贴回去的文字"
-                     ToolTip="Enter 往前走一步 · Shift+Enter 换行 · Tab 切换方向 · Ctrl+E 切换模板 · Esc 关闭"
+                     ToolTip="Enter 往前走一步 · Shift+Enter 换行 · Tab 换向 · F6 进入操作区 · Ctrl+E 换模板 · Esc 关闭"
+                     AutomationProperties.HelpText="F6 进入操作区，Tab 选择按钮，Esc 返回输入"
                      TextChanged="OnInputChanged"/>
 
             <!-- 输出：译文 / 整理好的提示词（紧凑内容字号，第一视觉位）。等新结果期间旧输出淡显，
@@ -52,7 +59,7 @@
                  "流式 TextBlock、结算换 TextBox"两件套就此合一，结算时也不会再跳一下。 -->
             <!-- 输入框与输出区的滚动条都常驻占道（Visible，见 Controls.xaml 滚动条注释）：
                  打字、出字长到要滚的那一刻，字不重新折行。 -->
-            <ScrollViewer x:Name="OutputScroll" Margin="0,8,0,0" MaxHeight="420"
+            <ScrollViewer x:Name="OutputScroll" Grid.Row="1" Margin="0,8,0,0"
                           VerticalScrollBarVisibility="Visible" HorizontalScrollBarVisibility="Disabled"
                           Visibility="Collapsed">
                 <StackPanel>
@@ -62,13 +69,6 @@
                                        TextBlock.LineHeight="{DynamicResource Line.ContentCompact}"
                                        TextBlock.LineStackingStrategy="BlockLineHeight"
                                        AutomationProperties.Name="译文（可选取复制）"/>
-                    <StackPanel x:Name="ResultActions" Orientation="Horizontal" HorizontalAlignment="Right"
-                                Margin="0,4,0,0" Visibility="Collapsed">
-                        <Button Style="{DynamicResource FlyoutButton}" Focusable="False" Padding="8,0"
-                                Content="复制" Click="OnCopyOutput" ToolTip="复制选中的文字或完整结果，不贴回"/>
-                        <Button Style="{DynamicResource FlyoutButton}" Focusable="False" Padding="8,0"
-                                Content="编辑 / 解释" Click="OnEditOutput" ToolTip="编辑选中文字或完整结果，再选词解释"/>
-                    </StackPanel>
                     <local:InfoBar x:Name="ErrorBar" Visibility="Collapsed"
                                    Severity="Danger" IsClosable="False"/>
                     <StackPanel x:Name="ErrorActions" Visibility="Collapsed" Orientation="Horizontal"
@@ -82,6 +82,17 @@
                     </StackPanel>
                 </StackPanel>
             </ScrollViewer>
+            <!-- 结果操作不跟长译文一起滚走。 -->
+            <StackPanel x:Name="ResultActions" Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right"
+                        Margin="0,4,0,0" Visibility="Collapsed">
+                <Button x:Name="KeepExpression" Style="{DynamicResource FlyoutButton}" Focusable="False"
+                        Padding="8,0" Content="收藏表达" Click="OnKeepExpression" Visibility="Collapsed"
+                        ToolTip="原文和完整译文一起存入历史，随收藏保护和备份；不会随翻译记录清空"/>
+                <Button x:Name="CopyResult" Style="{DynamicResource FlyoutButton}" Focusable="False" Padding="8,0"
+                        Content="复制" Click="OnCopyOutput" ToolTip="复制选中的文字或完整结果，不贴回"/>
+                <Button x:Name="EditResult" Style="{DynamicResource FlyoutButton}" Focusable="False" Padding="8,0"
+                        Content="编辑 / 解释" Click="OnEditOutput" ToolTip="编辑选中文字或完整结果，再选词解释"/>
+            </StackPanel>
 
             <!-- 底栏：方向 chip · 模板 chip（左）；Enter 此刻会做什么（右）。两枚 chip 都是
                  浮层里的中性文字钮（FlyoutButton 配次级文字色）：静止态只有一处 accent，
@@ -89,9 +100,18 @@
                  模板 chip 点开完整列表（含不在 Ctrl+E 循环里的）；免费引擎下没有 prompt，隐藏。
                  最右是回车按钮（用户需求 2026-10-13）：点它就是按一下 Enter，此刻是哪一步看左边的
                  提示；同是中性图标钮。不拿焦点，点完键盘还在输入框里。Enter 无事可做时变灰。
-                 宽度不够时让提示截断，chip 与按钮保持完整：chip 先靠左、按钮靠右，提示填中间。 -->
-            <DockPanel Margin="0,8,0,0" LastChildFill="True">
-                <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
+                 右侧三枚按钮先占位；窄窗的操作提示另起一行，长模板名可截短。 -->
+            <Grid x:Name="CommandStrip" Grid.Row="3" Margin="0,8,0,0">
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <DockPanel>
                     <Button x:Name="DirectionChip" Style="{DynamicResource FlyoutButton}"
                             Height="{DynamicResource Control.Height}" Padding="8,0"
                             Cursor="Hand" Click="OnDirectionChipClick"
@@ -100,20 +120,22 @@
                                    Foreground="{DynamicResource Brush.TextSecondary}"/>
                     </Button>
                     <Button x:Name="TemplateChip" Style="{DynamicResource FlyoutButton}"
+                            HorizontalAlignment="Left"
                             Height="{DynamicResource Control.Height}" Padding="8,0" Margin="2,0,0,0"
                             Cursor="Hand" Click="OnTemplateChipClick"
                             AutomationProperties.Name="提示词模板">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock x:Name="TemplateName" MaxWidth="96" VerticalAlignment="Center"
-                                       TextTrimming="CharacterEllipsis"
-                                       Foreground="{DynamicResource Brush.TextSecondary}"/>
-                            <TextBlock Text="&#xE70D;" Margin="6,0,0,0" VerticalAlignment="Center"
+                        <DockPanel>
+                            <TextBlock DockPanel.Dock="Right" Text="&#xE70D;" Margin="6,0,0,0" VerticalAlignment="Center"
                                        FontFamily="{DynamicResource Font.Icon}"
                                        FontSize="{DynamicResource Size.IconS}"
                                        Foreground="{DynamicResource Brush.TextSecondary}"/>
-                        </StackPanel>
+                            <TextBlock x:Name="TemplateName" MaxWidth="96" VerticalAlignment="Center"
+                                       TextTrimming="CharacterEllipsis"
+                                       Foreground="{DynamicResource Brush.TextSecondary}"/>
+                        </DockPanel>
                     </Button>
-                </StackPanel>
+                </DockPanel>
+                <DockPanel Grid.Column="2" LastChildFill="False">
                 <Button x:Name="EnterButton" DockPanel.Dock="Right" Style="{DynamicResource IconButton}"
                         Focusable="False" Cursor="Hand" Click="OnEnterButtonClick"
                         AutomationProperties.Name="回车">
@@ -134,12 +156,71 @@
                                    Foreground="{DynamicResource Brush.Accent}"/>
                     </Grid>
                 </Button>
-                <TextBlock x:Name="HintText" HorizontalAlignment="Right" VerticalAlignment="Center"
-                           Margin="12,0,4,0" TextTrimming="CharacterEllipsis"
+                <Button x:Name="LookupButton" DockPanel.Dock="Right" Style="{DynamicResource IconButton}"
+                        Focusable="False" Cursor="Hand" Visibility="Collapsed" Click="OnLookup"
+                        ToolTip="查双语表达和术语（Ctrl+F）· 本地查找，不调用模型"
+                        AutomationProperties.Name="查双语表达和术语">
+                    <TextBlock Text="&#xE721;" FontFamily="{DynamicResource Font.Icon}"
+                               FontSize="{DynamicResource Size.IconS}"/>
+                </Button>
+                </DockPanel>
+                <TextBlock x:Name="HintText" Grid.Column="1" VerticalAlignment="Center" MaxWidth="144"
+                           Margin="4,0,4,0" TextTrimming="CharacterEllipsis" AutomationProperties.LiveSetting="Polite"
+                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"
                            FontSize="{DynamicResource Type.Caption}"
                            Foreground="{DynamicResource Brush.TextTertiary}"/>
+            </Grid>
+        </Grid>
+        <!-- Separate input: local query text never enters the translation session. -->
+        <Grid x:Name="LookupHost" Margin="12" Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <DockPanel Margin="0,0,0,6">
+                <Button x:Name="BackToInput" DockPanel.Dock="Right" Style="{DynamicResource FlyoutButton}"
+                        Content="返回输入" ToolTip="返回原草稿（Esc）" Click="OnBackToInput"/>
+                <TextBlock Text="双语表达 · 仅本地" VerticalAlignment="Center" FontWeight="{DynamicResource Weight.Emphasis}"/>
             </DockPanel>
-        </StackPanel>
+            <TextBox x:Name="LookupQuery" Grid.Row="1" Style="{DynamicResource SearchBox}" Height="34"
+                     TextChanged="OnLookupChanged" AutomationProperties.Name="搜索双语表达或检查句中术语"/>
+            <ListBox x:Name="LookupRows" Grid.Row="2" Margin="0,6" MaxHeight="220" MinHeight="58"
+                     Style="{DynamicResource BareList}" HorizontalContentAlignment="Stretch"
+                     ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                     SelectionChanged="OnLookupSelection" AutomationProperties.Name="本地表达结果">
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <StackPanel Margin="6,5">
+                            <DockPanel>
+                                <TextBlock x:Name="TermFlag" Text="术语" Margin="0,0,6,0" Visibility="Collapsed"
+                                           FontSize="{DynamicResource Type.Caption}" Foreground="{DynamicResource Brush.Accent}"/>
+                                <TextBlock Text="{Binding Expression.Original}" ToolTip="{Binding Expression.Original}"
+                                           TextTrimming="CharacterEllipsis" FontSize="{DynamicResource Type.Caption}"
+                                           Foreground="{DynamicResource Brush.TextSecondary}"/>
+                            </DockPanel>
+                            <TextBlock Text="{Binding Text}" ToolTip="{Binding Text}" TextTrimming="CharacterEllipsis"
+                                       FontSize="{DynamicResource Type.ContentCompact}" Margin="0,2,0,0"/>
+                        </StackPanel>
+                        <DataTemplate.Triggers>
+                            <DataTrigger Binding="{Binding Expression.IsTerm}" Value="True">
+                                <Setter TargetName="TermFlag" Property="Visibility" Value="Visible"/>
+                            </DataTrigger>
+                        </DataTemplate.Triggers>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <DockPanel Grid.Row="3">
+                <Button x:Name="CopyExpression" DockPanel.Dock="Right" Content="复制译文"
+                        Style="{DynamicResource AccentButton}" Padding="10,4" Click="OnCopyExpression"/>
+                <Button x:Name="CopySource" DockPanel.Dock="Right" Content="复制原文" Margin="0,0,5,0"
+                        Style="{DynamicResource FlyoutButton}" Click="OnCopySource"/>
+                <TextBlock x:Name="LookupStatus" TextWrapping="Wrap" VerticalAlignment="Center"
+                           FontSize="{DynamicResource Type.Caption}" Foreground="{DynamicResource Brush.TextSecondary}"
+                           AutomationProperties.LiveSetting="Polite"/>
+            </DockPanel>
+        </Grid>
             <!-- 右下角拖拽改宽高（用户需求 2026-10-28）：宽度记住，高度是上限，内容少时照旧更矮。 -->
             <Thumb x:Name="ResizeGrip" Style="{DynamicResource ResizeCorner}" Margin="0,0,2,2"/>
         </Grid>

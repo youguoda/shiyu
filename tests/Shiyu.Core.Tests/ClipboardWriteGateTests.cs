@@ -58,6 +58,18 @@ public class ClipboardWriteGateTests
     }
 
     [Fact]
+    public void Application_paste_commands_can_only_dispatch_via_the_guarded_path()
+    {
+        var root = RepoRoot();
+        var calls = Directory.EnumerateFiles(Path.Combine(root, "src"), "*.cs", SearchOption.AllDirectories)
+            .Select(path => Path.GetRelativePath(root, path).Replace('\\', '/'))
+            .Where(path => !path.Contains("/obj/") && !path.Contains("/bin/"))
+            .Where(path => File.ReadLines(Path.Combine(root, path)).Any(line =>
+                !line.TrimStart().StartsWith("//") && line.Contains(".SendPasteKeystroke(")));
+        Assert.Equal(["src/Shiyu.Core/PasteDelivery.cs"], calls);
+    }
+
+    [Fact]
     public void The_reverse_inputs_clipboard_goes_through_the_writer()
     {
         // 反向输入框的写入与还原落在 WindowsReversePasteClipboard 上：它必须经 writer。

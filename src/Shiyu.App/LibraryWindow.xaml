@@ -71,10 +71,11 @@
                                    Visibility="{Binding PinVisibility}"/>
                         <TextBlock Text="{Binding Preview}" TextTrimming="CharacterEllipsis"/>
                     </DockPanel>
-                    <TextBlock Text="{Binding Meta}" FontSize="{DynamicResource Type.Caption}"
-                               Foreground="{DynamicResource Brush.TextSecondary}"
-                               TextTrimming="CharacterEllipsis"
-                               Margin="0,4,0,0"/>
+                    <local:SearchHintText Hits="{Binding SearchHits}" Fallback="{Binding Meta}"
+                                          FontSize="{DynamicResource Type.Caption}"
+                                          Foreground="{DynamicResource Brush.TextSecondary}"
+                                          TextTrimming="CharacterEllipsis" Margin="0,4,0,0"
+                                          IsHitTestVisible="False"/>
                 </StackPanel>
                 <TextBlock x:Name="StarGlyph" Grid.Column="4" Text="&#xE735;" Margin="10,0,0,0"
                            FontFamily="{DynamicResource Font.Icon}" FontSize="{DynamicResource Size.IconS}"
@@ -108,7 +109,7 @@
           翻译记录的行（用户需求 2026-10-09）：元信息（时间 · 哪个框 · 模板）、原文（次级色，
           一行）、结果（内容字号，至多三行，去掉 Markdown 标记）。结果是用户回来找的东西，所以
           它最醒目。单独选中的那一行展开（用户需求 2026-10-10：点一下看全文）：原文整段，结果
-          按 Markdown 排（ADR-0014）。展开的结果不接鼠标——点它就是点这一行，选择、双击复制照旧。
+          按 Markdown 排（ADR-0014）。正文可拖选；行头和原文仍用于拖出整条记录、双击复制。
         -->
         <DataTemplate x:Key="LogRowTemplate">
             <StackPanel Margin="2,8,2,8">
@@ -134,10 +135,17 @@
                                TextWrapping="Wrap"/>
                     <local:MarkdownBox x:Name="FullTranslation" Markdown="{Binding Translated}" Margin="0,6,0,0"
                                        Style="{DynamicResource SelectableDocument}"
-                                       IsHitTestVisible="False" Focusable="False"
+                                       Focusable="True" IsTabStop="True" IsInactiveSelectionHighlightEnabled="True"
+                                       IsDocumentEnabled="False"
+                                       SelectionChanged="OnLogTextSelection"
+                                       AutomationProperties.Name="译文，选中文字后可复制、编辑与解释"
+                                       ToolTip="拖选文字后可复制或编辑；拖动行头或原文可带出整条译文"
                                        FontSize="{DynamicResource Type.Content}"
                                        TextBlock.LineHeight="{DynamicResource Line.Content}"
                                        TextBlock.LineStackingStrategy="BlockLineHeight"/>
+                    <Button x:Name="KeepLogExpression" Content="收藏这对表达" Click="OnKeepLogExpression"
+                            HorizontalAlignment="Left" Style="{DynamicResource FlyoutButton}" Margin="0,6,0,0"
+                            ToolTip="把完整原文与译文一起存入历史收藏，不随翻译记录清空"/>
                 </StackPanel>
             </StackPanel>
             <DataTemplate.Triggers>
@@ -210,7 +218,8 @@
                     <TextBox x:Name="SearchBox" Padding="0" MinWidth="60"
                              Background="Transparent" BorderThickness="0"
                              VerticalContentAlignment="Center"
-                             local:InputProps.Placeholder="搜索历史…"
+                             local:InputProps.Placeholder="搜索正文、备注、来源或图片文字…"
+                             ToolTip="用空格组合多个关键词，或用英文双引号搜索连续短语。"
                              TextChanged="OnSearchTextChanged"
                              PreviewKeyDown="OnSearchBoxKeyDown"/>
                 </DockPanel>
@@ -282,7 +291,7 @@
                     <StackPanel Orientation="Horizontal">
                         <TextBlock x:Name="FavoriteGlyph" Text="&#xE734;" FontFamily="{DynamicResource Font.Icon}"
                                    FontSize="{DynamicResource Size.IconS}" VerticalAlignment="Center"/>
-                        <TextBlock Text="收藏" Margin="6,0,0,0" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="FavoriteLabel" Text="收藏" Margin="6,0,0,0" VerticalAlignment="Center"/>
                     </StackPanel>
                 </Button>
                 <Button x:Name="TagButton" Style="{StaticResource CommandButton}" Click="OnTagButtonClick"
@@ -314,6 +323,9 @@
                            FontSize="{DynamicResource Size.IconS}" HorizontalAlignment="Center"
                            VerticalAlignment="Center"/>
             </Button>
+            <Button x:Name="CancelTranslationBatch" DockPanel.Dock="Right" Visibility="Collapsed"
+                    Style="{StaticResource CommandButton}" Content="停止批量翻译" Click="OnCancelTranslationBatch"
+                    ToolTip="停止当前请求，不再翻译后续条目；已完成的译文保留"/>
         </DockPanel>
 
         <!-- 翻译记录页的命令栏：复制译文 · 复制原文 · 删除 · 右侧清空全部（不可撤销，走确认）。 -->
@@ -351,7 +363,8 @@
             </StackPanel>
 
             <Button x:Name="LogClearButton" DockPanel.Dock="Right" Style="{StaticResource CommandButton}"
-                    Margin="0" Click="OnLogClearAll" ToolTip="删除全部翻译记录（剪贴板历史不受影响）">
+                    Margin="0" Click="OnLogClearAll" ToolTipService.ShowOnDisabled="True"
+                    ToolTip="清空普通翻译记录，保留生词和剪贴板历史">
                 <StackPanel Orientation="Horizontal">
                     <TextBlock Text="&#xE894;" FontFamily="{DynamicResource Font.Icon}"
                                FontSize="{DynamicResource Size.IconS}" VerticalAlignment="Center"/>
@@ -359,7 +372,7 @@
                 </StackPanel>
             </Button>
 
-            <!-- 导出（评审 2026-10-16 F-19）：选中的或全部，CSV 或 Markdown。靠右、排在「清空全部」左边。 -->
+            <!-- 导出：选中、搜索结果或整本，CSV 或 Markdown。 -->
             <Button x:Name="LogExportButton" DockPanel.Dock="Right" Style="{StaticResource CommandButton}"
                     Margin="0,0,6,0" Click="OnLogExport" ToolTip="导出翻译记录（CSV 或 Markdown）">
                 <StackPanel Orientation="Horizontal">
@@ -408,7 +421,17 @@
 
             <!-- 错误反馈住详情栏顶部（§6.4 反馈）；跨全宽，窄窗也看得见。
                  默认收起（InfoBar 的 IsOpen 默认 true，空条不出场）。 -->
-            <local:InfoBar x:Name="DetailNotice" Grid.Row="0" Margin="0,0,0,8" IsOpen="False"/>
+            <StackPanel Grid.Row="0">
+                <TextBlock x:Name="RecordingNotice" Visibility="Collapsed" Margin="4,0,4,8"
+                           TextWrapping="Wrap" FontSize="{DynamicResource Type.Caption}"
+                           Foreground="{DynamicResource Brush.TextSecondary}"/>
+                <local:InfoBar x:Name="DetailNotice" Margin="0,0,0,8" IsOpen="False"/>
+                <!-- 两个入口共用，同一次确认只属于发起它的选择，窄窗也保留列表。 -->
+                <Border x:Name="AiReviewHost" Visibility="Collapsed" Margin="0,0,0,8" Padding="12,10"
+                        CornerRadius="{DynamicResource Radius.Control}" Background="{DynamicResource Brush.Surface}"
+                        BorderThickness="1" BorderBrush="{DynamicResource Brush.Border}"
+                        AutomationProperties.LiveSetting="Polite"/>
+            </StackPanel>
 
             <Grid Grid.Row="1">
                 <Grid.ColumnDefinitions>

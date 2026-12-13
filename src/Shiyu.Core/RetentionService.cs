@@ -46,10 +46,11 @@ public sealed class RetentionService(
         var cutoff = clock.GetUtcNow() - retention;
         var removed = 0;
         var reclaimed = 0;
+        PageCursor? after = null;
 
         while (true)
         {
-            var batch = store.ImagesWithOriginalsBefore(cutoff, BatchSize, keepFavorites, keepPinned);
+            var batch = store.ImagesWithOriginalsBefore(cutoff, BatchSize, keepFavorites, keepPinned, after);
             if (batch.Count == 0)
             {
                 break;
@@ -77,20 +78,16 @@ public sealed class RetentionService(
                     store.ClearOriginal(entry.Id);
                     removed++;
                 }
-                else
-                {
-                    // Locked by something else right now. Left alone so the
-                    // next sweep can try again rather than losing track of it.
-                    reclaimed += 0;
-                }
             }
 
-            // A batch that cleared nothing means everything left in it is
-            // stuck; stopping avoids spinning on the same rows forever.
-            if (batch.Count < BatchSize || removed + reclaimed == 0)
+            if (batch.Count < BatchSize)
             {
                 break;
             }
+
+            // A locked original still has its path. Visit it once per sweep,
+            // even if a whole page is locked after a successful first page.
+            after = PageCursor.Of(batch[^1]);
         }
 
         return new RetentionResult(removed, reclaimed);

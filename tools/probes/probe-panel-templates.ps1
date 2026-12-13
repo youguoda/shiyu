@@ -30,6 +30,9 @@
 #                                    the card back without a second lookup
 #   - flow:panel-word-card-on-demand a word opened under a rewrite template is not looked up;
 #                                    switching to a translation template looks it up once
+#   - flow:panel-dictionary-cancel   change, rewrite, stop and dismissal cancel the right request
+#   - flow:panel-dictionary-resume   resume the missing stage only and ignore stale completions
+#   - flow:panel-swap-*              ten swaps, reversed completions and stale save clicks
 #
 # ASCII only (see lib.ps1 header).
 
@@ -91,7 +94,7 @@ Add-Check 'flow:panel-template-escape' $(if ($ok) { 'PASS' } else { 'FAIL' }) $d
 
 $editor = $lines['editor']
 $ok = $editor -and $editor['selection'] -eq 'True' -and $editor['unchanged'] -eq 'True' -and $editor['yielded'] -eq 'True'
-Add-Check 'flow:panel-edit-result' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'editing the selection leaves the source intact; Esc released even after registry rebuild'
+Add-Check 'flow:panel-edit-result' $(if ($ok) { 'PASS' } else { 'FAIL' }) 'editing the selection leaves the source intact; foreground refresh cannot steal Esc'
 
 $fg = $lines['foreground']
 $ok = $fg -and $fg['origin'] -eq 'True' -and $fg['pinned'] -eq 'True' -and $fg['hovered'] -eq 'True' -and $fg['hidden'] -eq 'True' -and $fg['failed'] -eq 'True'
@@ -137,5 +140,22 @@ $freshBack = $lines['fresh-back']
 $ok = (IsSentenceLayout $freshRewrite) -and $freshRewrite['lookups'] -eq '1' `
     -and (IsWordLayout $freshBack) -and $freshBack['lookups'] -eq '2'
 Add-Check 'flow:panel-word-card-on-demand' $(if ($ok) { 'PASS' } else { 'FAIL' }) ("{0}; {1}" -f (Layout 'fresh-rewrite'), (Layout 'fresh-back'))
+
+$dict = $lines['dictionary']
+$ok = $dict -and $dict['changed'] -eq 'True' -and $dict['hidden'] -eq 'True' -and $dict['paused'] -eq 'True' `
+    -and $dict['stopped'] -eq 'True' -and $dict['closed'] -eq 'True'
+$detail = if ($dict) { "change {0}, rewrite {1}, pause examples {2}, stop {3}, close {4}" -f $dict['changed'], $dict['hidden'], $dict['paused'], $dict['stopped'], $dict['closed'] } else { 'no dictionary line' }
+Add-Check 'flow:panel-dictionary-cancel' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+
+$ok = $dict -and $dict['reused'] -eq 'True' -and $dict['localFirst'] -eq 'True' -and $dict['guarded'] -eq 'True' -and $dict['resumed'] -eq 'True'
+$detail = if ($dict) { "same word {0}, local first {1}, stale ignored {2}, resumed examples {3}" -f $dict['reused'], $dict['localFirst'], $dict['guarded'], $dict['resumed'] } else { 'no dictionary line' }
+Add-Check 'flow:panel-dictionary-resume' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+
+$swaps = $lines['swaps']
+foreach ($key in 'directions','cancelled','winner','once','restart') {
+    $ok = $swaps -and $swaps[$key] -eq 'True'
+    $detail = if (-not $swaps) { 'no swaps line' } elseif ($swaps['error']) { $swaps['error'] } else { "ten swaps: $key=$($swaps[$key])" }
+    Add-Check "flow:panel-swap-$key" $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
+}
 
 return $script:Checks

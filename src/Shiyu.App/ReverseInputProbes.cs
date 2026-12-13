@@ -18,6 +18,64 @@ namespace Shiyu.App;
 /// <summary>反向输入框的调试探针区（只在 Debug 构建存在，同 App.DebugProbes.cs）。</summary>
 internal partial class ReverseInputWindow
 {
+    // These checks need a visible control tree, not the user's foreground or a paste target.
+    private static ReverseInputWindow LocalWindow(AppSettings settings, ProbeTransport transport, ExpressionBook? expressions = null)
+        => new(settings with { AutoCopyTranslation = false },
+            () => new DebugFakeBackend(), new ReversePaste(transport, new SelectionCapture(transport)),
+            () => { }, _ => { }) { ShowActivated = false, IsHitTestVisible = false, Expressions = expressions };
+
+    internal static ReverseInputWindow ProbeMarkdownWindow(AppSettings settings)
+    {
+        var window = LocalWindow(settings, new ProbeTransport());
+        window.OpenAt(new ScreenPoint(160, 160));
+        return window;
+    }
+
+    internal static async void ProbeControls(AppShell shell)
+    {
+        var name = DebugOverrides.ProbeCommand;
+        if (name is not ("reverse-select" or "reverse-enter") || !shell.IsProbe || !DebugOverrides.FakeBackend
+            || DebugOverrides.ProbeClipboard || DebugOverrides.ProbeDirectory is not { } directory) return;
+        var transport = new ProbeTransport();
+        var window = LocalWindow(shell.Settings, transport, shell.Expressions);
+        var active = false;
+        window.Activated += (_, _) => active = true;
+        var log = new StringBuilder();
+        try
+        {
+            var picture = Path.Combine(directory, name + ".png");
+            window.OpenAt(new ScreenPoint(160, 160));
+            log.Append(name == "reverse-enter"
+                ? await window.ProbeEnterButton("hello probe enter button", picture)
+                : await window.ProbeSelectableOutput(
+                    "hello probe, this sentence runs long enough to wrap onto a second line of the reverse box", picture));
+            var visible = window.IsVisible;
+            if (name == "reverse-enter" && visible)
+            {
+                // Negative control: losing focus before input closes this session.
+                // Late edits and button clicks must not start another request.
+                window.HideNow();
+                window.OpenAt(new ScreenPoint(160, 160));
+                await ExpressionFlow.Wait(window._session.ShouldHideOnFocusLoss);
+                window.OnLostFocus(window, EventArgs.Empty);
+                window.InputBox.Text = "late edit";
+                window.EnterButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                log.AppendLine($"lost|visible={window.IsVisible}|ending={window._ending}|status={window._session.Status}|armed={window._tick.IsEnabled}|commit={window._session.WantCommit}");
+            }
+            log.AppendLine($"isolated|active={active}|target={window._returnTo.IsSomething}|writes={transport.Writes}|pastes={transport.Pastes}|visible={visible}");
+        }
+        catch (Exception failure)
+        {
+            // expected: any missing result fails the script; never dump input or output.
+            log.AppendLine($"error={failure.GetType().Name}:{failure.TargetSite?.Name}");
+        }
+        finally
+        {
+            window.CloseForGood();
+            File.WriteAllText(Path.Combine(directory, name + ".log"), log.AppendLine("done").ToString());
+        }
+    }
+
     /// <summary>不用 Summon/Restore。只在自己的控件上投递路由事件，剪贴板和贴回端口只计数。</summary>
     internal static async Task<string> ProbeEditorHandoff(AppSettings settings, Func<bool> panelYielded)
     {
@@ -101,13 +159,18 @@ internal partial class ReverseInputWindow
         public int Writes { get; private set; }
         public int Pastes { get; private set; }
         public ClipboardBackup? Backup() => null;
-        public bool Write(string text) { Writes++; return true; }
-        public uint SequenceNumber() => (uint)Writes;
-        public bool Restore(ClipboardBackup backup) => false;
+        public bool Write(string text, uint? expectedSequence = null)
+        {
+            if (expectedSequence.HasValue && expectedSequence != SequenceNumber()) return false;
+            Writes++;
+            return true;
+        }
+        public uint SequenceNumber() => (uint)Writes + 1;
+        public bool Restore(ClipboardBackup backup, uint? expectedSequence = null) => false;
         public uint ClipboardSequenceNumber() => SequenceNumber();
         public string? ReadClipboardText() => null;
-        public bool WriteClipboardText(string? text) => Write(text ?? "");
-        public bool OwnsClipboard() => false;
+        public bool WriteClipboardText(string? text, uint? expectedSequence = null) => Write(text ?? "", expectedSequence);
+        public bool OwnsClipboard() => Writes > 0;
         public void SendCopyKeystroke() => throw new NotSupportedException();
         public void SendPasteKeystroke() => Pastes++;
         public bool ModifiersHeld() => false;
@@ -121,7 +184,7 @@ internal partial class ReverseInputWindow
     /// 2026-10-10 起输出是一个按 Markdown 排的框（ADR-0014），从流式到结算都是它：日志的
     /// label 一栏（旧的流式标签）恒为 False，行距拿来比的是内容字号的行高。
     /// </summary>
-    internal async Task<string> ProbeSelectableOutput(string text, string picture)
+    private async Task<string> ProbeSelectableOutput(string text, string picture)
     {
         var log = new StringBuilder();
         void State(string stage) => log.AppendLine(FormattableString.Invariant(
@@ -154,7 +217,6 @@ internal partial class ReverseInputWindow
         log.AppendLine(FormattableString.Invariant(
             $"pitch|box={pitch:F1}|label={(double)FindResource("Line.ContentCompact"):F1}|lines={lines}"));
 
-        OutputDoc.Focus();
         var end = first;
         for (var step = 0; step < 4 && end.GetNextInsertionPosition(LogicalDirection.Forward) is { } next; step++)
         {
@@ -169,7 +231,6 @@ internal partial class ReverseInputWindow
         SavePicture(picture);
 
         // 组合期间 TextChanged 已送达，提交时没有第二次 TextChanged。不能提前发，也不能漏发。
-        InputBox.Focus();
         void Compose(RoutedEvent kind)
         {
             var composition = new TextComposition(InputManager.Current, InputBox, "test");
@@ -193,7 +254,7 @@ internal partial class ReverseInputWindow
     /// "整理"；组字中点它不动；点它开跑，跑的时候变灰，跑完停下等过目，窗口还在。改写类第一次按
     /// 不会贴回，所以探针只点这一步，不碰剪贴板，也不往别的窗口发按键。名字比对在这边做，日志只写 ASCII。
     /// </summary>
-    internal async Task<string> ProbeEnterButton(string text, string picture)
+    private async Task<string> ProbeEnterButton(string text, string picture)
     {
         var log = new StringBuilder();
 
@@ -218,8 +279,8 @@ internal partial class ReverseInputWindow
 
         void Click() => EnterButton.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
 
-        // 从标准模板起步：呼出时沿用的可能是上次选着的改写类。
-        PickTemplate(PromptTemplates.Standard);
+        // Apply the normal session transition without moving focus from a menu to the editor.
+        Apply(_session.SelectTemplate(PromptTemplates.Standard));
         await Dispatcher.Yield(DispatcherPriority.ContextIdle);
 
         var buttonLeft = EnterButton.TranslatePoint(new Point(0, 0), Shell).X;
@@ -233,7 +294,7 @@ internal partial class ReverseInputWindow
         Line("ready", "贴回");
 
         var rewrite = PromptTemplates.All(_settings).First(template => template.Kind == PromptTemplateKind.Rewrite);
-        PickTemplate(rewrite);
+        Apply(_session.SelectTemplate(rewrite));
         await Dispatcher.Yield(DispatcherPriority.ContextIdle);
         Line("needs", "整理");
 
@@ -241,7 +302,6 @@ internal partial class ReverseInputWindow
         if (_session.Template.Kind != PromptTemplateKind.Rewrite || _session.Status != ReverseInputStatus.NeedsEnter)
         {
             log.AppendLine("unsafe|click=skipped");
-            CancelAndClose();
             return log.ToString();
         }
 
@@ -266,7 +326,6 @@ internal partial class ReverseInputWindow
             $"bar|chipRight={chipRight:F1}|hintStart={hintStart:F1}|hintEnd={hintEnd:F1}|buttonStart={buttonStart:F1}|chipsFit={chipRight <= hintStart + 0.5}|hintClear={hintEnd <= buttonStart + 0.5}"));
 
         SavePicture(picture);
-        CancelAndClose();
         return log.ToString();
     }
 
@@ -308,6 +367,11 @@ internal partial class ReverseInputWindow
     internal async Task<string> ProbeTranslationLog(string text)
     {
         var log = new StringBuilder();
+        // Exercise the real window, backend wiring and Esc log path without
+        // competing with the user's foreground. Focus loss has its own probe.
+        _returnTo = default;
+        ShowActivated = false;
+        OpenAt(new ScreenPoint(160, 160));
 
         async Task<bool> Settled()
         {
@@ -316,12 +380,15 @@ internal partial class ReverseInputWindow
                 if (_session.SettledOutput is not null && OutputDoc.Visibility == Visibility.Visible)
                 {
                     await Dispatcher.Yield(DispatcherPriority.ContextIdle);
-                    return true;
+                    if (IsVisible && !_ending && _session.SettledOutput is not null && OutputDoc.IsVisible)
+                        return true;
                 }
 
+                if (!IsVisible || _ending || _session.Status == ReverseInputStatus.Failed) break;
                 await Task.Delay(100);
             }
 
+            log.AppendLine($"unsettled|visible={IsVisible}|active={IsActive}|ending={_ending}|status={_session.Status}|composing={_session.Composing}|tick={_tick.IsEnabled}|pending={_session.TimeUntilTick() is not null}");
             return false;
         }
 
@@ -347,8 +414,9 @@ internal partial class ReverseInputWindow
         log.AppendLine(FormattableString.Invariant(
             $"drag|settled={grown}|from={start.Left},{start.Top},{start.Height}|target={target.X},{target.Y}|after={after.Left},{after.Top},{after.Height}"));
 
-        CancelAndClose();
-        log.AppendLine(FormattableString.Invariant($"closed|visible={IsVisible}"));
+        OnEscapeKey();
+        InputBox.Text = "late change";
+        log.AppendLine($"closed|visible={IsVisible}|quiet={_ending && !_tick.IsEnabled && _session.TimeUntilTick() is null}");
         return log.ToString();
     }
 

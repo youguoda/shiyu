@@ -62,6 +62,258 @@ public class BackupTests : IDisposable
     private static byte[] PasswordOf(string password)
         => Encoding.Unicode.GetBytes(password);
 
+    private static void NoStagingLeft(string images)
+    {
+        Assert.False(Directory.Exists(images + ".import"));
+        Assert.Empty(Directory.EnumerateDirectories(Path.GetDirectoryName(images)!, Path.GetFileName(images) + ".import-*"));
+    }
+
+    [Theory]
+    [InlineData("{", false)]
+    [InlineData("null", false)]
+    [InlineData("""{"BarActions":null}""", false)]
+    [InlineData("""{"ExclusionRules":[null]}""", true)]
+    [InlineData("""{"ExclusionRules":[{"Kind":0,"Value":null}]}""", false)]
+    [InlineData("""{"DataDirectoryOverride":null}""", true)]
+    public void Unusable_settings_block_overwrite_before_the_library_changes_but_not_merge(
+        string settingsJson, bool sealedArchive)
+    {
+        using var source = SeededStore();
+        var backup = Path.Combine(_images, "settings.shiyubk");
+        byte[]? Password() => sealedArchive ? PasswordOf("fixture-passphrase") : null;
+        BackupArchive.Export(backup, source, _images, settingsJson, Password());
+        using var destination = EntryStore.Open(":memory:");
+        var keep = destination.Append("local record", "local", Noon);
+        destination.SetPinned(keep.Id, true);
+        destination.CreateGroup("local group");
+        var images = Directory.CreateDirectory(Path.Combine(_images, "destination")).FullName;
+        File.WriteAllBytes(Path.Combine(images, "local.png"), [9, 8, 7]);
+        var before = Snapshot(destination, images);
+        var changes = 0;
+        destination.Changed += () => changes++;
+        var password = Password();
+        var refusal = Assert.Throws<BackupException>(() =>
+            BackupArchive.Import(backup, destination, images, overwrite: true, password));
+        Assert.Contains("设置", refusal.Message);
+        Assert.Contains("合并", refusal.Message);
+        Assert.DoesNotContain(settingsJson, refusal.Message);
+        if (password is not null) Assert.All(password, b => Assert.Equal(0, b));
+        Assert.Equal(0, changes);
+        Assert.Equal(before, Snapshot(destination, images));
+        Assert.True(destination.Get(keep.Id)?.IsPinned);
+        NoStagingLeft(images);
+
+        var merged = BackupArchive.Import(backup, destination, images, overwrite: false, Password());
+        Assert.Null(merged.SettingsJson);
+        Assert.Equal(3, merged.Added);
+        Assert.Equal(4, destination.Count());
+        Assert.True(destination.Get(keep.Id)?.IsPinned);
+        Assert.Equal(1, merged.ImagesRestored);
+        NoStagingLeft(images);
+    }
+
+    [Theory]
+    [InlineData("duplicate")]
+    [InlineData("encoding")]
+    public void Ambiguous_or_unreadable_archived_settings_are_not_interpreted_as_valid_defaults(string damage)
+    {
+        var path = Path.Combine(_images, "ambiguous.shiyubk");
+        using (var zip = ZipFile.Open(path, ZipArchiveMode.Create))
+        {
+            ZipEntry(zip, "manifest.json", """{"Format":1,"Entries":0}""");
+            ZipEntry(zip, "entries.json", "[]");
+            if (damage == "duplicate")
+            {
+                ZipEntry(zip, "settings.json", "{}");
+                ZipEntry(zip, "settings.json", """{"TranslateBadge":true}""");
+            }
+            else
+            {
+                using var stream = zip.CreateEntry("settings.json").Open();
+                stream.Write("{\"TargetLanguage\":\""u8);
+                stream.WriteByte(0xff);
+                stream.Write("\"}"u8);
+            }
+        }
+        using var store = SeededStore();
+        var before = Snapshot(store, _images);
+        Assert.Throws<BackupException>(() => BackupArchive.Import(path, store, _images, true, null));
+        Assert.Equal(before, Snapshot(store, _images));
+        NoStagingLeft(_images);
+        Assert.Null(BackupArchive.Import(path, store, _images, false, null).SettingsJson);
+        Assert.Equal(before, Snapshot(store, _images));
+    }
+
+    [Fact]
+    public void A_blocked_image_destination_is_reported_after_commit_and_merge_repairs_it()
+    {
+        using var source = SeededStore();
+        var backup = Path.Combine(_images, "retry.shiyubk");
+        BackupArchive.Export(backup, source, _images, null, null);
+        var blocked = Path.Combine(_images, "destination");
+        File.WriteAllText(blocked, "keep");
+        using var target = EntryStore.Open(":memory:");
+        var result = BackupArchive.Import(backup, target, blocked, true, null);
+        Assert.Equal(3, result.Added);
+        Assert.Equal(1, result.ImagesNotRestored);
+        Assert.Equal(0, result.ImagesRestored);
+        Assert.Equal("keep", File.ReadAllText(blocked));
+        NoStagingLeft(blocked);
+        File.Move(blocked, blocked + ".old");
+        var retry = BackupArchive.Import(backup, target, blocked, false, null);
+        Assert.Equal(0, retry.ImagesNotRestored);
+        Assert.Equal(1, retry.ImagesRestored);
+        Assert.Equal(0, retry.Added);
+        Assert.Equal(3, target.Count());
+        Assert.Equal(File.ReadAllBytes(_file), File.ReadAllBytes(Path.Combine(blocked, "original.png")));
+    }
+
+    private sealed class StopDuringSeal : IProgress<string>
+    {
+        public bool Reached { get; private set; }
+        public void Report(string value)
+        {
+            if (!value.Contains("加密")) return;
+            Reached = true;
+            throw new IOException("full", unchecked((int)0x80070070));
+        }
+    }
+
+    [Fact]
+    public void An_interrupted_seal_preserves_the_last_good_encrypted_backup()
+    {
+        using var store = SeededStore();
+        var target = Path.Combine(_images, "last.shiyubk");
+        BackupArchive.Export(target, store, _images, null, PasswordOf("old"));
+        var before = File.ReadAllBytes(target);
+        var files = Directory.GetFiles(_images).Order().ToArray();
+        store.Append("not in old backup", null, Noon);
+        var progress = new StopDuringSeal();
+        var password = PasswordOf("new");
+        var failure = Record.Exception(() => BackupArchive.Export(target, store, _images, null, password, progress));
+        Assert.True(progress.Reached);
+        Assert.Equal(before, File.ReadAllBytes(target));
+        Assert.Equal(files, Directory.GetFiles(_images).Order());
+        Assert.All(password, b => Assert.Equal(0, b));
+        Assert.Contains("磁盘空间不足", Assert.IsType<BackupException>(failure).Message);
+        using var restored = EntryStore.Open(":memory:");
+        Assert.Equal(3, BackupArchive.Import(target, restored, _images, true, PasswordOf("old")).Added);
+    }
+
+    [Fact]
+    public void Import_and_export_never_clean_an_unrelated_staging_path()
+    {
+        using var store = SeededStore();
+        var target = Path.Combine(_images, "copy.shiyubk");
+        var occupied = target + ".staging";
+        File.WriteAllText(occupied, "keep");
+        var otherImages = Path.Combine(_images, "restored");
+        var other = Directory.CreateDirectory(otherImages + ".import").FullName;
+        var note = Path.Combine(other, "keep.txt");
+        File.WriteAllText(note, "keep");
+        BackupArchive.Export(target, store, _images, null, null);
+        Assert.Equal("keep", File.ReadAllText(occupied));
+        using var restored = EntryStore.Open(":memory:");
+        Assert.Equal(3, BackupArchive.Import(target, restored, otherImages, true, null).Added);
+        Assert.Equal("keep", File.ReadAllText(note));
+        Assert.Single(Directory.GetDirectories(_images, "restored.import*"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Sqlite_full_rolls_back_the_whole_import_and_allows_a_retry(bool overwrite)
+    {
+        using var source = SeededStore();
+        source.Append(new string('x', 400_000), null, Noon);
+        var backup = Path.Combine(_images, "full.shiyubk");
+        BackupArchive.Export(backup, source, _images, null, null);
+        var images = Directory.CreateDirectory(Path.Combine(_images, "destination")).FullName;
+        using var database = new TempDatabase();
+        using var target = EntryStore.Open(database.FilePath);
+        var row = target.Append("keep", null, Noon);
+        target.SetFavorite(row.Id, true);
+        target.AddTag(row.Id, "keep");
+        var before = Snapshot(target, images);
+        using var cmd = target.Connection.CreateCommand();
+        cmd.CommandText = "PRAGMA page_count;";
+        var pages = (long)cmd.ExecuteScalar()!;
+        cmd.CommandText = $"PRAGMA max_page_count={pages};";
+        Assert.Equal(pages, cmd.ExecuteScalar());
+        int changes = 0;
+        target.Changed += () => changes++;
+        var failure = Assert.Throws<BackupException>(() => BackupArchive.Import(backup, target, images, overwrite, null));
+        Assert.Equal(0, changes);
+        Assert.Equal(before, Snapshot(target, images));
+        Assert.True(target.Get(row.Id)!.Favorite);
+        Assert.Empty(Directory.GetDirectories(_images, "destination.import*"));
+        Assert.Contains("磁盘空间不足", failure.Message);
+        cmd.CommandText = "PRAGMA max_page_count=100000;";
+        cmd.ExecuteNonQuery();
+        var retried = BackupArchive.Import(backup, target, images, overwrite, null);
+        Assert.Equal(4, retried.Added);
+        Assert.Equal(overwrite ? 4 : 5, target.Count());
+        Assert.Equal(1, changes);
+        Assert.Equal(1, retried.ImagesRestored);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Saved_expressions_round_trip_without_linking_to_local_row_numbers(bool overwrite)
+    {
+        using var store = EntryStore.Open(_database.FilePath);
+        var src = store.Append("上位机", "notes", Noon);
+        var book = new ExpressionBook(store, () => new ExclusionPolicy(), new TestClock(Noon));
+        book.Save(src.Text, "Host PC", "notes", isTerm: true);
+        book.Save("主控机", "Host PC");
+        var file = Path.Combine(_images, "expressions.shiyubk");
+        BackupArchive.Export(file, store, _images, null, PasswordOf("case"));
+
+        using var targetDb = new TempDatabase();
+        using var target = EntryStore.Open(targetDb.FilePath);
+        var unrelated = target.Append("unrelated", "other", Noon);
+        Assert.Equal(src.Id, unrelated.Id);
+        target.Append("Host PC", "other", Noon);
+        target.Append(src.Text, "notes", Noon);
+        BackupArchive.Import(file, target, _images, overwrite, PasswordOf("case"));
+        var pairs = target.Find(new HistoryFilter { Expressions = ExpressionFilter.All }, 10);
+        Assert.Equal(2, pairs.Count);
+        var term = Assert.Single(pairs, row => row.Expression!.IsTerm);
+        Assert.True(term.Favorite);
+        Assert.Equal("notes", term.Expression!.SourceApp);
+        Assert.Equal(src.Text, term.Expression.Original);
+        Assert.NotNull(term.TranslatedFrom);
+        Assert.NotEqual(unrelated.Id, term.TranslatedFrom);
+        Assert.Equal(src.Text, target.Get(term.TranslatedFrom!.Value)!.Text);
+        Assert.Null(Assert.Single(pairs, row => !row.Expression!.IsTerm).TranslatedFrom);
+        Assert.Equal(0, BackupArchive.Import(file, target, _images, false, PasswordOf("case")).Added);
+    }
+
+    [Fact]
+    public void A_merge_cannot_attach_a_snapshot_with_unknown_origin_to_a_different_app()
+    {
+        using var store = EntryStore.Open(_database.FilePath);
+        store.Append("same", null, Noon);
+        var book = new ExpressionBook(store, () => new ExclusionPolicy(), new TestClock(Noon));
+        book.Save("same", "译文");
+        Assert.NotNull(Assert.Single(book.Lookup("")).TranslatedFrom);
+        var file = Path.Combine(_images, "source.shiyubk");
+        BackupArchive.Export(file, store, _images, null, null);
+
+        using var targetDb = new TempDatabase();
+        using var target = EntryStore.Open(targetDb.FilePath);
+        target.Append("same", "other", Noon);
+        BackupArchive.Import(file, target, _images, false, null);
+        var merged = Path.Combine(_images, "merged.shiyubk");
+        BackupArchive.Export(merged, target, _images, null, null);
+        BackupArchive.Import(merged, target, _images, true, null);
+        var pair = Assert.Single(target.Find(new HistoryFilter { Expressions = ExpressionFilter.All }, 10));
+        Assert.Null(pair.TranslatedFrom);
+        Assert.Null(pair.Expression!.SourceApp);
+        Assert.Equal("same", pair.Expression.Original);
+    }
+
     [Fact]
     public void An_unencrypted_round_trip_restores_every_marker()
     {
@@ -95,6 +347,47 @@ public class BackupTests : IDisposable
 
         var group = Assert.Single(store.Groups());
         Assert.Equal("甲", group.Icon);
+    }
+
+    [Fact]
+    public void Backup_keeps_searchable_image_words_and_original_size_without_the_original_file()
+    {
+        using var store = EntryStore.Open(_database.FilePath);
+        var image = store.AppendImage("截图", [1, 2], _file, "Snip", Noon, 1920, 1080);
+        store.SetOcrText(image.Id, "截图内的交付时间");
+        store.ClearOriginal(image.Id);
+        var backup = Path.Combine(_images, "searchable.shiyubk");
+        BackupArchive.Export(backup, store, _images, null, PasswordOf("round trip"));
+
+        BackupArchive.Import(backup, store, _images, overwrite: true, PasswordOf("round trip"));
+
+        var restored = Assert.Single(store.Search("交付时间", 10));
+        Assert.Equal("截图内的交付时间", restored.OcrText);
+        Assert.Null(restored.OriginalPath);
+        Assert.Equal((1920, 1080), (restored.ImageWidth, restored.ImageHeight));
+    }
+
+    [Fact]
+    public void Merge_distinguishes_images_with_no_words_from_those_not_yet_recognised()
+    {
+        using var store = EntryStore.Open(_database.FilePath);
+        var empty = store.AppendImage("empty", [1], _file, "Snip", Noon);
+        store.SetOcrText(empty.Id, "");
+        var second = Path.Combine(_images, "second.png");
+        File.Copy(_file, second);
+        store.AppendImage("pending", [2], second, "Snip", Noon.AddMinutes(1));
+        var backup = Path.Combine(_images, "merge-images.shiyubk");
+        BackupArchive.Export(backup, store, _images, null, null);
+        store.ClearAll();
+        store.Append("local", "test", Noon);
+
+        var result = BackupArchive.Import(backup, store, _images, overwrite: false, null);
+
+        Assert.Equal(2, result.Added);
+        Assert.Equal(3, store.Count());
+        var (pendingId, _) = Assert.Single(store.ImagesAwaitingText(10));
+        Assert.Equal("pending", store.Get(pendingId)!.Text);
+        Assert.Equal("", Assert.Single(store.Search("empty", 10)).OcrText);
     }
 
     [Fact]
@@ -303,7 +596,7 @@ public class BackupTests : IDisposable
 
         Assert.Contains("撤回", failure.Message);
         Assert.Equal(before, Snapshot(store, _images));
-        Assert.False(Directory.Exists(_images + ".import"), "the staging directory must not outlive a failed import");
+        NoStagingLeft(_images);
 
         // And the library is still usable: removing the fault and retrying
         // lands the whole import, images included.
@@ -318,6 +611,72 @@ public class BackupTests : IDisposable
         // The original was already on disk from the fixture, so nothing moves;
         // the entry still points at a file that is there.
         Assert.True(File.Exists(Path.Combine(_images, "original.png")));
+    }
+
+    [Theory]
+    [InlineData(2, 0, 0, "different source", "fixture")]
+    [InlineData(2, 0, 0, "source", "different app")]
+    [InlineData(2, 0, 0, "   ", "fixture")]
+    [InlineData(2, 0, 1, "source", "fixture")]
+    [InlineData(2, 2, 0, "source", "fixture")]
+    [InlineData(3, 0, 0, "source", "fixture")]
+    [InlineData(-1, 0, 0, "source", "fixture")]
+    public void Corrupt_pair_reference_is_rejected_before_overwriting_the_current_history(
+        int number, int sourceKind, int targetKind, string original, string app)
+    {
+        var file = Path.Combine(_images, "broken-link.shiyubk");
+        using (var zip = ZipFile.Open(file, ZipArchiveMode.Create))
+        {
+            ZipEntry(zip, "manifest.json", """{"Format":1,"CreatedAtMs":0,"Entries":3,"Images":1,"Encrypted":false}""");
+            ZipEntry(zip, "images/original.png", "must not replace local image");
+            ZipEntry(zip, "entries.json", $$$"""
+                [
+                  {"Text":"image","Kind":1,"OriginalImage":"original.png","Files":[],"Tags":[]},
+                  {"Text":"source","Kind":{{{sourceKind}}},"SourceApp":"fixture","Files":[],"Tags":[]},
+                  {"Text":"target","Kind":{{{targetKind}}},"SourceApp":"Shiyu","Files":[],"Tags":[],
+                   "Expression":{"Original":"{{{original}}}","SourceApp":"{{{app}}}","IsTerm":true},"OriginalNumber":{{{number}}}}
+                ]
+                """);
+        }
+        using var store = SeededStore();
+        var book = new ExpressionBook(store, () => new ExclusionPolicy(), new TestClock(Noon));
+        book.Save("原文", "translation");
+        var before = Assert.Single(book.Lookup(""));
+        var history = Snapshot(store, _images);
+        var image = File.ReadAllBytes(_file);
+        var changes = 0;
+        store.Changed += () => changes++;
+        Assert.Throws<BackupException>(() => BackupArchive.Import(file, store, _images, true, null));
+        Assert.Equal(0, changes);
+        Assert.Equal(history, Snapshot(store, _images));
+        Assert.Equal(image, File.ReadAllBytes(_file));
+        var after = Assert.Single(book.Lookup(""));
+        Assert.Equal(before.Id, after.Id);
+        Assert.Equal(before.Expression, after.Expression);
+        Assert.Equal(before.Text, after.Text);
+        NoStagingLeft(_images);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("[null]")]
+    [InlineData("""[{"Text":null,"Files":[],"Tags":[]}]""")]
+    [InlineData("""[{"Text":"entry","Files":null,"Tags":[]}]""")]
+    [InlineData("""[{"Text":"entry","Files":[],"Tags":null}]""")]
+    public void A_missing_or_incomplete_row_is_not_a_request_to_clear_the_library(string entries)
+    {
+        var file = Path.Combine(_images, "incomplete.shiyubk");
+        using (var zip = ZipFile.Open(file, ZipArchiveMode.Create))
+        {
+            ZipEntry(zip, "manifest.json", """{"Format":1,"Entries":1}""");
+            ZipEntry(zip, "entries.json", entries);
+        }
+        using var store = SeededStore();
+        var before = Snapshot(store, _images);
+        Assert.Throws<BackupException>(() => BackupArchive.Import(file, store, _images, true, null));
+        Assert.Equal(before, Snapshot(store, _images));
+        NoStagingLeft(_images);
     }
 
     [Fact]
@@ -341,7 +700,7 @@ public class BackupTests : IDisposable
         Assert.Contains("损坏", failure.Message);
 
         Assert.Equal(before, Snapshot(store, _images));
-        Assert.False(Directory.Exists(_images + ".import"));
+        NoStagingLeft(_images);
     }
 
     [Fact]
@@ -367,7 +726,7 @@ public class BackupTests : IDisposable
         Assert.Equal(Path.Combine(freshImages, "original.png"), image.OriginalPath);
         Assert.True(File.Exists(image.OriginalPath));
         Assert.Equal("甲", Assert.Single(store.Groups()).Icon);
-        Assert.False(Directory.Exists(freshImages + ".import"));
+        NoStagingLeft(freshImages);
     }
 
     [Fact]
@@ -396,7 +755,7 @@ public class BackupTests : IDisposable
             BackupArchive.Import(backup, store, _images, overwrite: false, passwordUtf16: null));
 
         Assert.Equal(before, Snapshot(store, _images));
-        Assert.False(Directory.Exists(_images + ".import"));
+        NoStagingLeft(_images);
     }
 
     private static void ZipEntry(ZipArchive zip, string name, string content)

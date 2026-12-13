@@ -19,7 +19,7 @@ namespace Shiyu.App;
 /// 的账本（<see cref="SelectionDebt"/>——票 16 下沉 Core 的状态机在这里
 /// 接线），以及两条显式取词入口（划词热键、翻译剪贴板）。
 /// </summary>
-internal sealed class SelectionModule
+internal sealed partial class SelectionModule
 {
     private AppShell? _shell;
     private BadgeWindow? _badge;
@@ -45,7 +45,17 @@ internal sealed class SelectionModule
     /// <summary>"前台在排除名单"的提示是否已经说过一次（O-17）。</summary>
     private bool _captureExcludedNotified;
 
-    public void Attach(AppShell shell) => _shell = shell;
+    public void Attach(AppShell shell)
+    {
+        _shell = shell;
+        shell.Recording.Updated += OnRecordingChanged;
+    }
+
+    private void OnRecordingChanged(PausedRecording? state)
+    {
+        // Use the normal dismissal event to settle a borrowed selection once.
+        if (state is not null) _badge?.DismissNow();
+    }
 
     /// <summary>
     /// One badge window, reused. It appears many times an hour; building a
@@ -55,8 +65,13 @@ internal sealed class SelectionModule
     /// <paramref name="selection"/> 记入账本——新 Offer 接手前先结算上一笔，
     /// 徽标换主，旧账要清（复制徽标顶替旧划词徽标时同样清账）。
     /// </summary>
-    public void ShowBadge(string text, DeferredCapture? selection = null)
+    public void ShowBadge(string text, DeferredCapture? selection = null, string? sourceApp = null)
     {
+        if (_shell!.RecordingPause.IsPaused(DateTimeOffset.UtcNow))
+        {
+            if (selection is not null) RestoreDeferred(selection);
+            return;
+        }
         // 徽标出现的这一刻：用户还要花一两秒才会点它，趁这段空档把免费引擎的会话取好。
         WarmFreeEngine();
 
@@ -68,7 +83,7 @@ internal sealed class SelectionModule
         }
 
         Settle(selection is { } debt ? _selectionDebt.Offer(debt) : _selectionDebt.Dismissed());
-        _badge.Offer(text);
+        _badge.Offer(text, sourceApp);
     }
 
     /// <summary>
@@ -76,10 +91,10 @@ internal sealed class SelectionModule
     /// （票 37 的 Glossy 次序——还原可以等，点击到出面板这一段不该再添
     /// 一次剪贴板写）。债在此刻转手给面板，之后迟到的淡出事件不会重复还。
     /// </summary>
-    private void OnBadgeAccepted(string text)
+    private void OnBadgeAccepted(string text, string? sourceApp)
     {
         Settle(_selectionDebt.Accepted());
-        _shell!.ShowPanel?.Invoke(text, () => Settle(_selectionDebt.PanelDisplayed()));
+        _shell!.ShowPanel?.Invoke(text, () => Settle(_selectionDebt.PanelDisplayed()), sourceApp);
     }
 
     /// <summary>
@@ -114,8 +129,8 @@ internal sealed class SelectionModule
         // 排除名单是唯一闸口（ADR-0007），划词也必须过它（O-17）：向密码
         // 管理器模拟 Ctrl+C 去"取选中内容"，取到的就是密码本身。被动遭遇，
         // 安静地不出徽标就是全部该有的反应。
-        if (CaptureGate.BlocksForeground(
-                shell.Exclusions, ForegroundApplication.Current().Name))
+        var sourceApp = ForegroundApplication.Current().Name;
+        if (CaptureGate.BlocksForeground(shell.Exclusions, sourceApp))
         {
             return;
         }
@@ -159,7 +174,7 @@ internal sealed class SelectionModule
             return;
         }
 
-        ShowBadge(deferred.Text!, deferred);
+        ShowBadge(deferred.Text!, deferred, sourceApp);
     }
 
     /// <summary>Captures what is selected in the foreground application and translates it.</summary>
@@ -176,16 +191,24 @@ internal sealed class SelectionModule
         // 够把免费引擎的会话取好。
         WarmFreeEngine();
 
+        TranslateSelectionFrom(capture, ForegroundApplication.Current().Name,
+            static () => ForegroundWindow.Current().RunsElevated, shell.ShowPanel);
+    }
+
+    private void TranslateSelectionFrom(SelectionCapture capture, string? sourceApp,
+        Func<bool> elevated, Action<string, Action?, string?>? showPanel)
+    {
+        var shell = _shell!;
+        var tray = shell.Tray!;
         // 显式请求也要过闸口（O-17）：热键可以在任何前台应用按下，包括
         // 排除名单里的。说一声但只说一次——用户多半是忘了规则，每次取词
         // 都弹就成了骚扰。
-        if (CaptureGate.BlocksForeground(
-                shell.Exclusions, ForegroundApplication.Current().Name))
+        if (CaptureGate.BlocksForeground(shell.Exclusions, sourceApp))
         {
             if (!_captureExcludedNotified)
             {
                 _captureExcludedNotified = true;
-                shell.Tray.ShowNotification("拾语", "前台应用在排除名单里，已跳过取词。");
+                tray.ShowNotification("拾语", "前台应用在排除名单里，已跳过取词。");
             }
 
             return;
@@ -193,9 +216,9 @@ internal sealed class SelectionModule
 
         // 前台以管理员身份运行（v3 票 30 / 评审 F-03）：发去的 Ctrl+C 会被 Windows 静默吞掉。原来要等满
         // 超时、再报一句"三种原因之一"；现在先认出来，直说该怎么办。
-        if (ForegroundWindow.Current().RunsElevated)
+        if (elevated())
         {
-            shell.Tray.ShowNotification(
+            tray.ShowNotification(
                 "拾语", "前台程序以管理员身份运行，拾语取不到它选中的文字。可以先复制，再按翻译剪贴板的快捷键。");
             return;
         }
@@ -209,10 +232,10 @@ internal sealed class SelectionModule
             // the wrong thing somewhere that matters. The translation they
             // asked for still opens — losing it too would help nobody.
             Log.Event(LogEvent.ClipboardRestoreFailed, ("hotkey", true), ("busy", result.Restore == CaptureRestore.Busy));
-            shell.Tray.ShowNotification("拾语", failure);
+            tray.ShowNotification("拾语", failure);
             if (result.Succeeded)
             {
-                shell.ShowPanel?.Invoke(result.Text!, null);
+                showPanel?.Invoke(result.Text!, null, sourceApp);
             }
 
             return;
@@ -221,7 +244,7 @@ internal sealed class SelectionModule
         switch (result.Outcome)
         {
             case CaptureOutcome.Captured:
-                shell.ShowPanel?.Invoke(result.Text!, null);
+                showPanel?.Invoke(result.Text!, null, sourceApp);
                 break;
 
             case CaptureOutcome.NothingCaptured:
@@ -230,7 +253,7 @@ internal sealed class SelectionModule
                 // user would never guess: a window running as administrator
                 // silently discards synthesised keystrokes from a program that
                 // is not, so capture simply never gets an answer.
-                shell.Tray.ShowNotification(
+                tray.ShowNotification(
                     "拾语",
                     "没有取到文字。可能是没有选中内容、该程序响应太慢，"
                     + "或它以管理员身份运行——那种窗口会丢弃拾语发出的按键。"
@@ -238,7 +261,7 @@ internal sealed class SelectionModule
                 break;
 
             case CaptureOutcome.ClipboardUnavailable:
-                shell.Tray.ShowNotification("拾语", "剪贴板正被其他程序占用，稍后再试。");
+                tray.ShowNotification("拾语", "剪贴板正被其他程序占用，稍后再试。");
                 break;
         }
     }
@@ -295,7 +318,7 @@ internal sealed class SelectionModule
 
         // Deliberately not passed through the badge's filter: insisting is the
         // entire point of this hotkey.
-        shell.ShowPanel?.Invoke(text, null);
+        shell.ShowPanel?.Invoke(text, null, null);
     }
 
     /// <summary>
@@ -315,7 +338,7 @@ internal sealed class SelectionModule
                 return;
             }
 
-            shell.ShowPanel?.Invoke(text, null);
+            shell.ShowPanel?.Invoke(text, null, null);
         }
         catch (Exception failure)
         {
@@ -329,7 +352,11 @@ internal sealed class SelectionModule
     /// 免费引擎的预热（票 41）：当前翻译方式是免费引擎、必应会话缺失或快过期时，在后台取一次。
     /// 不设定时器，失败不提示；其它翻译方式下什么都不做——不替用户联系微软。
     /// </summary>
-    private void WarmFreeEngine() => FreeEngineBackend.WarmUp(_shell!.Settings);
+    private void WarmFreeEngine()
+    {
+        // Isolated badge/selection flows must not prewarm a public provider.
+        if (_shell is { IsProbe: false } shell) FreeEngineBackend.WarmUp(shell.Settings);
+    }
 
     /// <summary>还掉挂起的划词剪贴板（若有）。幂等：没债就是空操作。</summary>
     public void FlushPendingSelection() => Settle(_selectionDebt.Dismissed());
@@ -428,7 +455,11 @@ internal sealed class SelectionModule
     };
 
     /// <summary>徽标窗常驻复用；退出时按原样 CloseForGood。</summary>
-    public void Shutdown() => _badge?.CloseForGood();
+    public void Shutdown()
+    {
+        if (_shell is not null) _shell.Recording.Updated -= OnRecordingChanged;
+        _badge?.CloseForGood();
+    }
 
 #if DEBUG
     // --- 实机探针（用户实录 2026-10-15）：tools/probes/probe-capture-restore.ps1 -------------------

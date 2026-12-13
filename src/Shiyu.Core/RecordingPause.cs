@@ -1,5 +1,15 @@
 namespace Shiyu.Core;
 
+/// <summary>One temporal snapshot for the tray, history, bar and settings.</summary>
+public sealed record PausedRecording(DateTimeOffset? LocalUntil, TimeSpan? Remaining)
+{
+    public string Label => LocalUntil is { } at ? $"记录已暂停 · {at:HH:mm} 恢复" : "记录已暂停 · 手动恢复";
+    public string Description => LocalUntil is { } at
+        ? $"已暂停记录剪贴板，{at:HH:mm} 自动恢复"
+        : "已暂停记录剪贴板，直到你恢复";
+    public string Details => $"{Description}。已有历史仍可使用。暂停期间的复制不会补记，右键托盘图标可恢复记录。";
+}
+
 /// <summary>
 /// 暂停记录（评审 2026-10-16 F-06）：共享屏幕、演示、处理不在排除名单里的敏感内容时，用户不必退出拾语。
 /// 暂停期间剪贴板监听照收通知，但不落库、不弹徽标；到时自动恢复——判定按复制那一刻的时间，不等定时器。
@@ -68,19 +78,30 @@ public sealed class RecordingPause
         Changed?.Invoke();
     }
 
-    /// <summary>托盘提示与说明里的那一句；没暂停给 null。时刻按 <paramref name="now"/> 的时区写。</summary>
-    public string? Describe(DateTimeOffset now)
+    /// <summary>Check and consume the current deadline atomically. A stale timer
+    /// must never cancel a newer pause, or report a second automatic resume.</summary>
+    public bool ResumeIfDue(DateTimeOffset now)
     {
         lock (_gate)
         {
-            if (_indefinite)
-            {
-                return "已暂停记录剪贴板，直到你恢复";
-            }
+            if (_until is not { } until || now < until) return false;
+            _until = null;
+        }
+        Changed?.Invoke();
+        return true;
+    }
 
+    public PausedRecording? Status(DateTimeOffset now)
+    {
+        lock (_gate)
+        {
+            if (_indefinite) return new PausedRecording(null, null);
             return _until is { } until && now < until
-                ? $"已暂停记录剪贴板，{until.ToOffset(now.Offset):HH:mm} 自动恢复"
+                ? new PausedRecording(until.ToOffset(now.Offset), until - now)
                 : null;
         }
     }
+
+    /// <summary>托盘提示与说明里的那一句；没暂停给 null。时刻按 <paramref name="now"/> 的时区写。</summary>
+    public string? Describe(DateTimeOffset now) => Status(now)?.Description;
 }

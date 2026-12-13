@@ -125,6 +125,100 @@ public class ImageEntryTests
             => Task.FromResult(new RenderedImage([1], [1], 800, 600, fingerprint));
     }
 
+    private sealed class DelayedImage(Task<RenderedImage> result) : IClipboardImage
+    {
+        public Task<RenderedImage> RenderAsync(CancellationToken cancellation = default) => result;
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(0)]
+    public async Task Mixed_burst_preserves_all_100_arrivals_even_when_images_finish_last(int spacingMs)
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        var clipboard = new FakeClipboardMonitor();
+        var clock = new TestClock(Noon);
+        using var store = EntryStore.Open(database.FilePath);
+        using var pipeline = new ClipboardPipeline(
+            clipboard, store, clock, new ExclusionPolicy(), new ImageArchive(folder.Path_));
+        var release = new TaskCompletionSource<RenderedImage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var image = new DelayedImage(release.Task);
+
+        // Each copy is published twice. Equal payloads separated by a different
+        // type are real copies, even if no image has made it into SQLite yet.
+        for (var i = 0; i < 100; i++)
+        {
+            var source = $"app-{i}";
+            for (var publication = 0; publication < 2; publication++)
+            {
+                switch (i % 6)
+                {
+                    case 0 or 2: clipboard.Emit("same text", source); break;
+                    case 3 or 5: clipboard.EmitFiles([@"C:\fixture.txt"], source); break;
+                    default: clipboard.EmitImage(image, source); break;
+                }
+            }
+            clock.Advance(TimeSpan.FromMilliseconds(spacingMs));
+        }
+
+        var immediate = store.Count();
+        release.SetResult(new RenderedImage([1], [2], 800, 600, 123));
+        await pipeline.Idle;
+
+        Assert.Equal(67, immediate);
+        var entries = store.Recent(201);
+        Assert.Equal(100, entries.Count);
+        Assert.Equal(Enumerable.Range(0, 100).Reverse().Select(i => $"app-{i}"), entries.Select(e => e.SourceApp));
+        if (spacingMs > 0)
+        {
+            Assert.Equal(Enumerable.Range(0, 100).Reverse().Select(i => Noon.AddMilliseconds(i * spacingMs)),
+                entries.Select(e => e.CreatedAt));
+        }
+    }
+
+    [Fact]
+    public async Task A_late_image_cannot_displace_a_newer_text_copy()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        var clipboard = new FakeClipboardMonitor();
+        var clock = new TestClock(Noon);
+        using var store = EntryStore.Open(database.FilePath);
+        using var pipeline = new ClipboardPipeline(
+            clipboard, store, clock, new ExclusionPolicy(), new ImageArchive(folder.Path_));
+        var release = new TaskCompletionSource<RenderedImage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        clipboard.EmitImage(new DelayedImage(release.Task));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        clipboard.Emit("latest");
+        clock.Advance(TimeSpan.FromSeconds(2));
+        release.SetResult(new RenderedImage([1], [2], 800, 600, 1));
+        await pipeline.Idle;
+
+        Assert.Equal("latest", store.MostRecent()!.Text);
+        Assert.Equal(Noon, store.Recent(2)[1].CreatedAt);
+    }
+
+    [Fact]
+    public async Task A_new_wall_clock_is_not_pinned_to_a_previous_burst()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        var clipboard = new FakeClipboardMonitor();
+        var clock = new TestClock(Noon);
+        using var store = EntryStore.Open(database.FilePath);
+        using var pipeline = new ClipboardPipeline(
+            clipboard, store, clock, new ExclusionPolicy(), new ImageArchive(folder.Path_));
+
+        clipboard.EmitImage(new RepeatImage(123));
+        clipboard.Emit("after image");
+        await pipeline.Idle;
+        clock.Advance(TimeSpan.FromHours(-1));
+        clipboard.Emit("clock adjusted");
+
+        Assert.Equal(Noon.AddHours(-1), Assert.Single(store.Search("clock adjusted", 1)).CreatedAt);
+    }
+
     [Fact]
     public async Task The_same_image_published_twice_is_recorded_once()
     {

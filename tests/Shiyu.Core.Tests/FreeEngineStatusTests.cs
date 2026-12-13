@@ -70,15 +70,15 @@ public class FreeEngineStatusTests
         Assert.Equal(
             [
                 "上次成功：12:00 · 腾讯交互翻译",
-                "上次失败：12:00 · 微软必应没有响应，改用了腾讯",
-                "现在用：腾讯交互翻译（12:05 起再试微软）",
+                "上次失败：12:00 · 微软必应未能提供译文，转用腾讯",
+                "现在用：腾讯交互翻译（12:05:00 起再试微软）",
             ],
             rig.Lines);
 
         // 冷却一过，「现在用」回到必应；失败那一行照旧留着，直到下一次失败盖掉它。
         rig.Clock.Advance(FreeEngineHealth.BingCooldown);
         Assert.Equal("现在用：微软必应，不可用时自动改用腾讯", rig.Lines[^1]);
-        Assert.Contains("上次失败：12:00 · 微软必应没有响应，改用了腾讯", rig.Lines);
+        Assert.Contains("上次失败：12:00 · 微软必应未能提供译文，转用腾讯", rig.Lines);
     }
 
     [Fact]
@@ -89,8 +89,85 @@ public class FreeEngineStatusTests
         await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("hello"));
 
         Assert.Equal(
-            ["上次失败：12:00 · 微软和腾讯都没有响应", "现在用：腾讯交互翻译（12:05 起再试微软）"],
+            ["上次失败：12:00 · 微软和腾讯都未能提供译文", "现在用：腾讯交互翻译（12:05:00 起再试微软）"],
             rig.Lines);
+    }
+
+    [Fact]
+    public async Task A_tencent_timeout_shows_the_real_next_route_and_the_temporary_pause()
+    {
+        var rig = new Rig(
+            bing: new ScriptedTranslator((_, _, _) => throw new TimeoutException()),
+            tencent: new ScriptedTranslator((_, _, _) => throw new TaskCanceledException()));
+
+        await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("first"));
+        Assert.Contains("腾讯交互翻译超时", rig.Lines[0]);
+        Assert.Contains("现在用：微软必应", rig.Lines[^1]);
+        Assert.Contains("12:00:30", rig.Lines[^1]);
+
+        await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("second"));
+        Assert.Contains("暂时不可用", rig.Lines[^1]);
+        Assert.DoesNotContain("转用腾讯", rig.Lines[0]);
+
+        rig.Clock.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal("现在用：腾讯交互翻译（12:05:00 起再试微软）", rig.Lines[^1]);
+    }
+
+    [Fact]
+    public async Task When_both_are_paused_the_earlier_retry_is_shown()
+    {
+        var rig = new Rig(bing: ScriptedTranslator.Failing("HTTP 429"),
+            tencent: new ScriptedTranslator((_, call, _) => call == 1
+                ? Task.FromResult("译文")
+                : throw new TaskCanceledException()));
+        await rig.Run("first");
+        rig.Clock.Advance(TimeSpan.FromSeconds(290));
+        await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("second"));
+
+        Assert.Equal("免费引擎暂时不可用（12:05:00 起再试微软）", rig.Lines[^1]);
+    }
+
+    [Fact]
+    public async Task Fallback_shows_the_actual_retry_second_and_never_claims_the_primary_did_not_respond()
+    {
+        var rig = new Rig(bing: ScriptedTranslator.Failing("HTTP 429"));
+        rig.Clock.Advance(TimeSpan.FromSeconds(47));
+        await rig.Run("hello");
+        Assert.Contains("12:05:47", rig.Lines[^1]);
+        Assert.DoesNotContain(rig.Lines, line => line.Contains("没有响应"));
+    }
+
+    [Fact]
+    public async Task Restart_time_on_the_next_day_cannot_look_like_an_expired_pause()
+    {
+        var rig = new Rig(bing: ScriptedTranslator.Failing("HTTP 429"),
+            tencent: new ScriptedTranslator((_, _, _) => throw new TaskCanceledException()));
+        rig.Clock.Advance(TimeSpan.FromHours(12) - TimeSpan.FromSeconds(10));
+        await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("hello"));
+        Assert.Contains("10月5日 00:00:20", rig.Lines[^1]);
+    }
+
+    [Fact]
+    public async Task A_snapshot_rearms_only_for_the_next_route_change_without_retrying_either_engine()
+    {
+        var first = ScriptedTranslator.Failing();
+        var second = new ScriptedTranslator((_, _, _) => throw new TaskCanceledException());
+        var rig = new Rig(first, second);
+        Assert.Null(rig.Status.Snapshot().RefreshAfter);
+        rig.Clock.Advance(TimeSpan.FromMilliseconds(250));
+        await Assert.ThrowsAsync<TranslationFailedException>(() => rig.Run("hello"));
+        var both = rig.Status.Snapshot(TimeZoneInfo.Utc);
+        Assert.Equal(TimeSpan.FromSeconds(30), both.RefreshAfter);
+        Assert.Contains("12:00:31", both.Lines[^1]); // never advertise a time before the deadline
+        rig.Clock.Advance(TimeSpan.FromSeconds(30));
+        var backup = rig.Status.Snapshot(TimeZoneInfo.Utc);
+        Assert.Contains("现在用：腾讯", backup.Lines[^1]);
+        Assert.Equal(TimeSpan.FromSeconds(270), backup.RefreshAfter);
+        rig.Clock.Advance(TimeSpan.FromSeconds(270));
+        var normal = rig.Status.Snapshot(TimeZoneInfo.Utc);
+        Assert.Contains("现在用：微软", normal.Lines[^1]);
+        Assert.Null(normal.RefreshAfter);
+        Assert.Equal((1, 1), (first.Calls, second.Calls));
     }
 
     [Fact]
@@ -107,6 +184,24 @@ public class FreeEngineStatusTests
         await run.DisposeAsync();
 
         Assert.Equal("这次启动以来还没用免费引擎翻译过。", rig.Lines[0]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stop_on_the_last_piece_prevents_a_false_success(bool fallback)
+    {
+        var rig = new Rig(bing: fallback ? ScriptedTranslator.Failing() : null);
+        var session = new TranslationSession(rig.Backend);
+        using var cancel = new CancellationTokenSource();
+        session.Updated += () =>
+        {
+            if (session.Text.Length > 0) cancel.Cancel();
+        };
+        await session.RunAsync(new TranslationRequest("hello", "Chinese"), cancel.Token);
+        Assert.Equal(TranslationState.Cancelled, session.State);
+        Assert.Equal(fallback ? "T:hello" : "B:hello", session.Text);
+        Assert.DoesNotContain(rig.Lines, line => line.Contains("上次成功"));
     }
 
     [Fact]

@@ -80,6 +80,12 @@ Add-Check 'flow:log-panel' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 # The box grew to four lines before it closed: the logged original is that final text,
 # flattened to one line for the log file.
 $reverse = $lines['reverse']
+$settled = $lines['settled']
+$closed = $lines['closed']
+$ok = $settled -and $settled['ok'] -eq 'True' -and $settled['output'] -eq '[EN] probe reverse sentence' `
+    -and $closed -and $closed['visible'] -eq 'False' -and $closed['quiet'] -eq 'True'
+Add-Check 'flow:log-reverse-lifecycle' $(if ($ok) { 'PASS' } else { 'FAIL' }) `
+    'initial result settled; a late input change after Esc cannot rearm the closed session'
 $final = (@('probe reverse sentence') * 4) -join ' '
 $ok = $reverse -and $reverse['logged'] -eq 'True' -and $reverse['origin'] -eq 'ReverseInput' `
     -and $reverse['records'] -eq '2' -and $reverse['original'] -eq $final

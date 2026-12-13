@@ -27,11 +27,11 @@ if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
 $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\markdown'
-& (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir | Out-Null
+& (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
 $log = Join-Path $dataDir 'markdown.log'
 Remove-Item $log -ErrorAction SilentlyContinue
 
-$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'markdown' -ExtraEnv @{ SHIYU_FAKE_BACKEND = '1' }
+$p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'markdown' -ExtraEnv @{ SHIYU_FAKE_BACKEND = '1'; SHIYU_PROBE_CLIPBOARD = '0' }
 try {
     $deadline = (Get-Date).AddSeconds(45)
     while ((Get-Date) -lt $deadline) {

@@ -39,7 +39,7 @@ public partial class PanelWindow
         _escape.Hold();
         OnGlobalEscape();
         var ignored = IsVisible && !_escape.IsHeld;
-        ReclaimEscape();
+        RefreshEscape(ExternalForeground());
         return ignored && !_escape.IsHeld;
     }
 
@@ -108,7 +108,7 @@ public partial class PanelWindow
                 // 模拟注销前排队的通知；不能转发、关闭面板或重挂热键。
                 yielded = heldBefore && !_escape.IsHeld;
                 OnGlobalEscape();
-                ReclaimEscape();
+                RefreshEscape(ExternalForeground());
                 yielded &= !_escape.IsHeld && editor.Editor.Text == "edited" && IsVisible;
                 editor.ProbeCloseDiscard();
             }
@@ -193,18 +193,198 @@ public partial class PanelWindow
         }
     }
 
-    private sealed class HeldBackend : ITranslationBackend
+    // 端口记录令牌但故意不响应，旧卡和旧例句要等新卡上屏后才返回。
+    private sealed class HeldDictionary(Task<DictionaryCard?> lookup, Task<DictionaryCard?>? examples = null)
+        : IDictionaryApi, IDictionaryEnricher
+    {
+        internal CancellationToken LookupToken { get; private set; }
+        internal CancellationToken ExamplesToken { get; private set; }
+        internal int Lookups { get; private set; }
+
+        public Task<DictionaryCard?> LookupAsync(string word, CancellationToken cancellation = default)
+        {
+            Lookups++;
+            LookupToken = cancellation;
+            return lookup;
+        }
+
+        public Task<DictionaryCard?> EnrichAsync(DictionaryCard card, CancellationToken cancellation = default)
+        {
+            ExamplesToken = cancellation;
+            return examples ?? Task.FromResult<DictionaryCard?>(null);
+        }
+    }
+
+    private async Task<string> ProbeDictionaryLifecycle()
+    {
+        var late = new TaskCompletionSource<DictionaryCard?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var examples = new TaskCompletionSource<DictionaryCard?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closing = new TaskCompletionSource<DictionaryCard?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var local = new DictionaryCard("new", "/local/", [new DictionarySense("n.", ["local"], [], [])]) { Offline = true };
+        var rich = local with { Senses = [local.Senses[0] with { Examples = ["New!"] }] };
+        var first = new HeldDictionary(late.Task);
+        var current = first;
+        var panel = new PanelWindow(_hotkeys, _clipboard, () => new DebugFakeBackend(),
+            _settings with { AutoCopyTranslation = false }, dictionary: _ => current)
+        {
+            _template = PromptTemplates.Standard,
+        };
+        Task Start(string word)
+        {
+            var task = panel.TranslateAsync(word);
+            panel._foregroundTick!.Stop();
+            return task;
+        }
+
+        try
+        {
+            var old = Start("old");
+            var second = current = new HeldDictionary(late.Task);
+            var pending = Start("new");
+            var changed = first.LookupToken.IsCancellationRequested;
+            var same = panel.SwitchTemplate(PromptTemplates.Formal);
+            var reused = second.Lookups == 1 && !second.LookupToken.IsCancellationRequested;
+            await panel.SwitchTemplate(PromptTemplates.PromptOptimize);
+            var hidden = second.LookupToken.IsCancellationRequested && !panel.DictionaryArea.IsVisible;
+
+            var third = current = new HeldDictionary(Task.FromResult<DictionaryCard?>(local), examples.Task);
+            var back = panel.SwitchTemplate(PromptTemplates.Standard);
+            await panel.Settled();
+            var localFirst = third.Lookups == 1 && panel.DictionaryArea.IsVisible && ReferenceEquals(panel._card, local)
+                && third.ExamplesToken.CanBeCanceled && !back.IsCompleted;
+            late.SetResult(local with { Word = "stale" });
+            await Task.WhenAll(old, pending, same);
+            var guarded = ReferenceEquals(panel._card, local) && !first.ExamplesToken.CanBeCanceled && !second.ExamplesToken.CanBeCanceled;
+
+            await panel.SwitchTemplate(PromptTemplates.PromptOptimize);
+            var paused = third.ExamplesToken.IsCancellationRequested;
+            current = new HeldDictionary(Task.FromResult<DictionaryCard?>(null), Task.FromResult<DictionaryCard?>(rich));
+            await panel.SwitchTemplate(PromptTemplates.Standard);
+            examples.SetResult(local with { Phonetic = "stale" });
+            await back;
+            var resumed = current.Lookups == 0 && ReferenceEquals(panel._card, rich) && panel.CardPhonetic.Text == "/local/";
+
+            current = new HeldDictionary(closing.Task);
+            var stopping = Start("stop");
+            panel.StopGeneration.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+            var stopped = current.LookupToken.IsCancellationRequested;
+            current = new HeldDictionary(Task.FromResult<DictionaryCard?>(local), closing.Task);
+            var dismissed = Start("new");
+            await panel.Settled();
+            panel.Dismiss();
+            var closed = current.ExamplesToken.IsCancellationRequested;
+            closing.SetResult(rich);
+            await Task.WhenAll(stopping, dismissed);
+            closed &= !panel.IsVisible && ReferenceEquals(panel._card, local);
+            return FormattableString.Invariant(
+                $"dictionary|changed={changed}|reused={reused}|hidden={hidden}|localFirst={localFirst}|guarded={guarded}|paused={paused}|resumed={resumed}|stopped={stopped}|closed={closed}{Environment.NewLine}");
+        }
+        finally
+        {
+            late.TrySetResult(null);
+            examples.TrySetResult(null);
+            closing.TrySetResult(null);
+            panel.CloseForGood();
+        }
+    }
+
+    private sealed class HeldBackend(string first = "partial", string last = "late") : ITranslationBackend
     {
         internal TaskCompletionSource Partial { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal CancellationToken Token { get; private set; }
+        internal TranslationRequest? Request { get; private set; }
 
         public async IAsyncEnumerable<string> TranslateAsync(TranslationRequest request,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellation)
         {
-            yield return "partial";
+            Request = request;
+            Token = cancellation;
+            yield return first;
             Partial.TrySetResult();
             await Release.Task; // 模拟不理会取消的后端
-            yield return "late";
+            yield return last;
+        }
+    }
+
+    // All ten abandoned requests deliver their last piece after the winner.
+    // Exercise the WPF click handlers; persistence is replaced by two lists.
+    private async Task<string> ProbeRapidSwaps()
+    {
+        const int swaps = 10;
+        var calls = Enumerable.Range(0, swaps + 3).Select(i => new HeldBackend($"answer{i}", "done")).ToArray();
+        var sessions = new List<TranslationSession>();
+        var logs = new List<string>();
+        var saves = new List<string>();
+        var index = 0;
+        var panel = new PanelWindow(_hotkeys, _clipboard, () => calls[index++],
+            _settings with { SourceLanguage = null, TargetLanguage = "English", AutoCopyTranslation = false },
+            saveTranslation: (_, text) => { saves.Add(text); return TranslationSave.Saved; },
+            logTranslation: (_, text, _) => logs.Add(text))
+        {
+            _template = PromptTemplates.Standard,
+        };
+        static void Click(Button button) => button.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+        var timeout = TimeSpan.FromSeconds(5);
+        try
+        {
+            var original = panel.TranslateAsync("这是一次合成的换向测试。");
+            panel._foregroundTick!.Stop();
+            var directions = true;
+            for (var i = 0; i <= swaps; i++)
+            {
+                if (i > 0) Click(panel.SwapButton);
+                await calls[i].Partial.Task.WaitAsync(timeout);
+                sessions.Add(panel._session!);
+                if (i == 0) continue;
+                var (source, target) = i % 2 == 1 ? ("English", "Chinese") : ("Chinese", "English");
+                directions &= panel.SwapButton.IsVisible && calls[i].Request is { } request
+                    && request.SourceLanguage == source && request.TargetLanguage == target;
+            }
+            var cancelled = calls.Take(swaps).All(call => call.Token.IsCancellationRequested)
+                && !calls[swaps].Token.IsCancellationRequested;
+            Click(panel.SaveButton); // a click queued before this run must not save a partial answer
+            var guarded = saves.Count == 0;
+            calls[swaps].Release.SetResult();
+            await panel.Settled();
+            for (var i = swaps - 1; i >= 0; i--) calls[i].Release.SetResult();
+            await original.WaitAsync(timeout);
+            for (var i = 0; i < 100 && sessions.Take(swaps).Any(s => s.State == TranslationState.Streaming); i++)
+                await Task.Delay(10);
+            await panel.Settled();
+            var winner = index == swaps + 1 && sessions.Take(swaps).All(s => s.State == TranslationState.Cancelled)
+                && panel._session == sessions[^1] && panel.TranslatedText.Shown == "answer10done"
+                && logs.SequenceEqual(["answer10done"]) && panel.SaveButton.IsEnabled;
+            directions &= panel.SourceLabel.Text == "中文" && panel.TargetLabel.Text == "英语";
+            Click(panel.SaveButton);
+            Click(panel.SaveButton);
+            var once = guarded && saves.SequenceEqual(["answer10done"]);
+
+            var stopped = calls[swaps + 1];
+            var formal = panel.SwitchTemplate(PromptTemplates.Formal);
+            await stopped.Partial.Task.WaitAsync(timeout);
+            Click(panel.StopGeneration);
+            stopped.Release.SetResult();
+            await formal.WaitAsync(timeout);
+            await panel.Settled();
+            Click(panel.SaveButton);
+            var partial = stopped.Token.IsCancellationRequested && panel.TranslatedText.Shown == "answer11"
+                && panel.RestartGeneration.IsVisible && panel.CopyButton.IsEnabled && !panel.SaveButton.IsEnabled
+                && saves.Count == 1 && logs.Count == 1;
+            Click(panel.RestartGeneration);
+            var retry = calls[swaps + 2];
+            await retry.Partial.Task.WaitAsync(timeout);
+            retry.Release.SetResult();
+            await panel.Settled();
+            var restarted = partial && retry.Request?.Template.Id == PromptTemplates.Formal.Id
+                && panel.TranslatedText.Shown == "answer12done" && panel.SaveButton.IsEnabled
+                && panel.SaveLabel.Text == "存入历史" && logs.SequenceEqual(["answer10done", "answer12done"]);
+            return $"swaps|directions={directions}|cancelled={cancelled}|winner={winner}|once={once}|restart={restarted}{Environment.NewLine}";
+        }
+        finally
+        {
+            foreach (var call in calls) call.Release.TrySetResult();
+            panel.CloseForGood();
         }
     }
 
@@ -215,6 +395,35 @@ public partial class PanelWindow
     internal async Task<string> ProbeSpeech()
     {
         await Settled();
+        var normal = await MeasureSpeech("speech");
+        // Separate selected-text route. Never swap out a missing English
+        // voice for a Chinese one or count a fallback as a WinRT pass.
+        const string selected = "这是选中的一句中文";
+        var held = new HeldBackend("前文。" + selected + "。", "后文。");
+        held.Release.TrySetResult();
+        using var speech = new SpeechSynthesis { Muted = true };
+        var panel = new PanelWindow(_hotkeys, new PasteFixture(), () => held,
+            _settings with { SourceLanguage = "English", TargetLanguage = "Chinese", AutoCopyTranslation = false },
+            speech: speech);
+        try
+        {
+            var run = panel.TranslateAsync("Read the selected words.");
+            panel._foregroundTick!.Stop();
+            await run;
+            await panel.Settled();
+            EditorFlow.Select(panel.TranslatedText, selected);
+            if (panel.SpeechTarget != selected || !panel.SpeakButton.IsVisible) return normal;
+            return normal + await panel.MeasureSpeech("selected");
+        }
+        finally
+        {
+            panel.Dismiss();
+            panel.Close();
+        }
+    }
+
+    private async Task<string> MeasureSpeech(string label)
+    {
         SpeakButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
 
         var shown = false;
@@ -232,7 +441,7 @@ public partial class PanelWindow
         }
 
         return FormattableString.Invariant(
-            $"speech|voice={_speech?.LastVoice}|target={_session?.CurrentRequest?.TargetLanguage ?? _target}|stopShown={shown}|backAfter={back}{Environment.NewLine}");
+            $"{label}|voice={_speech?.LastVoice}|target={_session?.CurrentRequest?.TargetLanguage ?? _target}|stopShown={shown}|backAfter={back}{Environment.NewLine}");
     }
 
     /// <summary>
@@ -303,6 +512,26 @@ public partial class PanelWindow
         await Settled();
         Line("fresh-back");
 
+        _foregroundTick?.Stop();
+        try
+        {
+            log.Append(await ProbeDictionaryLifecycle());
+        }
+        catch (Exception failure)
+        {
+            // expected: 单独报告词典探针失败，不影响后续的前台与编辑器检查。
+            log.AppendLine($"dictionary|error={failure.GetType().Name}");
+        }
+        try
+        {
+            log.Append(await ProbeRapidSwaps());
+        }
+        catch (Exception failure)
+        {
+            // expected: keep the remaining panel checks independent of the swap probe.
+            log.AppendLine($"swaps|error={failure.GetType().Name}");
+        }
+
         return log.ToString();
 
         void Line(string step) => log.AppendLine(FormattableString.Invariant(
@@ -354,11 +583,19 @@ public partial class PanelWindow
             + Environment.NewLine;
     }
 
+    private Action<string>? _phaseSample;
+    partial void NoteStreamPhase(string phase) => _phaseSample?.Invoke(phase);
+    private Action<int, int>? _rowSample;
+    partial void NotePairUpdate(int index, int length) => _rowSample?.Invoke(index, length);
+
     private async Task<string> MeasureStream(string pass)
     {
         var clock = Stopwatch.StartNew();
         var started = new Dictionary<DispatcherOperation, long>();
         long longest = 0;
+        long longestAt = 0;
+        DispatcherPriority longestPriority = DispatcherPriority.Inactive;
+        var pauses = GC.GetTotalPauseDuration();
         long busy = 0;
         void OnStarted(object? sender, DispatcherHookEventArgs e) => started[e.Operation] = clock.ElapsedTicks;
         void OnEnded(object? sender, DispatcherHookEventArgs e)
@@ -366,7 +603,12 @@ public partial class PanelWindow
             if (started.Remove(e.Operation, out var at))
             {
                 var took = clock.ElapsedTicks - at;
-                longest = Math.Max(longest, took);
+                if (took > longest)
+                {
+                    longest = took;
+                    longestAt = at;
+                    longestPriority = e.Operation.Priority;
+                }
                 busy += took;
             }
         }
@@ -382,6 +624,28 @@ public partial class PanelWindow
         hooks.OperationCompleted += OnEnded;
         hooks.OperationAborted += OnEnded;
         var streamStart = clock.ElapsedTicks;
+        var phases = new Dictionary<string, long>();
+        var last = 0L;
+        var lastRow = 0L;
+        var slowest = (Ticks: 0L, Index: -1, Length: 0);
+        var slowCount = 0;
+        _rowSample = (index, length) =>
+        {
+            var now = clock.ElapsedTicks;
+            var elapsed = now - lastRow;
+            if (elapsed > Stopwatch.Frequency / 100) slowCount++;
+            if (elapsed > slowest.Ticks) slowest = (elapsed, index, length);
+            lastRow = now;
+        };
+        _phaseSample = phase =>
+        {
+            var at = clock.ElapsedTicks;
+            if (phase == "slice") { lastRow = at; return; }
+            if (phase == "start") { last = at; return; }
+            if (last == 0) return;
+            phases[phase] = Math.Max(at - last, phases.GetValueOrDefault(phase));
+            last = phase == "finish" ? 0 : at;
+        };
 
         var latencies = new List<double>();
         using var stop = new CancellationTokenSource();
@@ -397,33 +661,56 @@ public partial class PanelWindow
             }
         });
 
-        for (var waited = 0; waited < 1200 && _session is { State: TranslationState.Streaming }; waited++)
+        long streamTicks;
+        double pauseMs;
+        try
         {
-            await Task.Delay(50);
+            for (var waited = 0; waited < 1200 && (_streaming is not null || _pendingPairs is not null); waited++)
+            {
+                await Task.Delay(50);
+            }
+            if (_streaming is not null || _pendingPairs is not null)
+                throw new TimeoutException("Stream render did not finish.");
+            await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            streamTicks = clock.ElapsedTicks - streamStart;
+            pauseMs = (GC.GetTotalPauseDuration() - pauses).TotalMilliseconds;
         }
-
-        var streamTicks = clock.ElapsedTicks - streamStart;
-        stop.Cancel();
-        await pinger;
-        hooks.OperationStarted -= OnStarted;
-        hooks.OperationCompleted -= OnEnded;
-        hooks.OperationAborted -= OnEnded;
+        finally
+        {
+            _phaseSample = null;
+            _rowSample = null;
+            hooks.OperationStarted -= OnStarted;
+            hooks.OperationCompleted -= OnEnded;
+            hooks.OperationAborted -= OnEnded;
+            stop.Cancel();
+            await pinger;
+        }
         await Settled();
 
         // 整段视图下核对：一路增量排出来的字，与新框整篇排一遍的一致。逐句对照下整段框是收起的。
-        var same = true;
-        if (TranslatedText.IsVisible)
+        var same = false;
+        if (pass == "whole" && TranslatedText.IsVisible)
         {
             var fresh = new MarkdownBox();
-            fresh.Show(_session?.Text ?? string.Empty, streaming: false);
+            fresh.Show(DebugStreamingBackend.Answer, streaming: false);
             same = PlainText(TranslatedText.Document) == PlainText(fresh.Document);
         }
+        else if (pass == "sentence" && SentencePairs.IsVisible)
+        {
+            var expected = SentenceAlign.Pair(_original, DebugStreamingBackend.Answer);
+            var boxes = Descendants(SentencePairs).OfType<TextBox>().Where(box => box.IsVisible && box.IsReadOnly);
+            same = expected.Count > 0 && SentencePairs.Items.Cast<SentenceRow>().Select(row => row.Pair).SequenceEqual(expected)
+                && boxes.Select(box => box.Text).SequenceEqual(expected.Select(pair => pair.Translated));
+        }
+        same &= _session?.Text == DebugStreamingBackend.Answer;
 
         latencies.Sort();
         double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
-        var p95 = latencies.Count == 0 ? -1 : latencies[(int)Math.Floor(latencies.Count * 0.95)];
+        var p95 = latencies.Count == 0 ? -1 : latencies[(int)Math.Ceiling(latencies.Count * 0.95) - 1];
+        var timings = string.Join("", phases.Select(p => FormattableString.Invariant($"|{p.Key}Ms={Ms(p.Value):F3}")));
         return FormattableString.Invariant(
-            $"stream|pass={pass}|state={_session?.State}|chars={_session?.Text.Length ?? 0}|seconds={Ms(streamTicks) / 1000:F1}|pings={latencies.Count}|inputMaxMs={(latencies.Count == 0 ? -1 : latencies[^1]):F0}|inputP95Ms={p95:F0}|longestOpMs={Ms(longest):F0}|busyPct={100.0 * busy / Math.Max(1, streamTicks):F0}|sameAsFresh={same}|pairs={SentencePairs.Items.Count}")
+            $"stream|pass={pass}|state={_session?.State}|chars={_session?.Text.Length ?? 0}|seconds={Ms(streamTicks) / 1000:F1}|pings={latencies.Count}|inputMaxMs={(latencies.Count == 0 ? -1 : latencies[^1]):F3}|inputP95Ms={p95:F3}|longestOpMs={Ms(longest):F3}|busyPct={100.0 * busy / Math.Max(1, streamTicks):F0}|sameAsFresh={same}|pairs={SentencePairs.Items.Count}|longestAtMs={Ms(longestAt - streamStart):F3}|priority={longestPriority}|pauseMs={pauseMs:F3}")
+            + timings + FormattableString.Invariant($"|singleMs={Ms(slowest.Ticks):F3}|index={slowest.Index}|length={slowest.Length}|over10={slowCount}")
             + Environment.NewLine;
 
         static string PlainText(FlowDocument document)

@@ -122,6 +122,31 @@ public class VocabularyTests
     }
 
     [Fact]
+    public void Confirmation_only_clears_the_approved_rows_that_are_still_ordinary()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var word = VocabularyWord.From(Card("star"));
+        var protectedId = store.AddVocabulary("star", "词", "标准", word, Noon);
+        store.LogTranslation("to remove", "清理", TranslationOrigin.Panel, "标准", Noon);
+        store.LogTranslation("keep", "保留", TranslationOrigin.Panel, "标准", Noon);
+        var removed = store.ClearTranslationLog((ordinary, kept) =>
+        {
+            Assert.Equal((2, 1), (ordinary, kept));
+            store.SetVocabulary(protectedId, null);
+            store.SetVocabulary(store.LatestTranslationId("keep")!.Value, word);
+            store.LogTranslation("new", "新增", TranslationOrigin.Panel, "标准", Noon);
+            return true;
+        });
+        Assert.Equal(1, removed);
+        Assert.Equal(["new", "keep", "star"], store.TranslationLog().Select(r => r.Original));
+        Assert.Equal(0, store.ClearTranslationLog((_, _) => false));
+        Assert.Equal(3, store.CountTranslationLog());
+        Assert.Equal(2, store.ClearTranslationLog());
+        Assert.Equal(0, store.ClearTranslationLog((_, _) => throw new InvalidOperationException("nothing to clear")));
+    }
+
+    [Fact]
     public void Undoing_a_delete_brings_the_star_back_too()
     {
         using var database = new TempDatabase();
@@ -180,6 +205,84 @@ public class VocabularyTests
     }
 
     // ── 导出给 Anki ──
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Log_export_separates_selection_search_and_all_even_past_the_display_limit(bool vocabulary)
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var rows = Enumerable.Range(1, 1003).Select(i =>
+            new TranslationRecord(i, i == 1003 ? "outside" : $"item_%{i}", "translation", TranslationOrigin.Panel, "标准", Noon)
+            { Word = i == 1002 ? null : VocabularyWord.From(Card($"word{i}")) }).ToArray();
+        store.RestoreTranslationRecords(rows);
+        Assert.Equal(1000, store.TranslationLog("_%", vocabularyOnly: vocabulary).Count);
+        var plan = store.PlanLogExport(" _% ", vocabulary, [1, 1000, 1, 1003]);
+        Assert.Equal(2, plan.SelectedCount);
+        Assert.Equal(vocabulary ? 1001 : 1002, plan.FilteredCount);
+        Assert.Equal(vocabulary ? 1002 : 1003, plan.AllCount);
+        store.AddVocabulary("new_%", "later", "标准", VocabularyWord.From(Card("new")), Noon.AddMinutes(1));
+        Assert.Equal([1000L, 1L], plan.Read(LogExportScope.Selected).Select(r => r.Id));
+        Assert.Equal(rows.Reverse().Where(r => r.Id != 1003 && (!vocabulary || r.Word != null)).Select(r => r.Id),
+            plan.Read(LogExportScope.Filtered).Select(r => r.Id));
+        Assert.Equal(rows.Reverse().Where(r => !vocabulary || r.Word != null).Select(r => r.Id),
+            plan.Read(LogExportScope.All).Select(r => r.Id));
+    }
+
+    [Fact]
+    public void Clearing_or_unstarring_while_choosing_a_file_cannot_export_stale_rows_or_fall_back_to_all()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var id = store.AddVocabulary("word", "词", "标准", VocabularyWord.From(Card("word")), Noon);
+        store.LogTranslation("phrase", "句", TranslationOrigin.Panel, "标准", Noon);
+        var words = store.PlanLogExport("词", true, [id]);
+        var log = store.PlanLogExport("句", false, []);
+        store.ClearTranslationLog();
+        Assert.Throws<LogExportChangedException>(() => log.Read(LogExportScope.Filtered));
+        Assert.Single(words.Read(LogExportScope.Selected));
+        store.SetVocabulary(id, null);
+        Assert.Throws<LogExportChangedException>(() => words.Read(LogExportScope.Selected));
+        Assert.Throws<LogExportChangedException>(() => words.Read(LogExportScope.All));
+    }
+
+    [Fact]
+    public void Empty_or_absent_search_and_selection_never_mean_export_everything()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        store.LogTranslation("phrase", "句", TranslationOrigin.Panel, "标准", Noon);
+        var plan = store.PlanLogExport("   ", false, []);
+        Assert.Null(plan.FilteredCount);
+        Assert.Throws<InvalidOperationException>(() => plan.Read(LogExportScope.Filtered));
+        Assert.Throws<InvalidOperationException>(() => plan.Read(LogExportScope.Selected));
+        var noMatch = store.PlanLogExport("missing", false, []);
+        Assert.Equal(0, noMatch.FilteredCount);
+        Assert.Throws<InvalidOperationException>(() => noMatch.Read(LogExportScope.Filtered));
+        Assert.Single(noMatch.Read(LogExportScope.All));
+    }
+
+    [Theory]
+    [InlineData(ExportFormat.Csv)]
+    [InlineData(ExportFormat.Markdown)]
+    public void Vocabulary_deduplicates_only_inside_the_chosen_scope_using_the_newest_matching_definition(ExportFormat format)
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var word = VocabularyWord.From(Card("go"));
+        var first = store.AddVocabulary("went", "过去", "标准", word with { Definition = "old-in-scope" }, Noon);
+        store.AddVocabulary("went", "过去", "标准", word with { Definition = "new-in-scope" }, Noon);
+        store.AddVocabulary("go", "去", "标准", word with { Definition = "outside" }, Noon.AddMinutes(1));
+        var plan = store.PlanLogExport("went", true, [first]);
+        foreach (var (scope, text) in new[] { (LogExportScope.Selected, "old-in-scope"),
+            (LogExportScope.Filtered, "new-in-scope"), (LogExportScope.All, "outside") })
+        {
+            using var writer = new StringWriter();
+            Assert.Equal(1, plan.Write(scope, writer, format));
+            Assert.Contains(text, writer.ToString());
+        }
+    }
 
     [Fact]
     public void The_vocabulary_exports_as_an_anki_ready_csv_one_line_per_word()

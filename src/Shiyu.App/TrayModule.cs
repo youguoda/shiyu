@@ -8,15 +8,16 @@ namespace Shiyu.App;
 
 /// <summary>
 /// 托盘与托盘菜单（O-40 拆自 App.xaml.cs）：托盘的建造、菜单事件的转达，
-/// 以及托盘起来那一刻要说的两句话——坏设置文件的隔离通知、公共通道未上
-/// 线的存量迁移提示。
+/// 以及公共通道未上线的存量迁移提示。
 ///
 /// 菜单结构按 UI 报告 §5.2 重排（票 25）：动作 + KeyMap 渲染的加速键列。
 /// 曾经最显眼的 10 行灰显最近剪贴板内容整个退役——它点不了，在共享屏幕
 /// 时还是一份意外的泄露清单。
 /// </summary>
-internal sealed class TrayModule
+internal sealed partial class TrayModule
 {
+    partial void NoteTrayReady();
+
     /// <summary>菜单行的稳定标识（回传事件的 Key）。</summary>
     private const string QuickPasteKey = "quick-paste";
     private const string TranslateClipboardKey = "translate-clipboard";
@@ -32,27 +33,20 @@ internal sealed class TrayModule
     private const string UpdateKey = "update";
     private const string QuitKey = "quit";
 
-    /// <summary>定时暂停到点时恢复记录（评审 2026-10-16 F-06）；记录本身按复制那一刻判定，不等它。</summary>
-    private DispatcherTimer? _resume;
-
-    /// <summary>
-    /// Builds the tray and wires its menu. <paramref name="quarantineNotice"/>
-    /// is the one sentence the settings load deferred until a tray existed to
-    /// say it in — said once, then dropped.
-    /// </summary>
-    public void Attach(AppShell shell, string? quarantineNotice)
+    public void Attach(AppShell shell)
     {
         var tray = new TrayIcon(shell.MessageWindow, "拾语")
         {
             // 每次右键都重建：设置里改了键，下一次点开就是新的列；暂停与否也跟着现状走。
-            Menu = () => MenuRows(shell.Settings, shell.RecordingPause.IsPaused(DateTimeOffset.Now)),
+            Menu = () => MenuRows(shell.SettingsStore, shell.RecordingPause.IsPaused(DateTimeOffset.Now)),
         };
 
+        NoteTrayReady();
         shell.Tray = tray;
 
-        // 暂停记录（评审 2026-10-16 F-06）：图标换灰、提示文字写着到几点；定时的到点自动恢复并说一声。
-        var pause = shell.RecordingPause;
-        pause.Changed += () => ShowPauseState(tray, pause);
+        shell.Recording.Updated += state =>
+            tray.ShowPaused(state is not null, state is null ? "拾语" : "拾语 · " + state.Description);
+        shell.Recording.AutoResumed += () => tray.ShowNotification("拾语", "已恢复记录剪贴板。");
 
         // The menu is the manual entrance to everything the hotkeys also reach:
         // each item goes through the shell's relay slots, never at a module.
@@ -63,13 +57,6 @@ internal sealed class TrayModule
         // 与自己的热键的去处。再次启动拾语（任务栏固定图标、开始菜单）走
         // 同一个去处，见 App 的 AnotherInstanceStarted。
         tray.Clicked += () => shell.ShowSettings?.Invoke();
-
-        // An unparseable settings file was renamed aside, not overwritten:
-        // that deserves one honest sentence once a tray exists to say it in.
-        if (quarantineNotice is { } notice)
-        {
-            tray.ShowNotification("拾语", notice);
-        }
 
         // 公共通道未上线的存量迁移（票 08/ADR-0009）：选中公共通道的用户
         // 只提示这一次——有自备密钥就切过去；没有就保留选择（设置里显示为
@@ -98,25 +85,31 @@ internal sealed class TrayModule
     /// §5.2 的菜单结构：三个有键的动作（票 43 起含反向输入；用户需求 2026-10-10 撤掉
     /// 「打开窄条」，窄条只从快速粘贴进）/ 分隔 / 历史（设了键才带列）、
     /// 设置、键位速查 / 分隔 / 暂停记录（评审 2026-10-16 F-06：暂停着就只剩「恢复记录」）/
-    /// 分隔 / 检查更新、退出。标签与加速键全部由 <see cref="KeyMap"/> 从现设置渲染——改键即改菜单。
+    /// 分隔 / 检查更新、退出。组合键只认已注册项。划词翻译依赖原窗口的选区，
+    /// 不在打开菜单后模拟取词；可主动复制后从这里翻译剪贴板。
     /// </summary>
-    internal static IReadOnlyList<TrayMenuRow> MenuRows(AppSettings settings, bool paused = false)
-    =>
-    [
-        new(QuickPasteKey, KeyMap.TrayLabel(HotkeyAction.QuickBar), KeyMap.Combination(HotkeyAction.QuickBar, settings)),
-        new(TranslateClipboardKey, KeyMap.TrayLabel(HotkeyAction.ClipboardTranslate), KeyMap.Combination(HotkeyAction.ClipboardTranslate, settings)),
-        new(ReverseInputKey, KeyMap.TrayLabel(HotkeyAction.ReverseInput), KeyMap.Combination(HotkeyAction.ReverseInput, settings)),
-        new(EditResultKey, "编辑与解释…", null),
-        new(string.Empty, null, null),
-        new(LibraryKey, KeyMap.TrayLabel(HotkeyAction.Library), KeyMap.Combination(HotkeyAction.Library, settings)),
-        new(SettingsKey, "设置…", null),
-        new(KeymapKey, "键位速查…", null),
-        new(string.Empty, null, null),
-        .. PauseRows(paused),
-        new(string.Empty, null, null),
-        new(UpdateKey, "检查更新…", null),
-        new(QuitKey, "退出拾语", null),
-    ];
+    internal static IReadOnlyList<TrayMenuRow> MenuRows(SettingsStore store, bool paused = false)
+    {
+        var active = store.RegisteredHotkeys();
+        TrayMenuRow Command(string id, HotkeyAction action)
+            => new(id, KeyMap.TrayLabel(action), active.GetValueOrDefault(action));
+        return
+        [
+            Command(QuickPasteKey, HotkeyAction.QuickBar),
+            Command(TranslateClipboardKey, HotkeyAction.ClipboardTranslate),
+            Command(ReverseInputKey, HotkeyAction.ReverseInput),
+            new(EditResultKey, "编辑与解释…", null),
+            new(string.Empty, null, null),
+            Command(LibraryKey, HotkeyAction.Library),
+            new(SettingsKey, "设置…", null),
+            new(KeymapKey, "键位速查…", null),
+            new(string.Empty, null, null),
+            .. PauseRows(paused),
+            new(string.Empty, null, null),
+            new(UpdateKey, "检查更新…", null),
+            new(QuitKey, "退出拾语", null),
+        ];
+    }
 
     private static IReadOnlyList<TrayMenuRow> PauseRows(bool paused)
         => paused
@@ -198,38 +191,7 @@ internal sealed class TrayModule
             shell.RecordingPause.PauseUntilResumed();
         }
 
-        shell.TellUser($"{shell.RecordingPause.Describe(now)}。这期间复制的内容不进历史，也不弹徽标。");
-    }
-
-    /// <summary>托盘照暂停现状换图标与提示文字，定时暂停排好到点恢复的闹钟。</summary>
-    private void ShowPauseState(TrayIcon tray, RecordingPause pause)
-    {
-        var now = DateTimeOffset.Now;
-        var described = pause.Describe(now);
-        tray.ShowPaused(described is not null, described is null ? "拾语" : "拾语 · " + described);
-
-        _resume?.Stop();
-        if (pause.Until is { } until && until > now)
-        {
-            _resume ??= NewResumeTimer(tray, pause);
-            _resume.Interval = until - now;
-            _resume.Start();
-        }
-    }
-
-    private static DispatcherTimer NewResumeTimer(TrayIcon tray, RecordingPause pause)
-    {
-        var timer = new DispatcherTimer();
-        timer.Tick += (_, _) =>
-        {
-            timer.Stop();
-            if (pause.Until is { } until && DateTimeOffset.Now >= until)
-            {
-                pause.Resume();
-                tray.ShowNotification("拾语", "已恢复记录剪贴板。");
-            }
-        };
-        return timer;
+        shell.TellUser($"{shell.RecordingPause.Describe(now)}。暂停期间的复制不入库、不弹徽标，已有历史仍可使用。");
     }
 
     /// <summary>单发地等一拍再执行（托盘菜单收起后，前台回到原应用需要一两帧）。</summary>

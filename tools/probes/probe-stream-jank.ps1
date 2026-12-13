@@ -20,22 +20,24 @@
 #
 # Checks (both passes):
 #   - perf:stream-input-latency      input waited at most 150 ms, 95% of the time at most 50 ms
-#   - perf:stream-longest-ui-work    no single piece of UI-thread work took more than 150 ms. The
-#                                    first render of a session pays the JIT warm-up; on the same
-#                                    build it measured 34 ms one day and 100-120 ms the next (2026-10-16,
-#                                    machine load). 150 ms stays far below the 15 s freeze it guards.
+#   - perf:stream-longest-ui-work    no single piece of UI-thread work took more than 100 ms
 #   - flow:stream-renders-everything both streams finished; the whole-text panel shows exactly
 #                                    what a fresh render of the full answer shows, and the
 #                                    sentence view has pairs
 #
 # ASCII only (see lib.ps1 header).
 
-param([string]$Exe = '')
+param([string]$Exe = '', [switch]$Software, [string]$MetricsFile = '', [string]$EnvironmentTag = 'local')
 
 . (Join-Path $PSScriptRoot 'lib.ps1')
 
 if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
+$session = $null
+if ($MetricsFile) {
+    . (Join-Path $PSScriptRoot '..\benchmarks\metrics.ps1')
+    $session = New-PerfSession $Exe $(if ($Software) { 'software' } else { 'default' }) $EnvironmentTag
+}
 
 $CheckNames = @('perf:stream-input-latency', 'perf:stream-longest-ui-work', 'flow:stream-renders-everything', 'flow:stream-stop')
 
@@ -52,11 +54,13 @@ Remove-Item $log -ErrorAction SilentlyContinue
 
 $p = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd 'stream-jank' -Text $source -ExtraEnv @{
     SHIYU_FAKE_BACKEND = 'stream'
+    SHIYU_PROBE_CLIPBOARD = '0'
+    SHIYU_SOFTWARE_RENDER = $(if ($Software) { '1' } else { '0' })
 }
 try {
     $deadline = (Get-Date).AddSeconds(120)
     $done = $false
-    while ((Get-Date) -lt $deadline -and -not $done) {
+    while ((Get-Date) -lt $deadline -and -not $done -and -not $p.HasExited) {
         Start-Sleep -Milliseconds 500
         if (Test-Path $log) {
             $done = @(Get-Content $log -Encoding UTF8 | Where-Object { $_ -eq 'done' }).Count -gt 0
@@ -67,21 +71,33 @@ try {
 }
 
 $passes = @{}
+$raw = @()
+$malformed = $false
 if (Test-Path $log) {
-    foreach ($line in Get-Content $log -Encoding UTF8) {
+    $raw = @(Get-Content $log -Encoding UTF8)
+    foreach ($line in $raw) {
         if ($line -match '^stream\|(.*)$') {
             $fields = @{}
             foreach ($pair in $Matches[1].Split('|')) {
                 $kv = $pair.Split('=', 2)
-                if ($kv.Count -eq 2) { $fields[$kv[0]] = $kv[1] }
+                if ($kv.Count -ne 2 -or !$kv[0] -or $fields.ContainsKey($kv[0])) { $malformed = $true; break }
+                $fields[$kv[0]] = $kv[1]
             }
+            if ($fields['pass'] -cnotin 'whole','sentence') { $malformed = $true; break }
             $passes[$fields['pass']] = $fields
         }
     }
 }
 
-if (-not $passes.ContainsKey('whole') -or -not $passes.ContainsKey('sentence')) {
-    foreach ($name in $CheckNames) { Add-Check $name 'FAIL' 'stream-jank.log lacks a pass (probe did not finish within 120s)' }
+if ($malformed -or $raw.Count -ne 4 -or $raw[-1] -cne 'done' -or ($raw -match '^error') -or @($raw -match '^stream\|').Count -ne 2 -or
+    -not $passes.ContainsKey('whole') -or -not $passes.ContainsKey('sentence')) {
+    foreach ($name in $CheckNames) { Add-Check $name 'FAIL' 'incomplete, duplicate or interrupted stream run' }
+    if ($session) {
+        Write-PerfRows $MetricsFile @(foreach ($pass in 'whole','sentence') {
+            New-PerfPair $session 'stream.input' $pass 0 $null $null $false
+            New-PerfMissing $session 'stream.ui.max' $pass 'INCOMPLETE'
+        })
+    }
     return $script:Checks
 }
 
@@ -93,8 +109,10 @@ function Get-PassDetail($f) {
 $latencyOk = $true
 $longestOk = $true
 foreach ($f in @($passes['whole'], $passes['sentence'])) {
-    if ([double]$f['inputMaxMs'] -gt 150 -or [double]$f['inputP95Ms'] -gt 50) { $latencyOk = $false }
-    if ([double]$f['longestOpMs'] -gt 150) { $longestOk = $false }
+    if ($f['pings'] -notmatch '^[1-9]\d{2,5}$' -or $f['inputMaxMs'] -notmatch '^\d+(\.\d+)?$' -or
+        $f['inputP95Ms'] -notmatch '^\d+(\.\d+)?$' -or [double]$f['inputMaxMs'] -gt 150 -or
+        [double]$f['inputP95Ms'] -gt 50 -or [double]$f['inputP95Ms'] -gt [double]$f['inputMaxMs']) { $latencyOk = $false }
+    if ($f['longestOpMs'] -notmatch '^\d+(\.\d+)?$' -or [double]$f['longestOpMs'] -le 0 -or [double]$f['longestOpMs'] -gt 100) { $longestOk = $false }
 }
 $detail = (Get-PassDetail $passes['whole']) + ' | ' + (Get-PassDetail $passes['sentence'])
 
@@ -116,15 +134,27 @@ $whole = $passes['whole']
 $sentence = $passes['sentence']
 $renderDetail = 'whole: state {0}, {1} chars, same as a fresh render: {2}; sentence-by-sentence: state {3}, {4} pairs' -f `
     $whole['state'], $whole['chars'], $whole['sameAsFresh'], $sentence['state'], $sentence['pairs']
-if ($whole['state'] -eq 'Finished' -and [int]$whole['chars'] -gt 0 -and $whole['sameAsFresh'] -eq 'True' `
-    -and $sentence['state'] -eq 'Finished' -and [int]$sentence['pairs'] -gt 0) {
+if ($whole['state'] -eq 'Finished' -and $whole['chars'] -match '^[1-9]\d*$' -and $whole['sameAsFresh'] -eq 'True' `
+    -and $sentence['state'] -eq 'Finished' -and $sentence['pairs'] -match '^[1-9]\d*$' `
+    -and $sentence['chars'] -eq $whole['chars'] -and $sentence['sameAsFresh'] -eq 'True') {
     Add-Check 'flow:stream-renders-everything' 'PASS' $renderDetail
 } else {
     Add-Check 'flow:stream-renders-everything' 'FAIL' $renderDetail
 }
 
-$stop = Get-Content $log -Encoding UTF8 | Where-Object { $_ -like 'stop|*' } | Select-Object -First 1
-$ok = $stop -eq 'stop|waiting=True|generating=True|kept=True|retry=True'
+$stop = @($raw -match '^stop\|')
+$ok = $stop.Count -eq 1 -and $stop[0] -eq 'stop|waiting=True|generating=True|kept=True|retry=True'
 Add-Check 'flow:stream-stop' $(if ($ok) { 'PASS' } else { 'FAIL' }) "wait, generate, stop, keep partial text and offer retry: $stop"
 
+if ($session) {
+    $complete = @($script:Checks | Where-Object { $_.Check -like 'flow:*' -and $_.Status -ne 'PASS' }).Count -eq 0
+    Write-PerfRows $MetricsFile @(foreach ($pass in 'whole','sentence') {
+        $f = $passes[$pass]
+        $enough = $complete -and $f['pings'] -match '^[1-9]\d{2,5}$'
+        New-PerfPair $session 'stream.input' $pass $f['pings'] $f['inputP95Ms'] $f['inputMaxMs'] $enough
+        if ($enough -and $f['longestOpMs'] -match '^\d+(\.\d+)?$' -and [double]$f['longestOpMs'] -gt 0) {
+            New-PerfMetric $session 'stream.ui.max' $pass ([double]$f['longestOpMs']) 1
+        } else { New-PerfMissing $session 'stream.ui.max' $pass 'INCOMPLETE' }
+    })
+}
 return $script:Checks

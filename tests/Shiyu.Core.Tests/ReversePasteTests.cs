@@ -19,7 +19,7 @@ public class ReversePasteTests
         public Rig()
         {
             Clipboard = new FakeClipboard(Calls);
-            Platform = new LoggingPlatform(Calls);
+            Platform = new LoggingPlatform(Calls, Clipboard);
             Paste = new ReversePaste(Clipboard, new SelectionCapture(Platform));
         }
 
@@ -28,6 +28,18 @@ public class ReversePasteTests
         public LoggingPlatform Platform { get; }
 
         public ReversePaste Paste { get; }
+
+        public Destination Target { get; } = new();
+
+        public ReversePasteResult Send(string text, bool keep = false)
+            => Paste.Send(text, Target, Clipboard.Sequence, keep);
+    }
+
+    private sealed class Destination : IPasteTarget
+    {
+        public PasteDestination Status { get; set; } = PasteDestination.Ready;
+        public bool CanReceivePaste { get; set; } = true;
+        public PasteDestination PrepareForPaste() => Status;
     }
 
     private sealed class FakeClipboard(List<string> calls) : IReversePasteClipboard
@@ -37,6 +49,10 @@ public class ReversePasteTests
 
         public bool WriteFails { get; set; }
         public bool RestoreFails { get; set; }
+        public Action? DuringWrite { get; set; }
+        public Action? DuringBackup { get; set; }
+        public Action? DuringRestore { get; set; }
+        public bool Owned { get; private set; }
         public string? Current { get; private set; } = Original;
         public uint Sequence { get; private set; } = 10;
         public List<ClipboardBackup> Restored { get; } = [];
@@ -44,18 +60,21 @@ public class ReversePasteTests
         public ClipboardBackup? Backup()
         {
             calls.Add("backup");
+            DuringBackup?.Invoke();
             return Snapshot;
         }
 
-        public bool Write(string text)
+        public bool Write(string text, uint? expectedSequence = null)
         {
             calls.Add("write");
-            if (WriteFails)
+            DuringWrite?.Invoke();
+            if (WriteFails || (expectedSequence.HasValue && expectedSequence != Sequence))
             {
                 return false;
             }
 
             Current = text;
+            Owned = true;
             Sequence++;
             return true;
         }
@@ -66,10 +85,11 @@ public class ReversePasteTests
             return Sequence;
         }
 
-        public bool Restore(ClipboardBackup backup)
+        public bool Restore(ClipboardBackup backup, uint? expectedSequence = null)
         {
             calls.Add("restore");
-            if (RestoreFails)
+            DuringRestore?.Invoke();
+            if (RestoreFails || expectedSequence != Sequence)
             {
                 return false;
             }
@@ -84,25 +104,26 @@ public class ReversePasteTests
         public void SomeoneCopies(string text)
         {
             Current = text;
+            Owned = false;
             Sequence++;
         }
     }
 
-    private sealed class LoggingPlatform(List<string> calls) : ICapturePlatform
+    private sealed class LoggingPlatform(List<string> calls, FakeClipboard clipboard) : ICapturePlatform
     {
         public bool PasteThrows { get; set; }
 
-        public uint ClipboardSequenceNumber() => 0;
+        public uint ClipboardSequenceNumber() => clipboard.SequenceNumber();
 
         public string? ReadClipboardText() => null;
 
-        public bool WriteClipboardText(string? text) => true;
+        public bool WriteClipboardText(string? text, uint? expectedSequence = null) => true;
 
         public ClipboardBackup? Backup() => null;
 
-        public bool Restore(ClipboardBackup backup) => true;
+        public bool Restore(ClipboardBackup backup, uint? expectedSequence = null) => true;
 
-        public bool OwnsClipboard() => false;
+        public bool OwnsClipboard() => clipboard.Owned;
 
         public bool ModifiersHeld() => false;
 
@@ -125,11 +146,11 @@ public class ReversePasteTests
     {
         var rig = new Rig();
 
-        rig.Paste.Send("[EN] 你好");
+        rig.Send("[EN] 你好");
 
         // 快照必须在写入之前——写入就把用户的剪贴板覆盖了；序列号必须紧跟在写入之后、
         // 发键之前——键发出去以后别的程序的写入就混进来了。
-        Assert.Equal(["backup", "write", "seq", "paste"], rig.Calls);
+        Assert.Equal(["seq", "seq", "backup", "write", "seq", "seq", "paste"], rig.Calls);
     }
 
     [Fact]
@@ -137,9 +158,9 @@ public class ReversePasteTests
     {
         var rig = new Rig();
 
-        var result = rig.Paste.Send("[EN] 你好");
+        var result = rig.Send("[EN] 你好");
 
-        Assert.Equal(ReversePasteOutcome.Pasted, result.Outcome);
+        Assert.Equal(PasteOutcome.Pasted, result.Outcome);
         var pending = Assert.IsType<PendingRestore>(result.Pending);
         Assert.Equal(rig.Clipboard.Snapshot, pending.Backup);
         Assert.Equal(rig.Clipboard.Sequence, pending.SequenceAfterWrite);
@@ -153,9 +174,9 @@ public class ReversePasteTests
         // 留下的东西，不再是用完即还的运输。
         var rig = new Rig();
 
-        var result = rig.Paste.Send("[EN] 你好", keep: true);
+        var result = rig.Send("[EN] 你好", keep: true);
 
-        Assert.Equal(ReversePasteOutcome.Pasted, result.Outcome);
+        Assert.Equal(PasteOutcome.Pasted, result.Outcome);
         Assert.Null(result.Pending);
         Assert.Equal("[EN] 你好", rig.Clipboard.Current);
     }
@@ -164,7 +185,7 @@ public class ReversePasteTests
     public void The_clipboard_is_put_back_when_nothing_touched_it_meanwhile()
     {
         var rig = new Rig();
-        var pending = rig.Paste.Send("[EN] 你好").Pending!;
+        var pending = rig.Send("[EN] 你好").Pending!;
 
         var settled = rig.Paste.Settle(pending);
 
@@ -177,7 +198,7 @@ public class ReversePasteTests
     public void A_copy_made_in_the_meantime_is_not_overwritten()
     {
         var rig = new Rig();
-        var pending = rig.Paste.Send("[EN] 你好").Pending!;
+        var pending = rig.Send("[EN] 你好").Pending!;
         rig.Clipboard.SomeoneCopies("用户刚复制的");
 
         var settled = rig.Paste.Settle(pending);
@@ -189,11 +210,54 @@ public class ReversePasteTests
     }
 
     [Fact]
+    public void A_copy_during_the_restore_retry_is_never_replaced()
+    {
+        var rig = new Rig();
+        var pending = rig.Send("translated").Pending!;
+        rig.Clipboard.DuringRestore = () => rig.Clipboard.SomeoneCopies("newer");
+
+        var result = rig.Paste.Settle(pending);
+
+        Assert.False(result.Restored);
+        Assert.Equal(RestoreVerdict.SkipChangedSinceWrite, result.Verdict);
+        Assert.Empty(rig.Clipboard.Restored);
+        Assert.Equal("newer", rig.Clipboard.Current);
+    }
+
+    [Theory]
+    [InlineData(PasteDestination.Elevated)]
+    [InlineData(PasteDestination.Unavailable)]
+    [InlineData(PasteDestination.Changed)]
+    public void Copy_only_never_schedules_a_restore_or_attempts_a_paste(PasteDestination blocked)
+    {
+        var rig = new Rig();
+        rig.Target.Status = blocked;
+        var result = rig.Send("translated");
+        Assert.Equal(PasteOutcome.CopiedOnly, result.Outcome);
+        Assert.Equal("translated", rig.Clipboard.Current);
+        Assert.DoesNotContain("paste", rig.Calls);
+        Assert.Null(result.Pending);
+    }
+
+    [Fact]
+    public void A_target_lost_during_the_write_leaves_the_output_for_manual_paste()
+    {
+        var rig = new Rig();
+        rig.Clipboard.DuringWrite = () => rig.Target.CanReceivePaste = false;
+        var result = rig.Send("translated");
+        Assert.Equal(PasteOutcome.CopiedOnly, result.Outcome);
+        Assert.Equal(PasteDestination.Changed, result.Delivery.Destination);
+        Assert.Equal("translated", rig.Clipboard.Current);
+        Assert.Null(result.Pending);
+        Assert.DoesNotContain("paste", rig.Calls);
+    }
+
+    [Fact]
     public void An_excluded_snapshot_is_never_written_back()
     {
         var rig = new Rig();
         rig.Clipboard.Snapshot = new ClipboardBackup(null, null, null, [], Excluded: true, [], Empty: false);
-        var pending = rig.Paste.Send("[EN] 你好").Pending!;
+        var pending = rig.Send("[EN] 你好").Pending!;
 
         var settled = rig.Paste.Settle(pending);
 
@@ -207,7 +271,7 @@ public class ReversePasteTests
     {
         var rig = new Rig();
         rig.Clipboard.Snapshot = new ClipboardBackup(null, null, null, [], false, ["CF_DIB"], Empty: false);
-        var pending = rig.Paste.Send("[EN] 你好").Pending!;
+        var pending = rig.Send("[EN] 你好").Pending!;
 
         var settled = rig.Paste.Settle(pending);
 
@@ -220,7 +284,7 @@ public class ReversePasteTests
     {
         var rig = new Rig();
         rig.Clipboard.Snapshot = new ClipboardBackup(null, null, null, [], false, [], Empty: true);
-        var pending = rig.Paste.Send("[EN] 你好").Pending!;
+        var pending = rig.Send("[EN] 你好").Pending!;
 
         var settled = rig.Paste.Settle(pending);
 
@@ -232,7 +296,7 @@ public class ReversePasteTests
     public void A_restore_that_does_not_take_is_reported_not_swallowed()
     {
         var rig = new Rig();
-        var pending = rig.Paste.Send("[EN] 你好").Pending!;
+        var pending = rig.Send("[EN] 你好").Pending!;
         rig.Clipboard.RestoreFails = true;
 
         var settled = rig.Paste.Settle(pending);
@@ -247,11 +311,39 @@ public class ReversePasteTests
         var rig = new Rig();
         rig.Clipboard.Snapshot = null;
 
-        var result = rig.Paste.Send("[EN] 你好");
+        var result = rig.Send("[EN] 你好");
 
-        Assert.Equal(ReversePasteOutcome.Pasted, result.Outcome);
+        Assert.Equal(PasteOutcome.Pasted, result.Outcome);
         Assert.Null(result.Pending);
         Assert.Contains("paste", rig.Calls);
+    }
+
+    [Fact]
+    public void A_failed_write_must_not_undo_a_copy_made_while_the_clipboard_was_busy()
+    {
+        var rig = new Rig();
+        rig.Clipboard.WriteFails = true;
+        rig.Clipboard.DuringWrite = () => rig.Clipboard.SomeoneCopies("newer");
+
+        var result = rig.Send("translated");
+
+        Assert.Equal("newer", rig.Clipboard.Current);
+        Assert.Null(result.Pending);
+        Assert.DoesNotContain("paste", rig.Calls);
+        Assert.Empty(rig.Clipboard.Restored);
+    }
+
+    [Fact]
+    public void A_new_copy_during_the_backup_prevents_the_delayed_write()
+    {
+        var rig = new Rig();
+        rig.Clipboard.DuringBackup = () => rig.Clipboard.SomeoneCopies("newer");
+
+        var result = rig.Send("translated");
+
+        Assert.Equal("newer", rig.Clipboard.Current);
+        Assert.Null(result.Pending);
+        Assert.DoesNotContain("paste", rig.Calls);
     }
 
     [Fact]
@@ -260,10 +352,10 @@ public class ReversePasteTests
         var rig = new Rig();
         rig.Clipboard.WriteFails = true;
 
-        var result = rig.Paste.Send("[EN] 你好");
+        var result = rig.Send("[EN] 你好");
 
         // 写入器是先清空再写的：失败时用户的剪贴板可能已经空了——能还的立刻还回去。
-        Assert.Equal(ReversePasteOutcome.ClipboardUnavailable, result.Outcome);
+        Assert.Equal(PasteOutcome.ClipboardUnavailable, result.Outcome);
         Assert.Null(result.Pending);
         Assert.DoesNotContain("paste", rig.Calls);
         Assert.Single(rig.Clipboard.Restored);
@@ -276,7 +368,7 @@ public class ReversePasteTests
         rig.Clipboard.Snapshot = new ClipboardBackup("hunter2", null, null, [], Excluded: true, [], Empty: false);
         rig.Clipboard.WriteFails = true;
 
-        rig.Paste.Send("[EN] 你好");
+        rig.Send("[EN] 你好");
 
         Assert.Empty(rig.Clipboard.Restored);
     }
@@ -287,9 +379,9 @@ public class ReversePasteTests
         var rig = new Rig();
         rig.Platform.PasteThrows = true;
 
-        var result = rig.Paste.Send("[EN] 你好");
+        var result = rig.Send("[EN] 你好");
 
-        Assert.Equal(ReversePasteOutcome.KeystrokeFailed, result.Outcome);
+        Assert.Equal(PasteOutcome.KeystrokeFailed, result.Outcome);
         Assert.Null(result.Pending);
         Assert.Equal("[EN] 你好", rig.Clipboard.Current);
     }
@@ -325,9 +417,9 @@ public class ReversePasteTests
     {
         var rig = new Rig();
 
-        var result = rig.Paste.Send(text);
+        var result = rig.Send(text);
 
-        Assert.Equal(ReversePasteOutcome.NothingToPaste, result.Outcome);
+        Assert.Equal(PasteOutcome.NothingToPaste, result.Outcome);
         Assert.Empty(rig.Calls);
     }
 }

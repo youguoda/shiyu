@@ -313,6 +313,10 @@ internal partial class BarWindow
         {
             ReloadData();
         }
+        else
+        {
+            _browser.RefreshMarkers(card.Id);
+        }
     }
 
     private void OnManageGroups(object sender, RoutedEventArgs e)

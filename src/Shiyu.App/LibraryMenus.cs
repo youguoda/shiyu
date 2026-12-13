@@ -221,6 +221,8 @@ public partial class LibraryWindow
             FilterChip("邮箱"),
             FilterChip("颜色"),
             FilterChip("路径"),
+            FilterChip("双语表达"),
+            FilterChip("术语"),
         ];
         _dateChips =
         [
@@ -640,13 +642,10 @@ public partial class LibraryWindow
             open.IsOpen = false;
         }
 
-        var selected = SelectedItems();
-        var texts = selected.Count(item => item.Kind == EntryKind.Text);
-
         var body = new StackPanel();
         var rows = new List<(string Label, AgentActionKind Kind)>
         {
-            ($"总结（{selected.Count} 条）", AgentActionKind.Summarise),
+            ("总结…", AgentActionKind.Summarise),
             ("合并成笔记", AgentActionKind.MergeIntoNote),
             ("改写", AgentActionKind.Rewrite),
             ("建议标签", AgentActionKind.SuggestTags),
@@ -664,7 +663,7 @@ public partial class LibraryWindow
             body.Children.Add(row);
         }
 
-        var translate = MenuRow($"批量翻译存入历史（{texts} 条文本）", null, () =>
+        var translate = MenuRow("批量翻译存入历史…", null, () =>
         {
             CloseAllMenus();
             RunTranslateBatch();
@@ -685,8 +684,11 @@ public partial class LibraryWindow
         var ready = _settings().Backend.IsConfigured;
         foreach (var row in _aiRows)
         {
-            row.IsEnabled = ready;
-            row.ToolTip = ready ? null : "需要自备密钥 · 去 设置 → 翻译";
+            row.IsEnabled = ready && _translateBatch is null;
+            ToolTipService.SetShowOnDisabled(row, true);
+            row.ToolTip = !ready ? "需要自备密钥 · 去 设置 → 翻译"
+                : _translateBatch is not null ? "请先停止当前批量翻译"
+                : "发送前会列出服务商、模型和实际参与条数";
         }
     }
 

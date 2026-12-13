@@ -184,12 +184,10 @@ public class FreeEngineBoundaryTests
     [Fact]
     public void The_free_backend_is_not_a_streaming_model_so_the_fallback_to_the_own_key_kicks_in()
     {
-        // TranslationModule.BuildStreamingModel：BuildTranslationBackend() as IStreamingModel
-        // ?? 自备密钥后端。Free 下前一半是 null，后一半接手。
-        var backend = new AppSettings { TranslationBackend = TranslationBackendKind.Free }
-            .BuildTranslationBackend();
-
-        Assert.Null(backend as IStreamingModel);
+        var settings = new AppSettings { TranslationBackend = TranslationBackendKind.Free };
+        Assert.Null(settings.BuildTranslationBackend() as IStreamingModel);
+        using var own = settings.BuildOwnKeyModel();
+        Assert.IsAssignableFrom<IStreamingModel>(own);
     }
 
     [Fact]
@@ -433,28 +431,20 @@ public class OnboardingBackendChoiceTests
                 new AppSettings { TranslationBackend = TranslationBackendKind.Free }, firstRun: false));
     }
 
-    [Theory]
-    [InlineData(false, true, TranslationBackendKind.Free)]
-    [InlineData(true, false, TranslationBackendKind.Free)]
-    [InlineData(true, true, TranslationBackendKind.Free)]
-    public void The_free_engine_is_written_only_when_the_screen_was_completed_or_it_was_picked(
-        bool pickedExplicitly, bool completedScreen, TranslationBackendKind expected)
-        => Assert.Equal(
-            expected,
-            OnboardingBackendChoice.KindToWrite(TranslationBackendKind.Free, pickedExplicitly, completedScreen));
-
     [Fact]
-    public void Skipping_on_the_translate_screen_without_picking_writes_nothing_about_the_method()
-        => Assert.Null(OnboardingBackendChoice.KindToWrite(
-            TranslationBackendKind.Free, pickedExplicitly: false, completedScreen: false));
-
-    [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public void The_own_key_card_keeps_writing_the_own_key_as_before(bool pickedExplicitly, bool completedScreen)
-        => Assert.Equal(
-            TranslationBackendKind.OwnKey,
-            OnboardingBackendChoice.KindToWrite(TranslationBackendKind.OwnKey, pickedExplicitly, completedScreen));
+    public void Saving_an_open_form_requires_the_same_translation_target_language_and_credentials()
+    {
+        Assert.True(OnboardingBackendChoice.CanApply(WithKey, WithKey with { BarWidth = 411 }));
+        foreach (var changed in new[]
+        {
+            WithKey with { TranslationBackend = TranslationBackendKind.Free },
+            WithKey with { BackendBaseUrl = "https://other.invalid" },
+            WithKey with { BackendModel = "another" },
+            WithKey with { BackendPresetId = "other" },
+            WithKey with { TargetLanguage = "German" },
+            WithKey with { SavedProviders = [] },
+            WithKey.WithApiKey("replacement-fixture"),
+        })
+            Assert.False(OnboardingBackendChoice.CanApply(WithKey, changed));
+    }
 }

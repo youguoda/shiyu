@@ -19,33 +19,46 @@ namespace Shiyu.App;
 /// </summary>
 internal sealed class ExclusionRulesCard
 {
-    private readonly Action<string> _commit;
+    private readonly Func<Func<AppSettings, AppSettings>, bool> _commit;
     private readonly StackPanel _root = new();
 
     private readonly StackPanel _builtInHost = new() { Visibility = Visibility.Collapsed };
     private readonly WrapPanel _mineHost = new();
     private readonly TextBox _patterns = new();
+    private readonly ExclusionTrial _trial;
 
-    private List<StoredExclusionRule> _mine;
+    private static readonly HashSet<string> BuiltIn = ExclusionPolicy.Presets
+        .Select(rule => rule.Value).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    private StoredExclusionRule[] _mine = [];
+    private string[] _savedPatterns = [];
 
     public FrameworkElement Element => _root;
 
-    public ExclusionRulesCard(AppSettings baseline, Action<string> commit)
+    public ExclusionRulesCard(AppSettings baseline, Func<ExclusionPolicy> activePolicy,
+        Func<Func<AppSettings, AppSettings>, bool> commit)
     {
         _commit = commit;
+        _trial = new ExclusionTrial(activePolicy);
 
-        // 我的排除 = 用户自己加的（应用名与正则都算；正则只显示在高级层）。
-        var builtIn = ExclusionPolicy.Presets
-            .Select(rule => rule.Value)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        _mine = baseline.ExclusionRules
-            .Where(rule => !builtIn.Contains(rule.Value) || rule.Kind == ExclusionRuleKind.ContentPattern)
-            .ToList();
-
-        BuildBuiltIn(builtIn.Count);
+        BuildBuiltIn(BuiltIn.Count);
         BuildMine();
         BuildAdvanced();
+        Follow(baseline);
+    }
+
+    public void Follow(AppSettings settings)
+    {
+        _trial.InvalidateResult();
+        _mine = [.. settings.ExclusionRules.Where(r => r.Kind == ExclusionRuleKind.SourceApp && !BuiltIn.Contains(r.Value))];
         RefreshMine();
+        var latest = ExclusionEdits.Patterns(settings);
+        if (latest.SequenceEqual(_savedPatterns)) return;
+        var draft = ExclusionEdits.ParsePatterns(_patterns.Text);
+        var next = ExclusionEdits.MergePatterns(_savedPatterns, draft, latest);
+        _savedPatterns = latest;
+        if (!draft.SequenceEqual(next))
+            _patterns.Text = string.Join(Environment.NewLine, next.Select(p =>
+                p.StartsWith("re:", StringComparison.OrdinalIgnoreCase) ? "re:" + p : p));
     }
 
     // --- layer 1: the built-in list, read-only chips --------------------------
@@ -123,14 +136,6 @@ internal sealed class ExclusionRulesCard
         InputProps.SetPlaceholder(search, "搜索应用名");
         list.Children.Add(search);
 
-        var known = _mine
-            .Where(rule => rule.Kind == ExclusionRuleKind.SourceApp)
-            .Select(rule => rule.Value)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var builtIn = ExclusionPolicy.Presets
-            .Select(rule => rule.Value)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
         string[] names = [];
         try
         {
@@ -165,7 +170,7 @@ internal sealed class ExclusionRulesCard
                          || name.Contains(filter, StringComparison.OrdinalIgnoreCase)).Take(30))
             {
                 var captured = name;
-                var already = known.Contains(name) || builtIn.Contains(name);
+                var already = BuiltIn.Contains(name) || _mine.Any(r => r.Value.Equals(name, StringComparison.OrdinalIgnoreCase));
                 var box = new CheckBox
                 {
                     Content = name,
@@ -208,39 +213,26 @@ internal sealed class ExclusionRulesCard
             MinWidth = 280,
         };
 
-        void AddNames(IEnumerable<string> namesToAdd)
+        bool AddNames(IEnumerable<string> namesToAdd)
         {
-            var added = false;
-            foreach (var name in namesToAdd)
+            var additions = namesToAdd.Select(name => name.Trim())
+                .Where(name => name.Length > 0 && !BuiltIn.Contains(name))
+                .Except(_mine.Select(rule => rule.Value), StringComparer.OrdinalIgnoreCase).ToArray();
+            if (additions.Length == 0) return true;
+            return _commit(latest =>
             {
-                var trimmed = name.Trim();
-                if (trimmed.Length == 0)
-                {
-                    continue;
-                }
-
-                if (_mine.Any(rule => rule.Kind == ExclusionRuleKind.SourceApp
-                        && rule.Value.Equals(trimmed, StringComparison.OrdinalIgnoreCase)))
-                {
-                    continue;
-                }
-
-                _mine.Add(new StoredExclusionRule(ExclusionRuleKind.SourceApp, trimmed));
-                added = true;
-            }
-
-            if (added)
-            {
-                Save();
-            }
+                var apps = latest.ExclusionRules.Where(r => r.Kind == ExclusionRuleKind.SourceApp).Select(r => r.Value);
+                var added = additions.Except(apps, StringComparer.OrdinalIgnoreCase)
+                    .Select(name => new StoredExclusionRule(ExclusionRuleKind.SourceApp, name));
+                return latest with { ExclusionRules = [.. latest.ExclusionRules, .. added] };
+            });
         }
 
         manual.KeyDown += (_, e) =>
         {
             if (e.Key == Key.Enter)
             {
-                AddNames([manual.Text]);
-                manual.Clear();
+                if (AddNames([manual.Text])) manual.Clear();
                 e.Handled = true;
             }
         };
@@ -255,8 +247,7 @@ internal sealed class ExclusionRulesCard
         };
         done.Click += (_, _) =>
         {
-            AddNames(picks);
-            popup.IsOpen = false;
+            if (AddNames(picks)) popup.IsOpen = false;
         };
         list.Children.Add(done);
 
@@ -282,8 +273,7 @@ internal sealed class ExclusionRulesCard
     {
         _mineHost.Children.Clear();
 
-        var apps = _mine.Where(rule => rule.Kind == ExclusionRuleKind.SourceApp).ToList();
-        if (apps.Count == 0)
+        if (_mine.Length == 0)
         {
             var none = new TextBlock { Text = "还没有自己的排除。" };
             none.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
@@ -292,7 +282,7 @@ internal sealed class ExclusionRulesCard
             return;
         }
 
-        foreach (var rule in apps)
+        foreach (var rule in _mine)
         {
             var captured = rule;
             var chip = Chip(captured.Value, removable: true);
@@ -309,11 +299,12 @@ internal sealed class ExclusionRulesCard
                 remove.SetResourceReference(FrameworkElement.StyleProperty, "FlyoutButton");
                 remove.SetResourceReference(TextElement.FontFamilyProperty, "Font.Icon");
                 remove.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
-                remove.Click += (_, _) =>
+                remove.Click += (_, _) => _commit(latest =>
                 {
-                    _mine.Remove(captured);
-                    Save();
-                };
+                    var rules = latest.ExclusionRules.ToList();
+                    rules.Remove(captured);
+                    return latest with { ExclusionRules = rules };
+                });
                 row.Children.Add(remove);
             }
 
@@ -331,22 +322,20 @@ internal sealed class ExclusionRulesCard
         {
             Content = "高级规则（re: 内容正则）",
             Padding = new Thickness(10, 3, 10, 3),
-            Margin = new Thickness(0, 12, 0, 0),
+            Margin = new Thickness(0, 12, 8, 0),
             Cursor = Cursors.Hand,
         };
         toggle.SetResourceReference(FrameworkElement.StyleProperty, "SegmentChip");
 
         var panel = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 8, 0, 0) };
 
-        var patterns = string.Join(
-            Environment.NewLine,
-            _mine.Where(rule => rule.Kind == ExclusionRuleKind.ContentPattern).Select(rule => rule.Value));
-        _patterns.Text = patterns;
         _patterns.AcceptsReturn = true;
         _patterns.TextWrapping = TextWrapping.Wrap;
         _patterns.Height = 96;
         _patterns.VerticalContentAlignment = VerticalAlignment.Top;
         _patterns.SetResourceReference(TextBox.BackgroundProperty, "Brush.SurfaceInput");
+        System.Windows.Automation.AutomationProperties.SetName(_patterns, "内容正则，一行一条");
+        _patterns.TextChanged += (_, _) => _trial.InvalidateResult();
 
         var note = new TextBlock
         {
@@ -360,17 +349,12 @@ internal sealed class ExclusionRulesCard
         panel.Children.Add(_patterns);
         panel.Children.Add(note);
 
-        void SavePatterns()
+        bool SavePatterns()
         {
-            var lines = _patterns.Text
-                .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Where(line => line.Length > 0)
-                .Select(line => line.StartsWith("re:", StringComparison.OrdinalIgnoreCase) ? line : "re:" + line)
-                .ToList();
-
-            _mine.RemoveAll(rule => rule.Kind == ExclusionRuleKind.ContentPattern);
-            _mine.AddRange(lines.Select(value => new StoredExclusionRule(ExclusionRuleKind.ContentPattern, value["re:".Length..])));
-            Save();
+            var original = _savedPatterns;
+            var draft = ExclusionEdits.ParsePatterns(_patterns.Text);
+            return draft.SequenceEqual(original)
+                || _commit(latest => ExclusionEdits.ApplyPatterns(latest, original, draft));
         }
 
         _patterns.LostFocus += (_, _) => SavePatterns();
@@ -386,21 +370,17 @@ internal sealed class ExclusionRulesCard
         toggle.Checked += (_, _) => panel.Visibility = Visibility.Visible;
         toggle.Unchecked += (_, _) =>
         {
-            SavePatterns();
-            panel.Visibility = Visibility.Collapsed;
+            if (SavePatterns()) panel.Visibility = Visibility.Collapsed;
+            else toggle.IsChecked = true;
         };
 
-        host.Children.Add(toggle);
+        var actions = new WrapPanel();
+        actions.Children.Add(toggle);
+        actions.Children.Add(_trial.Toggle);
+        host.Children.Add(actions);
         host.Children.Add(panel);
+        host.Children.Add(_trial);
         _root.Children.Add(host);
-    }
-
-    private void Save()
-    {
-        RefreshMine();
-        _commit(string.Join(
-            Environment.NewLine,
-            _mine.Select(rule => rule.Kind == ExclusionRuleKind.ContentPattern ? "re:" + rule.Value : rule.Value)));
     }
 
     private static Border Chip(string text, bool removable)

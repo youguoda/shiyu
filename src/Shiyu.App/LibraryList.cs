@@ -49,6 +49,9 @@ internal sealed class LibraryList : ListBox
     /// </summary>
     public bool MultiCheckMode { get; set; }
 
+    // Commit a retry selection as one change, not one detail rebuild per row.
+    internal bool SelectRows(IEnumerable<EntryItem> rows) => SetSelectedItems(rows);
+
     /// <summary>
     /// The list's own scroll viewer, found once the template is applied. Both
     /// the sticky header and the page-ahead prefetch read positions from it.
@@ -57,12 +60,17 @@ internal sealed class LibraryList : ListBox
 
     public override void OnApplyTemplate()
     {
+        if (Scroller is not null) Scroller.ScrollChanged -= OnScrollChanged;
         base.OnApplyTemplate();
-        Scroller = Template.FindName("PART_ScrollViewer", this) as ScrollViewer;
-        if (Scroller is not null)
-        {
-            Scroller.ScrollChanged += (_, e) => ListScrolled?.Invoke(this, e);
-        }
+        // 系统 ListBox 模板不保证给滚动容器命名。这里拿不到它，列表只能看到第一页。
+        Scroller = Template?.FindName("PART_ScrollViewer", this) as ScrollViewer
+            ?? Tree.FindDescendant<ScrollViewer>(this);
+        if (Scroller is not null) Scroller.ScrollChanged += OnScrollChanged;
+    }
+
+    private void OnScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        if (ReferenceEquals(e.OriginalSource, Scroller)) ListScrolled?.Invoke(this, e);
     }
 
     /// <summary>
@@ -142,7 +150,8 @@ internal sealed class EntryRowOrder : System.Collections.IComparer
         }
 
         var byTime = b.CreatedAt.CompareTo(a.CreatedAt);
-        return byTime != 0 ? byTime : a.Id.CompareTo(b.Id);
+        // 同一毫秒的多条记录也要与数据库游标、方向键和窄条编号的顺序一致。
+        return byTime != 0 ? byTime : b.Id.CompareTo(a.Id);
     }
 }
 

@@ -104,6 +104,93 @@ public class HistoryFilterTests
     }
 
     [Fact]
+    public void All_keywords_must_match_the_same_entry_across_body_note_source_and_ocr()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var text = store.Append("Project Atlas", "Code", Noon);
+        store.SetNote(text.Id, "设计 复核");
+        var image = store.AppendImage("截图", [1], "fake.png", "Code", Noon.AddSeconds(1));
+        store.SetOcrText(image.Id, "Atlas 设计稿");
+        store.Append("Project Atlas", "Code", Noon.AddSeconds(2));
+        store.Append("Atlas 设计", "mail", Noon.AddSeconds(3));
+
+        var query = new HistoryFilter { Query = "  设计  atlas CODE " };
+        Assert.Equal([image.Id, text.Id], store.Find(query, 10).Select(item => item.Id));
+        Assert.Equal(2, store.CountMatching(query));
+        var imagesOnly = query with { Kind = EntryKind.Image };
+        Assert.Equal(image.Id, Assert.Single(store.Find(imagesOnly, 10)).Id);
+        Assert.Equal(1, store.CountMatching(imagesOnly));
+        Assert.Empty(store.Find(query with { Query = "设计 mail Code" }, 10));
+    }
+
+    [Fact]
+    public void Literal_phrases_and_special_characters_do_not_turn_into_query_operators()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var first = store.Append("a_b 100% rate limit", "mail", Noon);
+        store.Append("aXb 1000 limit per rate", "mail", Noon);
+        Assert.Equal(2, store.CountMatching(new HistoryFilter { Query = "rate limit" }));
+        foreach (var term in new[] { "\"rate limit\"", "a_b 100%", "_ %", "100% mail" })
+            Assert.Equal(first.Id, Assert.Single(store.Find(new HistoryFilter { Query = term }, 10)).Id);
+    }
+
+    [Fact]
+    public void Exact_text_follows_pinned_entries_and_cursor_paging_survives_removal_of_the_boundary()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var exact = store.Append("BETA-17", "test", Noon);
+        var recent = store.Append("beta-170", "test", Noon.AddDays(2));
+        var pinned = store.Append("release beta-17", "test", Noon.AddDays(1));
+        store.SetPinned(pinned.Id, true);
+        var query = new HistoryFilter { Query = "beta-17" };
+        var first = store.Find(query, 2);
+        Assert.Equal([pinned.Id, exact.Id], first.Select(row => row.Id));
+        Assert.Equal([pinned.Id, recent.Id, exact.Id], store.Find(HistoryFilter.None, 10).Select(row => row.Id));
+        var cursor = PageCursor.Of(first[^1]);
+        store.Delete(exact.Id);
+        Assert.Equal(recent.Id, Assert.Single(store.Find(query, 2, cursor)).Id);
+    }
+
+    [Fact]
+    public void Search_snippets_explain_cross_field_hits_without_replacing_the_original()
+    {
+        var entry = new Entry(1, "请在周五前提交", "ms-Teams", Noon) { Note = "客户验收" };
+        var hits = HistoryQuery.Parse("客户 周五 teams")!.Highlights(entry);
+        Assert.Equal(["备注", "正文", "来源"], hits.Select(hit => hit.Field));
+        Assert.Equal(["客户", "周五", "Teams"], hits.Select(hit => hit.Value));
+        Assert.Equal("请在周五前提交", entry.Text);
+    }
+
+    [Fact]
+    public void Ocr_excerpt_reaches_a_late_match_and_preserves_unicode_boundaries()
+    {
+        var entry = new Entry(1, "图片", null, Noon)
+        {
+            Kind = EntryKind.Image, OcrText = new string('图', 550) + "😀" + "12345" + "验收" + "\r\n已完成",
+        };
+        var hit = Assert.Single(HistoryQuery.Parse("验收")!.Highlights(entry));
+        Assert.Equal("图中文字", hit.Field);
+        Assert.Equal("验收", hit.Value);
+        Assert.StartsWith("…", hit.Before);
+        Assert.Contains("已完成", hit.After);
+        Assert.DoesNotContain('\n', hit.After);
+        Assert.DoesNotContain('\r', hit.After);
+        Assert.Equal(hit.Before, System.Text.Encoding.UTF8.GetString(System.Text.Encoding.UTF8.GetBytes(hit.Before)));
+    }
+
+    [Fact]
+    public void Two_unicode_characters_do_not_require_a_trigram()
+    {
+        using var database = new TempDatabase();
+        using var store = Seeded(database);
+        var target = store.Append("sample 😀图", "fixture", Noon);
+        Assert.Equal(target.Id, Assert.Single(store.Find(new HistoryFilter { Query = "😀图" }, 10)).Id);
+    }
+
+    [Fact]
     public void A_filter_that_matches_nothing_returns_nothing()
     {
         using var database = new TempDatabase();

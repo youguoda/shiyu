@@ -1,0 +1,13 @@
+{
+  "DataDirectoryOverride": "fixture-new",
+  "ActiveLibrary": {
+    "Directory": "fixture-old",
+    "FolderId": "fixture-directory-a",
+    "DatabaseId": "fixture-library-a"
+  },
+  "PendingLibrary": {
+    "Directory": "fixture-new",
+    "FolderId": "fixture-directory-b",
+    "DatabaseId": null
+  }
+}

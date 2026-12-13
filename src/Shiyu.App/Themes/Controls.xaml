@@ -158,7 +158,7 @@
                 <ControlTemplate TargetType="Button">
                     <Grid x:Name="Root">
                         <Border x:Name="Chrome" CornerRadius="{DynamicResource Radius.Control}"
-                                Background="{DynamicResource Brush.Accent}"/>
+                                Background="{DynamicResource Brush.AccentFill}"/>
                         <ContentPresenter Margin="{TemplateBinding Padding}"
                                           HorizontalAlignment="Center" VerticalAlignment="Center"
                                           RecognizesAccessKey="True"/>
@@ -277,7 +277,7 @@
             <Setter.Value>
                 <ControlTemplate TargetType="ContentControl">
                     <Border CornerRadius="{DynamicResource Radius.Control}"
-                            Background="{DynamicResource Brush.Accent}"
+                            Background="{DynamicResource Brush.AccentFill}"
                             Padding="{TemplateBinding Padding}">
                         <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                           VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
@@ -413,7 +413,12 @@
       同样的两段（Padding + 2）走，光标正好落在占位第一个字前。
       光标用 Accent：黑色 1 像素的光标贴着灰色占位字几乎看不见。
     -->
-    <Style TargetType="TextBox">
+    <Style x:Key="TextSelection" TargetType="TextBoxBase">
+        <Setter Property="SelectionBrush" Value="{DynamicResource Brush.AccentFill}"/>
+        <Setter Property="SelectionTextBrush" Value="{DynamicResource Selection.Ink}"/>
+        <Setter Property="SelectionOpacity" Value="{DynamicResource Selection.Opacity}"/>
+    </Style>
+    <Style TargetType="TextBox" BasedOn="{StaticResource TextSelection}">
         <Setter Property="FontFamily" Value="{DynamicResource Font.Ui}"/>
         <Setter Property="FontSize" Value="{DynamicResource Type.Body}"/>
         <Setter Property="Foreground" Value="{DynamicResource Brush.Text}"/>
@@ -421,7 +426,6 @@
         <Setter Property="BorderBrush" Value="{DynamicResource Brush.StrokeStrong}"/>
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="CaretBrush" Value="{DynamicResource Brush.Accent}"/>
-        <Setter Property="SelectionBrush" Value="{DynamicResource Brush.Accent}"/>
         <Setter Property="MinHeight" Value="{DynamicResource Control.Height}"/>
         <Setter Property="Padding" Value="10,0"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
@@ -473,7 +477,9 @@
         <Setter Property="BorderBrush" Value="{DynamicResource Brush.StrokeStrong}"/>
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="CaretBrush" Value="{DynamicResource Brush.Accent}"/>
-        <Setter Property="SelectionBrush" Value="{DynamicResource Brush.Accent}"/>
+        <Setter Property="SelectionBrush" Value="{DynamicResource Brush.AccentFill}"/>
+        <Setter Property="SelectionTextBrush" Value="{DynamicResource Selection.Ink}"/>
+        <Setter Property="SelectionOpacity" Value="{DynamicResource Selection.Opacity}"/>
         <Setter Property="MinHeight" Value="{DynamicResource Control.Height}"/>
         <Setter Property="Padding" Value="10,0"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
@@ -509,7 +515,7 @@
       TextBox 自带的。正文的 2 DIP 内缩是 WPF 自己加的（见 TextBox 注释），用的地方
       左边距少给 2，与同位置的 TextBlock 对齐。
     -->
-    <Style x:Key="SelectableText" TargetType="TextBox">
+    <Style x:Key="SelectableText" TargetType="TextBox" BasedOn="{StaticResource TextSelection}">
         <Setter Property="IsReadOnly" Value="True"/>
         <Setter Property="IsReadOnlyCaretVisible" Value="False"/>
         <Setter Property="IsTabStop" Value="False"/>
@@ -519,7 +525,6 @@
         <Setter Property="Padding" Value="0"/>
         <Setter Property="FontFamily" Value="{DynamicResource Font.Ui}"/>
         <Setter Property="Foreground" Value="{DynamicResource Brush.Text}"/>
-        <Setter Property="SelectionBrush" Value="{DynamicResource Brush.Accent}"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="TextBox">
@@ -537,7 +542,7 @@
       Ctrl+C、右键菜单是 RichTextBox 自带的。IsDocumentEnabled 让里面的链接能点（只放行
       网页与邮件，见 MarkdownBox）。高度跟内容走，滚动交给外层。
     -->
-    <Style x:Key="SelectableDocument" TargetType="RichTextBox">
+    <Style x:Key="SelectableDocument" TargetType="RichTextBox" BasedOn="{StaticResource TextSelection}">
         <Setter Property="IsReadOnly" Value="True"/>
         <Setter Property="IsReadOnlyCaretVisible" Value="False"/>
         <Setter Property="IsDocumentEnabled" Value="True"/>
@@ -548,7 +553,6 @@
         <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
         <Setter Property="FontFamily" Value="{DynamicResource Font.Ui}"/>
         <Setter Property="Foreground" Value="{DynamicResource Brush.Text}"/>
-        <Setter Property="SelectionBrush" Value="{DynamicResource Brush.Accent}"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="RichTextBox">
@@ -622,18 +626,18 @@
                             Background="{TemplateBinding Background}"
                             BorderBrush="{TemplateBinding BorderBrush}"
                             BorderThickness="{TemplateBinding BorderThickness}">
-                        <!-- Padding 只交给 WPF 施加在正文上（见 TextBox 注释）；
-                             单位后缀借同一个 Padding 退开右缘。 -->
+                        <!-- Keep the unit outside the scrolling text viewport. -->
                         <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
                             <ScrollViewer x:Name="PART_ContentHost" Focusable="False"
-                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
-                                          HorizontalAlignment="Left"/>
-                            <Border Padding="{TemplateBinding Padding}" IsHitTestVisible="False">
-                                <TextBlock x:Name="UnitLabel" Text="{TemplateBinding Unit}"
-                                           Foreground="{DynamicResource Brush.TextSecondary}"
-                                           Margin="8,0,0,0" HorizontalAlignment="Right"
-                                           VerticalAlignment="Center"/>
-                            </Border>
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                            <TextBlock x:Name="UnitLabel" Grid.Column="1" Text="{TemplateBinding Unit}"
+                                       Foreground="{DynamicResource Brush.TextSecondary}"
+                                       Margin="0,0,10,0" IsHitTestVisible="False"
+                                       VerticalAlignment="Center"/>
                         </Grid>
                     </Border>
                     <ControlTemplate.Triggers>
@@ -696,12 +700,12 @@
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
                             <Setter TargetName="Glyph" Property="Visibility" Value="Visible"/>
-                            <Setter TargetName="Box" Property="Background" Value="{DynamicResource Brush.Accent}"/>
+                            <Setter TargetName="Box" Property="Background" Value="{DynamicResource Brush.AccentFill}"/>
                             <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource Brush.Accent}"/>
                         </Trigger>
                         <Trigger Property="IsChecked" Value="{x:Null}">
                             <Setter TargetName="Dash" Property="Visibility" Value="Visible"/>
-                            <Setter TargetName="Box" Property="Background" Value="{DynamicResource Brush.Accent}"/>
+                            <Setter TargetName="Box" Property="Background" Value="{DynamicResource Brush.AccentFill}"/>
                             <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource Brush.Accent}"/>
                         </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
@@ -743,14 +747,14 @@
                             <Border x:Name="Track" CornerRadius="10"
                                     Background="{DynamicResource Brush.StrokeStrong}"/>
                             <Border x:Name="Thumb" Width="12" Height="12" CornerRadius="6"
-                                    Background="{DynamicResource Brush.Text}"
+                                    Background="{DynamicResource Brush.SwitchThumb}"
                                     HorizontalAlignment="Left" Margin="4,0,0,0"
                                     VerticalAlignment="Center"/>
                         </Grid>
                     </StackPanel>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="Track" Property="Background" Value="{DynamicResource Brush.Accent}"/>
+                            <Setter TargetName="Track" Property="Background" Value="{DynamicResource Brush.AccentFill}"/>
                             <Setter TargetName="Thumb" Property="Background" Value="{DynamicResource Brush.TextOnAccent}"/>
                             <Setter TargetName="Thumb" Property="Width" Value="14"/>
                             <Setter TargetName="Thumb" Property="Margin" Value="22,0,0,0"/>
@@ -1218,7 +1222,7 @@
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource Brush.Accent}"/>
+                            <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource Brush.AccentFill}"/>
                             <Setter Property="Foreground" Value="{DynamicResource Brush.TextOnAccent}"/>
                             <Setter TargetName="Chrome" Property="BorderBrush" Value="{DynamicResource Brush.Accent}"/>
                         </Trigger>
@@ -1229,9 +1233,13 @@
                             </MultiTrigger.Conditions>
                             <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource Brush.StateHover}"/>
                         </MultiTrigger>
-                        <Trigger Property="IsPressed" Value="True">
+                        <MultiTrigger>
+                            <MultiTrigger.Conditions>
+                                <Condition Property="IsPressed" Value="True"/>
+                                <Condition Property="IsChecked" Value="False"/>
+                            </MultiTrigger.Conditions>
                             <Setter TargetName="Chrome" Property="Background" Value="{DynamicResource Brush.StatePressed}"/>
-                        </Trigger>
+                        </MultiTrigger>
                         <Trigger Property="IsEnabled" Value="False">
                             <Setter Property="Foreground" Value="{DynamicResource Brush.TextTertiary}"/>
                             <Setter TargetName="Chrome" Property="Opacity" Value="0.4"/>

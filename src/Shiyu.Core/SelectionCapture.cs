@@ -16,7 +16,7 @@ public interface ICapturePlatform
     string? ReadClipboardText();
 
     /// <summary>Writes text back, or clears the clipboard when given null.</summary>
-    bool WriteClipboardText(string? text);
+    bool WriteClipboardText(string? text, uint? expectedSequence = null);
 
     /// <summary>
     /// 借走之前给剪贴板拍的快照：文本、HTML、RTF、文件列表，外加写不回去的格式与排除标记
@@ -25,8 +25,8 @@ public interface ICapturePlatform
     /// </summary>
     ClipboardBackup? Backup();
 
-    /// <summary>把快照写回去。剪贴板被别的程序占着、没写上时给 false。</summary>
-    bool Restore(ClipboardBackup backup);
+    /// <summary>打开剪贴板后再次检查序列号；已变化或写不上均给 false。</summary>
+    bool Restore(ClipboardBackup backup, uint? expectedSequence = null);
 
     /// <summary>
     /// 剪贴板上最后一笔是不是拾语自己写的（owner 是拾语的窗口）。和序列号一样，问它不用打开剪贴板。
@@ -187,7 +187,7 @@ public sealed record DeferredCapture(
 /// passes. The one rule that outranks everything else: whatever happens, the
 /// clipboard the user had is restored.
 /// </summary>
-public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? timing = null)
+public sealed partial class SelectionCapture(ICapturePlatform platform, CaptureTiming? timing = null)
 {
     private readonly CaptureTiming _timing = timing ?? CaptureTiming.Default;
 
@@ -202,7 +202,7 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
             return new CaptureResult(null, CaptureOutcome.ClipboardUnavailable, CaptureRestore.Untouched);
         }
 
-        var (captured, outcome) = CopySelection(borrowed.Before);
+        var (captured, outcome, answerSequence) = CopySelection(borrowed.Before);
 
         // After every path above — each of them may have taken the user's
         // clipboard away, including the ones that threw. Where the capture
@@ -214,7 +214,7 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
             outcome,
             borrowed.Backup,
             borrowed.Before,
-            platform.ClipboardSequenceNumber()));
+            answerSequence));
 
         return new CaptureResult(outcome == CaptureOutcome.Captured ? captured : null, outcome, restore);
     }
@@ -247,14 +247,14 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
             return null;
         }
 
-        var (captured, outcome) = CopySelection(borrowed.Before);
+        var (captured, outcome, answerSequence) = CopySelection(borrowed.Before);
 
         if (outcome == CaptureOutcome.Captured)
         {
             try
             {
                 // 名义写回失败不是取词失败——只是少了自我抑制的保险。
-                platform.WriteClipboardText(captured);
+                platform.WriteClipboardText(captured, answerSequence);
             }
             catch (ClipboardUnavailableException)
             {
@@ -262,13 +262,15 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
             }
         }
 
-        // 写没写上、取没取到都记下此刻的序列号：之后它再动，就是别人（用户）写了剪贴板。
+        // 只有拾语自己的回写能接替原应答的序号；等待期间用户的新复制不能成为还原目标。
+        var after = platform.ClipboardSequenceNumber();
+        if (outcome == CaptureOutcome.Captured && platform.OwnsClipboard()) answerSequence = after;
         return new DeferredCapture(
             outcome == CaptureOutcome.Captured ? captured : null,
             outcome,
             borrowed.Backup,
             borrowed.Before,
-            platform.ClipboardSequenceNumber());
+            answerSequence);
     }
 
     /// <summary>
@@ -336,7 +338,8 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
 
         try
         {
-            return platform.Restore(deferred.Backup) ? CaptureRestore.Restored : CaptureRestore.Busy;
+            if (platform.Restore(deferred.Backup, now)) return CaptureRestore.Restored;
+            return platform.ClipboardSequenceNumber() == now ? CaptureRestore.Busy : CaptureRestore.Superseded;
         }
         catch (ClipboardUnavailableException)
         {
@@ -371,6 +374,7 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
     /// </summary>
     private (ClipboardBackup Backup, uint Before)? Borrow(bool requireRestorable)
     {
+        var before = platform.ClipboardSequenceNumber();
         ClipboardBackup? backup;
         try
         {
@@ -381,13 +385,13 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
             backup = null;
         }
 
-        if (backup is null
+        if (backup is null || before != platform.ClipboardSequenceNumber()
             || (requireRestorable && ClipboardRestore.CaptureVerdict(backup) != RestoreVerdict.Restore))
         {
             return null;
         }
 
-        return (backup, platform.ClipboardSequenceNumber());
+        return (backup, before);
     }
 
     /// <summary>
@@ -395,10 +399,11 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
     /// around it — what to borrow, when to restore — belong to the callers,
     /// which is what keeps the deferred variant honest.
     /// </summary>
-    private (string? Captured, CaptureOutcome Outcome) CopySelection(uint before)
+    private (string? Captured, CaptureOutcome Outcome, uint Sequence) CopySelection(uint before)
     {
         string? captured = null;
         var outcome = CaptureOutcome.NothingCaptured;
+        var answerSequence = before;
 
         try
         {
@@ -408,12 +413,13 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
             {
                 platform.Wait(_timing.PollInterval);
 
-                if (platform.ClipboardSequenceNumber() == before)
+                answerSequence = platform.ClipboardSequenceNumber();
+                if (answerSequence == before)
                 {
                     continue;
                 }
 
-                captured = ReadAnswer();
+                captured = ReadAnswer(answerSequence);
 
                 // A changed clipboard holding nothing usable is still nothing
                 // captured — never fall back to what was there before, which
@@ -431,69 +437,28 @@ public sealed class SelectionCapture(ICapturePlatform platform, CaptureTiming? t
             outcome = CaptureOutcome.ClipboardUnavailable;
         }
 
-        return (captured, outcome);
+        return (captured, outcome, answerSequence);
     }
 
     /// <summary>
     /// 读目标应用的答案。剪贴板刚变，别的程序正抢着读它：读不了就按 <see cref="CaptureTiming.BusyReadDelays"/>
     /// 等一等再读，都读不了才算剪贴板不可用（抛出，由调用方定性）。
     /// </summary>
-    private string? ReadAnswer()
+    private string? ReadAnswer(uint expected)
     {
         for (var attempt = 0; ; attempt++)
         {
             try
             {
-                return platform.ReadClipboardText();
+                if (attempt > 0 && platform.ClipboardSequenceNumber() != expected) return null;
+                var text = platform.ReadClipboardText();
+                return platform.ClipboardSequenceNumber() == expected ? text : null;
             }
             catch (ClipboardUnavailableException) when (attempt < _timing.BusyReadDelays.Count)
             {
                 // expected: 别的程序正读着刚变的剪贴板，答案还在那儿，等它放手。
                 platform.Wait(_timing.BusyReadDelays[attempt]);
             }
-        }
-    }
-
-    /// <summary>
-    /// Puts text into whatever window was in front, for the quick bar and the
-    /// paste half of capture.
-    /// </summary>
-    public bool Paste(string text)
-    {
-        AwaitModifiersReleased();
-
-        try
-        {
-            if (!platform.WriteClipboardText(text))
-            {
-                return false;
-            }
-
-            platform.SendPasteKeystroke();
-            return true;
-        }
-        catch (ClipboardUnavailableException)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// Sends only the paste keystroke, for callers that have already put a
-    /// rich multi-format payload on the clipboard themselves.
-    /// </summary>
-    public bool PasteCurrentClipboard()
-    {
-        AwaitModifiersReleased();
-
-        try
-        {
-            platform.SendPasteKeystroke();
-            return true;
-        }
-        catch (ClipboardUnavailableException)
-        {
-            return false;
         }
     }
 

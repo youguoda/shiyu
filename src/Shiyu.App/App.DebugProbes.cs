@@ -885,10 +885,23 @@ public partial class App
             log.AppendLine(FormattableString.Invariant(
                 $"start|visible=True|strip={bar.ProbeVisibleStrip():F0}|active={bar.IsActive}"));
 
-            bar.ProbeDockMouseEnter();
+            var initial = MonitorProbes.RectOf(bar);
+            var work = Shiyu.Windows.ScreenGeometry.WorkAreaAt(
+                new Shiyu.Core.ScreenPoint(initial.Left + initial.Width / 2, initial.Bottom - 1));
+            int entered = 0, left = 0;
+            void Enter(object sender, MouseEventArgs e) => entered++;
+            void Leave(object sender, MouseEventArgs e) => left++;
+            bar.MouseEnter += Enter;
+            bar.MouseLeave += Leave;
+            log.AppendLine($"gate|{bar.ProbeDockGate()}|workTop={work.Top}|motion={Motion.Allowed}");
+            var blocked = bar.ProbeDockMouseEnter();
+            log.AppendLine($"dispatch|blocked={blocked}|expanded={bar.ProbeDockExpanded()}|sliding={bar.ProbeDockSliding}");
             await Task.Delay(600);
+            bar.MouseEnter -= Enter;
+            bar.MouseLeave -= Leave;
+            var actual = MonitorProbes.RectOf(bar);
             log.AppendLine(FormattableString.Invariant(
-                $"starthover|expanded={bar.ProbeDockExpanded()}|top={bar.Top:F0}"));
+                $"starthover|expanded={bar.ProbeDockExpanded()}|unchanged={actual == initial}|pixelTop={actual.Top}|workTop={work.Top}|enters={entered}|leaves={left}|sliding={bar.ProbeDockSliding}|{bar.ProbeDockGate()}"));
         }
         catch (Exception failure)
         {
@@ -1059,7 +1072,13 @@ public partial class App
             var imagePath = shell.Images.Save(png, now);
             shell.Store.AppendImage("backup-nonempty-image", png, imagePath, "probe", now, 64, 48);
 
-            Shiyu.Core.BackupArchive.Export(backupPath, shell.Store, imagesDirectory, settingsJson: null, passwordUtf16: null);
+            var archived = shell.Settings with
+            {
+                TargetLanguage = "French",
+                ExclusionRules = [new(Shiyu.Core.ExclusionRuleKind.SourceApp, "fixture-restored")],
+            };
+            Shiyu.Core.BackupArchive.Export(backupPath, shell.Store, imagesDirectory,
+                archived.ToBackupJson(includeKey: false), passwordUtf16: null);
 
             foreach (var text in new[] { "nonempty-post-1", "nonempty-post-2", "nonempty-post-3" })
             {
@@ -1080,6 +1099,7 @@ public partial class App
             var imageBack = File.Exists(imagePath);
             log.AppendLine(FormattableString.Invariant(
                 $"replace|added={replace.Added}|count={shell.Store.Count()}|postGone={postGone}|imageBack={imageBack}"));
+            ProbeBackupSettings(shell, merge, replace, log);
         }
         catch (Exception failure)
         {
@@ -1090,91 +1110,8 @@ public partial class App
         File.WriteAllText(Path.Combine(DebugOverrides.ProbeDirectory!, "backup-nonempty.log"), log.ToString());
     }
 
-    /// <summary>探针命令 soak（测试调研 P0 路线：长时挂机资源曲线）：按
-    /// SHIYU_PROBE_MINUTES（分钟，默认 5，上限 600）循环混合负载——历史写入、
-    /// 翻译记录写入、预览开收——每 30 秒采样工作集/私有/GC/句柄进 soak.log，
-    /// done 行收尾。过夜跑由探针脚本 -Minutes 480 驱动；判定看首尾曲线是否单调上涨。</summary>
-    private async void Soak()
-    {
-        var shell = _shell!;
-        var directory = DebugOverrides.ProbeDirectory!;
-        var log = new StringBuilder();
-        try
-        {
-            var minutes = 5.0;
-            if (double.TryParse(Environment.GetEnvironmentVariable("SHIYU_PROBE_MINUTES"),
-                    System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
-                    out var parsed) && parsed > 0)
-            {
-                minutes = Math.Min(parsed, 600);
-            }
-
-            _modules!.Bar.ProbeShowPinned();
-            await Task.Delay(800);
-
-            var process = System.Diagnostics.Process.GetCurrentProcess();
-            var clock = System.Diagnostics.Stopwatch.StartNew();
-            var deadline = TimeSpan.FromMinutes(minutes);
-            var random = new Random(20261023);
-            var lastSample = TimeSpan.Zero;
-
-            void Sample(string tag)
-            {
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                GC.Collect();
-                log.AppendLine(FormattableString.Invariant(
-                    $"sample|tag={tag}|t={clock.Elapsed.TotalMinutes:F1}|ws={process.WorkingSet64 / 1048576.0:F0}|priv={process.PrivateMemorySize64 / 1048576.0:F0}|gc={GC.GetTotalMemory(false) / 1048576.0:F0}|handles={process.HandleCount}|entries={shell.Store.Count()}"));
-                File.WriteAllText(Path.Combine(directory, "soak.log"), log.ToString());
-            }
-
-            Sample("start");
-
-            for (var cycle = 1; clock.Elapsed < deadline; cycle++)
-            {
-                shell.Store.Append($"soak-cycle-{cycle} " + new string('占', 40 + random.Next(80)), "probe", DateTimeOffset.UtcNow);
-
-                if (cycle % 25 == 0)
-                {
-                    shell.TranslationLog.Log($"soak-original-{cycle}", $"soak-translated-{cycle}",
-                        Shiyu.Core.TranslationOrigin.Panel, "标准");
-                }
-
-                if (cycle % 5 == 0 && Windows.OfType<BarWindow>().FirstOrDefault() is { } bar)
-                {
-                    var cards = bar.ProbeSoakCards();
-                    if (cards.Count > 0 && await bar.ProbeShowPreviewForAsync(cards[cycle % cards.Count]))
-                    {
-                        await Task.Delay(300);
-                        bar.ProbeSoakTakeDown();
-                        await Task.Delay(200);
-                    }
-                }
-
-                if (clock.Elapsed - lastSample >= TimeSpan.FromSeconds(30))
-                {
-                    Sample($"c{cycle}");
-                    lastSample = clock.Elapsed;
-                }
-
-                await Task.Delay(250);
-            }
-
-            Sample("end");
-        }
-        catch (Exception failure)
-        {
-            // expected: 探针把意外写进自己的日志（脚本据此判 FAIL），吞下是为了日志照样落地。
-            log.AppendLine(FormattableString.Invariant($"error|type={failure.GetType().Name}"));
-            File.WriteAllText(Path.Combine(directory, "soak.log"), log.ToString());
-        }
-
-        log.AppendLine("done");
-        File.WriteAllText(Path.Combine(directory, "soak.log"), log.ToString());
-    }
-
     /// <summary>探针命令 bigdata（测试调研 P1：大数据量压力曲线）：把历史库种到目标
-    /// 条数（SHIYU_PROBE_COUNT，默认 20000；数据目录跨次保留，已有存量跳过重种），
+    /// 条数（SHIYU_PROBE_COUNT，默认 20000；脚本每轮重置隔离库），
     /// 然后量三件事——窄条呼出耗时×3、管理窗同路的搜索耗时×4、保留期 7 天档的清扫
     /// 耗时与删除量。预算由探针脚本判（呼出 ≤2s、搜索单查 ≤500ms、清扫 ≤10s）。</summary>
     private async void BigData()
@@ -1193,64 +1130,45 @@ public partial class App
             }
 
             var seedWatch = System.Diagnostics.Stopwatch.StartNew();
-            var seeded = 0;
-            while (shell.Store.Count() < target)
-            {
-                shell.Store.Append(
-                    $"bigdata-{shell.Store.Count()} " + new string('占', 20 + seeded % 60),
-                    "probe", DateTimeOffset.UtcNow.AddDays(-(seeded % 45)));
-                seeded++;
-                if (seeded % 5000 == 0)
-                {
-                    log.AppendLine(FormattableString.Invariant(
-                        $"seed|count={shell.Store.Count()}|ms={seedWatch.Elapsed.TotalMilliseconds:F0}"));
-                    File.WriteAllText(Path.Combine(directory, "bigdata.log"), log.ToString());
-                }
-            }
-
+            var expired = await Task.Run(() => BarModule.ProbeSeedHistory(shell.Store, target));
             seedWatch.Stop();
             log.AppendLine(FormattableString.Invariant(
                 $"seed|count={shell.Store.Count()}|ms={seedWatch.Elapsed.TotalMilliseconds:F0}"));
 
-            for (var run = 1; run <= 3; run++)
+            await _modules!.Bar.ProbeSummons(log, 3, compareModes: false);
+
+            foreach (var term in new[] { "bigdata-0", "bigdata-00200", "占", "missing-term-xyz" })
             {
+                var filter = new Shiyu.Core.HistoryFilter { Query = term };
                 var watch = System.Diagnostics.Stopwatch.StartNew();
-                _modules!.Bar.ShowQuickPaste();
-                for (var waited = 0; waited < 100 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-                {
-                    await Task.Delay(50);
-                }
-
-                await Task.Delay(400);
-                log.AppendLine(FormattableString.Invariant(
-                    $"summon|run={run}|ms={watch.Elapsed.TotalMilliseconds:F0}"));
-                if (Windows.OfType<BarWindow>().FirstOrDefault() is { } bar)
-                {
-                    bar.Dismiss();
-                }
-
-                await Task.Delay(300);
-            }
-
-            foreach (var term in new[] { "bigdata-1", "bigdata-200", "占", "missing-term-xyz" })
-            {
-                var watch = System.Diagnostics.Stopwatch.StartNew();
-                var hits = shell.Store.Search(term, limit: 20);
+                var hits = shell.Store.Find(filter, 100);
+                var count = shell.Store.CountMatching(filter);
                 watch.Stop();
+                if (hits.Count != Math.Min(count, 100) || (count == 0) != (term == "missing-term-xyz"))
+                    throw new InvalidOperationException("wrong-search-count");
                 log.AppendLine(FormattableString.Invariant(
-                    $"search|hits={hits.Count}|ms={watch.Elapsed.TotalMilliseconds:F1}"));
+                    $"search|hits={count}|ms={watch.Elapsed.TotalMilliseconds:F1}"));
             }
 
-            shell.TryUpdateSettings(s => s with { HistoryRetentionDays = 7 });
+            // The seed avoids the cutoff by at least 12 hours. Derive the
+            // expected survivors independently of the DELETE predicate.
+            var cutoff = DateTimeOffset.UtcNow.AddDays(-7);
+            var survivors = await Task.Run(() => shell.Store.Recent(target)
+                .Where(e => e.CreatedAt >= cutoff || e.IsPinned || e.Favorite).Select(e => e.Id).ToHashSet());
+            if (survivors.Count != target - expired) throw new InvalidOperationException("unexpected-seed");
             var retentionWatch = System.Diagnostics.Stopwatch.StartNew();
-            for (var waited = 0; waited < 40 && shell.Store.Count() > target - (target / 5); waited++)
+            if (!shell.TryUpdateSettings(s => s with { HistoryRetentionDays = 7 }))
+                throw new InvalidOperationException("settings-not-saved");
+            var remaining = await Task.Run(shell.Store.Count);
+            while (remaining > survivors.Count && retentionWatch.Elapsed < TimeSpan.FromSeconds(10))
             {
-                await Task.Delay(100);
+                await Task.Delay(25);
+                remaining = await Task.Run(shell.Store.Count);
             }
-
             retentionWatch.Stop();
+            var intact = await Task.Run(() => survivors.SetEquals(shell.Store.Recent(target).Select(e => e.Id)));
             log.AppendLine(FormattableString.Invariant(
-                $"retention|ms={retentionWatch.Elapsed.TotalMilliseconds:F0}|count={shell.Store.Count()}"));
+                $"retention|ms={retentionWatch.Elapsed.TotalMilliseconds:F3}|count={remaining}|expected={survivors.Count}|intact={intact}"));
         }
         catch (Exception failure)
         {
@@ -1532,17 +1450,12 @@ public partial class App
                 log.AppendLine("panel|missing");
             }
 
-            shell.ShowReverseInput?.Invoke();
-            for (var waited = 0; waited < 50 && Windows.OfType<ReverseInputWindow>().All(window => !window.IsVisible); waited++)
+            if (_modules.ReverseInput.ProbeResizeWindow() is { IsVisible: true, ProbePinned: true, IsActive: false } reverse)
             {
-                await Task.Delay(100);
-            }
-
-            if (Windows.OfType<ReverseInputWindow>().FirstOrDefault() is { IsVisible: true } reverse)
-            {
-                await Task.Delay(400);
-                reverse.ProbeClickPin();
+                await System.Windows.Threading.Dispatcher.Yield(System.Windows.Threading.DispatcherPriority.ContextIdle);
                 var line = await Drag(reverse, reverse.ResizeGrip, 100, 240);
+                if (!reverse.IsVisible || !reverse.ProbePinned || reverse.IsActive)
+                    throw new InvalidOperationException("reverse resize lost its pinned, non-activating window");
                 log.AppendLine(FormattableString.Invariant(
                     $"reverse|{line}|maxHeight={reverse.MaxHeight:F0}|savedWidth={shell.Settings.ReverseWidth:F0}|savedMax={shell.Settings.ReverseMaxHeight:F0}"));
                 reverse.ProbeClickPin();
@@ -1550,7 +1463,7 @@ public partial class App
             }
             else
             {
-                log.AppendLine("reverse|missing");
+                log.AppendLine("reverse|missing=expected-visible-pinned-inactive");
             }
 
             _modules.Bar.ShowQuickPaste();
@@ -1613,11 +1526,13 @@ public partial class App
 
     /// <summary>探针命令 preview-zoom-perf 的入口（见 BarWindow.ProbeZoomPerfAsync）：先照
     /// image-paste 的配方造一条 3840×2160 的大图（小图用种子里的 900×300）。</summary>
-    private async void ProbePreviewZoomPerf()
+    private async void ProbePreviewZoomPerf(bool localInput)
     {
         var directory = DebugOverrides.ProbeDirectory!;
         var log = new StringBuilder();
-        var cursorAtStart = BarWindow.ProbeCursorNow();
+        var command = localInput ? "preview-zoom-local" : "preview-zoom-perf";
+        var cursorAtStart = localInput ? default : BarWindow.ProbeCursorNow();
+        log.AppendLine($"mode={command}|render={System.Windows.Media.RenderOptions.ProcessRenderMode}");
         try
         {
             var shell = _shell!;
@@ -1646,7 +1561,7 @@ public partial class App
             }
 
             await Task.Delay(600);
-            log.Append(await _modules.Bar.ProbeZoomPerf());
+            log.Append(await _modules.Bar.ProbeZoomPerf(localInput));
         }
         catch (Exception failure)
         {
@@ -1655,9 +1570,9 @@ public partial class App
         }
         finally
         {
-            BarWindow.ProbeCursorBack(cursorAtStart);
+            if (!localInput) BarWindow.ProbeCursorBack(cursorAtStart);
             log.AppendLine("done");
-            File.WriteAllText(Path.Combine(directory, "preview-zoom-perf.log"), log.ToString());
+            File.WriteAllText(Path.Combine(directory, command + ".log"), log.ToString());
         }
     }
 
@@ -1931,6 +1846,7 @@ public partial class App
                 library.RaiseVocabularyToggle();
                 await Task.Delay(400);
                 log.AppendLine(FormattableString.Invariant($"toggle|count={library.ProbeVocabularyListCount()}"));
+                library.ProbeLogClearScope(log);
             }
 
             var csv = Path.Combine(directory, "vocabulary.csv");
@@ -1948,6 +1864,8 @@ public partial class App
                 + $"|go={content.Contains("go,", StringComparison.Ordinal)}"
                 + $"|ubiquitous={content.Contains("ubiquitous,", StringComparison.Ordinal)}";
             log.AppendLine(csvLine);
+            if (Windows.OfType<LibraryWindow>().FirstOrDefault() is { } logWindow)
+                await logWindow.ProbeLogExportAsync(log, directory);
         }
         catch (Exception failure)
         {
@@ -2199,7 +2117,7 @@ public partial class App
     /// </summary>
     private async void ProbeBadge(AppShell shell)
     {
-        shell.ShowBadge?.Invoke("probe badge text", null);
+        shell.ShowBadge?.Invoke("probe badge text", null, null);
         for (var round = 0; round < 6; round++)
         {
             await Dispatcher.Yield(DispatcherPriority.ContextIdle);
@@ -2527,7 +2445,7 @@ public partial class App
 
         // 1. The panel: the fake backend settles one sentence, then the sample goes
         // into the very box the translation landed in.
-        shell.ShowPanel?.Invoke("probe markdown", null);
+        shell.ShowPanel?.Invoke("probe markdown", null, null);
         PanelWindow? panel = null;
         for (var waited = 0; waited < 80; waited++)
         {
@@ -2585,26 +2503,27 @@ public partial class App
         box.Show(MarkdownSample, streaming: false);
         log.AppendLine(FormattableString.Invariant($"selection|before={before}|after={box.Selection.Text}"));
 
-        // 4. The reverse box, at its compact size.
-        shell.ShowReverseInput?.Invoke();
-        await Settle();
-        if (Windows.OfType<ReverseInputWindow>().FirstOrDefault(window => window.IsVisible) is { } reverse)
+        // 4. The reverse box, at its compact size. Do not compete for
+        // foreground focus or accidentally toggle an already visible window.
+        var reverse = ReverseInputWindow.ProbeMarkdownWindow(shell.Settings);
+        try
         {
-            // Measured in the same breath: the window re-renders its output from
-            // its own (empty) session on the next state change, as it should.
+            await Settle();
             reverse.OutputDoc.Show(MarkdownSample, streaming: false);
             reverse.OutputDoc.Visibility = Visibility.Visible;
             reverse.OutputScroll.Visibility = Visibility.Visible;
             reverse.UpdateLayout();
-            log.AppendLine(Describe("reverse", reverse.OutputDoc));
-            if (reverse.Content is FrameworkElement reverseRoot)
+            if (reverse.IsVisible && reverse.OutputDoc is { IsVisible: true, IsReadOnly: true, ActualWidth: > 0, ActualHeight: > 0 }
+                && reverse.Content is FrameworkElement reverseRoot)
             {
+                log.AppendLine(Describe("reverse", reverse.OutputDoc));
                 RenderToPng(reverseRoot, Path.Combine(directory, "markdown-reverse.png"));
             }
+            else log.AppendLine("reverse|missing");
         }
-        else
+        finally
         {
-            log.AppendLine("reverse|missing");
+            reverse.CloseForGood();
         }
 
         log.AppendLine("done");
@@ -2681,6 +2600,10 @@ public partial class App
                 _modules!.Bar.ProbeShowPinned();
                 break;
 
+            case "paste-delivery":
+                ProbePasteDelivery(shell);
+                break;
+
             // 光标与占位同一起点、光标用 Accent（用户实录 2026-10-05）。
             case "caret":
                 ProbeCaretGeometry(shell);
@@ -2716,22 +2639,16 @@ public partial class App
                 ProbeSourceIcons(shell);
                 break;
 
-            // 反向输入框的译文能用鼠标选取复制（用户需求 2026-10-05）。配 SHIYU_FAKE_BACKEND=1。
+            // 选区和回车按钮只操作隔离窗口，不走会接管前台的 Summon。
             case "reverse-select":
-                // Long enough to wrap: the line pitch is only measurable on two lines.
-                _modules!.ReverseInput.ProbeSelectableOutput(
-                    "hello probe, this sentence runs long enough to wrap onto a second line of the reverse box");
+            case "reverse-enter":
+                ReverseInputWindow.ProbeControls(shell);
                 break;
 
             // 取词借走的剪贴板在别的程序抢着读时也还得回去（用户实录 2026-10-15）。脚本先把记事本放到
             // 前台、选中全文；会动真剪贴板，不在 run-all 里。
             case "capture-restore":
                 _modules!.Selection.ProbeCaptureRestore();
-                break;
-
-            // 反向输入框的回车按钮（用户需求 2026-10-13）。配 SHIYU_FAKE_BACKEND=1；只点不会贴回的那一步。
-            case "reverse-enter":
-                _modules!.ReverseInput.ProbeEnterButton("hello probe enter button");
                 break;
 
             // 把列表翻到底后重开、外部写、粘贴呼出：都必须回到最新的那条
@@ -2770,10 +2687,19 @@ public partial class App
                 _modules!.Settings.ProbeCredentials();
                 break;
 
+            case "model-speed":
+                SettingsWindow.ProbeServiceSpeed(shell);
+                break;
+
             case "settings":
                 if (DebugOverrides.ProbeItem is { } item)
                 {
                     _modules!.Settings.ShowAt(item);
+                    if (item == "theme")
+                    {
+                        Windows.OfType<SettingsWindow>().SingleOrDefault(w => w.IsVisible)
+                            ?.ProbeTheme(DebugOverrides.ProbeDirectory!);
+                    }
                 }
                 else
                 {
@@ -2798,8 +2724,36 @@ public partial class App
                 ResultEditorWindow.ProbeResultEditor();
                 break;
 
+            case "editor-flow":
+                ProbeEditorFlow(shell);
+                break;
+
+            case "expressions":
+                ExpressionFlow.Run(shell);
+                break;
+
             case "interactions":
                 ProbeInteractions(shell);
+                break;
+
+            case "library-ai":
+                LibraryWindow.ProbeHistoryActions(shell);
+                break;
+
+            case "library-layout":
+                LibraryWindow.ProbeHistoryLayout(shell);
+                break;
+
+            case "shortcuts":
+                SettingsWindow.ProbeKeyMap(shell);
+                break;
+
+            case "update-flow":
+                UpdateWindow.ProbeUpdateFlow(shell);
+                break;
+
+            case "update-snapshot":
+                ProbeUpdateSnapshot(shell);
                 break;
 
             // LLM 出字时界面不卡（用户实录 2026-10-15）。配 SHIYU_FAKE_BACKEND=stream。
@@ -2816,10 +2770,20 @@ public partial class App
             case "summon-timing":
                 _modules!.Bar.ProbeSummonTiming();
                 break;
+            case "cold-start":
+                ProbeLatency("cold-start", _modules!.Bar.ProbeColdBar);
+                break;
+            case "capture-panel":
+                ProbeLatency("capture-panel", _modules!.Selection.ProbeCapturePanel);
+                break;
 
             // 图里的字：真认一张、量输入延迟（评审 2026-10-16 F-07）。
             case "ocr":
                 _modules!.Ocr.ProbeOcr();
+                break;
+
+            case "ocr-library":
+                _modules!.Ocr.ProbeOcrLibrary();
                 break;
 
             // 朗读用 OneCore 音色、朗读中按钮显示停止（评审 2026-10-16 F-10）。配 SHIYU_FAKE_BACKEND=1；语音已静音。
@@ -2865,6 +2829,10 @@ public partial class App
             // 预览工作台测试方案（用户实录 2026-10-20：叠显/串台/图片卡顿——复现与测量段）。
             case "preview-workbench":
                 ProbePreviewWorkbench();
+                break;
+
+            case "preview-workbench-local":
+                BarWindow.ProbeLocalWorkbench(shell);
                 break;
 
             // 设置开关的「改-重启-生效」闭环（测试调研 P1）：launch 1 翻转四个域的
@@ -2920,7 +2888,15 @@ public partial class App
 
             // 滚轮/平移响应度：合成滚轮逐段量 UI 线程与渲染线程。
             case "preview-zoom-perf":
-                ProbePreviewZoomPerf();
+                ProbePreviewZoomPerf(localInput: false);
+                break;
+
+            case "preview-zoom-local":
+                ProbePreviewZoomPerf(localInput: true);
+                break;
+
+            case "preview-detail":
+                PreviewWindow.ProbeLongImages(shell);
                 break;
 
             // 4K 原图首显的冷/暖解码成本。
@@ -2974,9 +2950,25 @@ public partial class App
                 shell.ShowReverseInput?.Invoke();
                 break;
 
-            // 票 25：引导五屏的走查通道。探针原则上跳过首启引导（票 15），
-            // 但 §5.3 的验收要真走一遍五屏——显式点名才打开，与 settings
-            // 同族；数据落在本探针目录里，走完即记 OnboardingCompleted。
+            case "practice":
+                OnboardingWindow.ProbePractice(shell);
+                break;
+            case "recording":
+                RecordingProbes.Run(shell);
+                break;
+            case "location":
+                SettingsWindow.ProbeLocation(shell);
+                break;
+            case "ui-layout":
+                SurfaceLayoutProbes.Run(shell);
+                break;
+            case "monitors":
+                MonitorProbes.Run(shell);
+                break;
+            case "accessibility":
+                AccessibilityProbes.Run(shell);
+                break;
+            // 交互走查与自动验收分开。仅在显式点名时打开首启窗口。
             case "onboarding":
                 new OnboardingWindow(shell.SettingsStore, firstRun: true, shell).Show();
                 break;

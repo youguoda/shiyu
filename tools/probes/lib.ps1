@@ -448,7 +448,7 @@ function Get-UiaTree([System.Windows.Automation.AutomationElement]$Element) {
 function Test-UiaToggled($Item) {
     try {
         $p = $Item.Element.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
-        if ($p) { return [bool]$p.Current.IsOn }
+        if ($p) { return $p.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On }
     } catch { }
     return $false
 }
@@ -459,6 +459,11 @@ function Test-UiaToggled($Item) {
 
 function Get-DefaultProbeExe {
     return (Join-Path (Get-ShiyuAppBin Debug) 'Shiyu.App.exe')
+}
+
+function Get-ProbeBuild([string]$Exe, [string]$Render) {
+    . (Join-Path $PSScriptRoot '..\benchmarks\metrics.ps1')
+    return (New-PerfSession $Exe $Render).build
 }
 
 # Starts the probe instance. Always check the exe path first: a probe must
@@ -475,7 +480,8 @@ function Start-ProbeApp {
         # around the launch and restored afterwards, like the four above.
         [hashtable]$ExtraEnv = @{}
     )
-    if (-not (Test-Path $Exe)) { throw "probe exe not found: $Exe" }
+    Assert-ShiyuProbeExe $Exe
+    $Exe = (Get-Item -LiteralPath $Exe).FullName
     if ($DataDir -notlike "$env:TEMP*") { throw "refusing to probe outside TEMP: $DataDir" }
 
     $old = @{ DATA = $env:SHIYU_DATA_DIR; CMD = $env:SHIYU_PROBE_CMD; ITEM = $env:SHIYU_PROBE_ITEM; TEXT = $env:SHIYU_PROBE_TEXT }

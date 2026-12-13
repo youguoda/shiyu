@@ -50,126 +50,48 @@ public static class SentenceAlign
         {
             var start = (int)((long)i * segments.Count / count);
             var end = (int)((long)(i + 1) * segments.Count / count);
-            chunks[i] = Join(segments.Skip(start).Take(end - start).ToList());
+            chunks[i] = Join(segments, start, end);
         }
 
         return chunks;
     }
 
     /// <summary>并拢片段：前一片以 CJK 字符收尾就不补空格（全角标点自足了）。</summary>
-    private static string Join(IReadOnlyList<string> parts)
+    private static string Join(IReadOnlyList<string> parts, int start, int end)
     {
-        if (parts.Count == 1)
+        if (end == start + 1)
         {
-            return parts[0];
+            return parts[start];
         }
 
         var builder = new StringBuilder();
-        foreach (var part in parts)
+        for (int i = start; i < end; i++)
         {
-            if (builder.Length > 0 && !EndsWithCjk(builder[^1]))
+            if (i > start && !EndsWithCjk(parts[i - 1]))
             {
                 builder.Append(' ');
             }
 
-            builder.Append(part);
+            builder.Append(parts[i]);
         }
 
         return builder.ToString();
     }
 
-    private static bool EndsWithCjk(char last) => last switch
-    {
-        >= '\u3040' and <= '\u30FF' => true, // 假名
-        >= '\u3400' and <= '\u4DBF' => true, // 汉字扩展 A
-        >= '\u4E00' and <= '\u9FFF' => true, // 汉字
-        >= '\uAC00' and <= '\uD7A3' => true, // 谚文
-        >= '\u3000' and <= '\u303F' => true, // CJK 标点（。！」等）
-        >= '\uFF00' and <= '\uFFEF' => true, // 全角形式
-        _ => false,
-    };
+    private static bool EndsWithCjk(string text) => TextBoundaries.IsUnspaced(TextBoundaries.Last(text))
+        || text[^1] is >= '\uAC00' and <= '\uD7A3';
 
     /// <summary>按句末标点与换行切分；末尾无标点的剩余文本自成一段。</summary>
     private static IReadOnlyList<string> Split(string text)
     {
-        var runes = text.EnumerateRunes().ToArray();
         var segments = new List<string>();
-        var current = new StringBuilder();
-
-        for (var i = 0; i < runes.Length; i++)
+        var start = 0;
+        foreach (var end in TextBoundaries.SentenceEnds(text))
         {
-            var rune = runes[i];
-
-            if (rune.Value is '\n' or '\r')
-            {
-                Close();
-                continue;
-            }
-
-            if (IsEnder(rune) && !IsDecimalPoint(runes, i))
-            {
-                current.Append(rune.ToString());
-
-                // "?!"、"……" 是一句的收尾；句末引号/括号跟着句子走
-                // （英文排版句号在引号之内收句，「你好。」同理）。
-                while (i + 1 < runes.Length
-                       && (IsEnder(runes[i + 1]) || IsCloser(runes[i + 1])))
-                {
-                    current.Append(runes[++i].ToString());
-                }
-
-                Close();
-                continue;
-            }
-
-            current.Append(rune.ToString());
+            var segment = text.AsSpan(start, end - start).Trim();
+            if (!segment.IsEmpty) segments.Add(segment.ToString());
+            start = end;
         }
-
-        Close();
         return segments;
-
-        void Close()
-        {
-            if (current.Length == 0)
-            {
-                return;
-            }
-
-            var segment = current.ToString().Trim();
-            current.Clear();
-
-            if (segment.Length > 0)
-            {
-                segments.Add(segment);
-            }
-        }
     }
-
-    /// <summary>句末标点：拉丁三件套加全角对应与省略号。</summary>
-    private static bool IsEnder(Rune rune) => rune.Value switch
-    {
-        '.' => true,
-        '!' => true,
-        '?' => true,
-        '。' => true,
-        '！' => true,
-        '？' => true,
-        '…' => true,
-        _ => false,
-    };
-
-    /// <summary>收尾引号与括号：被句末标点带着一起归入该句。</summary>
-    private static bool IsCloser(Rune rune) => rune.Value switch
-    {
-        '"' or '\'' or '”' or '’' => true,
-        '」' or '』' or '》' or '〉' => true,
-        '）' or ')' or ']' or '】' => true,
-        _ => false,
-    };
-
-    /// <summary>两个数字之间的句点是小数点，不是句界（“3.14”）。</summary>
-    private static bool IsDecimalPoint(Rune[] runes, int i)
-        => runes[i].Value == '.'
-           && i > 0 && Rune.IsDigit(runes[i - 1])
-           && i + 1 < runes.Length && Rune.IsDigit(runes[i + 1]);
 }

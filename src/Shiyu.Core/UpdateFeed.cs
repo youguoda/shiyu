@@ -45,15 +45,11 @@ public readonly record struct UpdateVersion(int Major, int Minor, int Patch, str
         }
 
         var parts = trimmed.Split('.');
-        if (parts.Length is < 1 or > 3 || parts.Any(part => part.Length == 0 || !part.All(char.IsDigit)))
+        if (parts.Length is < 1 or > 3) return null;
+        var numbers = new int[3];
+        for (var i = 0; i < parts.Length; ++i)
         {
-            return null;
-        }
-
-        var numbers = parts.Select(int.Parse).ToList();
-        while (numbers.Count < 3)
-        {
-            numbers.Add(0);
+            if (!parts[i].All(char.IsAsciiDigit) || !int.TryParse(parts[i], out numbers[i])) return null;
         }
 
         return new UpdateVersion(numbers[0], numbers[1], numbers[2], suffix);
@@ -113,7 +109,8 @@ public sealed record ReleaseManifest(
             using var document = JsonDocument.Parse(json);
             var root = document.RootElement;
 
-            if (UpdateVersion.Parse(root.GetProperty("tag_name").GetString()) is not { } version)
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("tag_name", out var tag)
+                || tag.ValueKind != JsonValueKind.String || UpdateVersion.Parse(tag.GetString()) is not { } version)
             {
                 return null;
             }
@@ -123,34 +120,30 @@ public sealed record ReleaseManifest(
                 : string.Empty;
 
             var published = root.TryGetProperty("published_at", out var publishedAt)
+                && publishedAt.ValueKind == JsonValueKind.String
                 && DateTimeOffset.TryParse(publishedAt.GetString(), out var moment)
                     ? moment
                     : DateTimeOffset.MinValue;
 
             var assets = new List<ReleaseAsset>();
-            if (root.TryGetProperty("assets", out var list) && list.ValueKind == JsonValueKind.Array)
+            if (root.TryGetProperty("assets", out var list))
             {
+                if (list.ValueKind != JsonValueKind.Array) return null;
                 foreach (var asset in list.EnumerateArray())
                 {
-                    if (asset.TryGetProperty("name", out var name)
-                        && asset.TryGetProperty("size", out var size)
-                        && asset.TryGetProperty("browser_download_url", out var url))
-                    {
-                        assets.Add(new ReleaseAsset(
-                            name.GetString() ?? string.Empty,
-                            size.GetInt64(),
-                            url.GetString() ?? string.Empty));
-                    }
+                    if (asset.ValueKind != JsonValueKind.Object
+                        || !asset.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
+                        || !asset.TryGetProperty("size", out var size) || size.ValueKind != JsonValueKind.Number
+                        || !size.TryGetInt64(out var bytes) || bytes < 0
+                        || !asset.TryGetProperty("browser_download_url", out var url) || url.ValueKind != JsonValueKind.String)
+                        return null;
+                    assets.Add(new ReleaseAsset(name.GetString()!, bytes, url.GetString()!));
                 }
             }
 
             return new ReleaseManifest(version, notes, published, assets);
         }
         catch (JsonException)
-        {
-            return null;
-        }
-        catch (KeyNotFoundException)
         {
             return null;
         }

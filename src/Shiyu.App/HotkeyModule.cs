@@ -7,8 +7,8 @@ namespace Shiyu.App;
 
 /// <summary>
 /// 热键与两个全局钩子（O-40 拆自 App.xaml.cs）：热键方案来自 Core 的
-/// <see cref="HotkeyPlan"/>（O-27），注册表整体随每次设置保存重建（O-20）
-/// ——退役的注册表会大声拒绝再干活（O-43）。Win+V 接管与拖选徽标的鼠标
+/// <see cref="HotkeyPlan"/>（O-27），常驻键随设置提交增量切换，注册表和
+/// 面板的作用域 Esc 留在原处。Win+V 接管与拖选徽标的鼠标
 /// 钩子同属"全局的、用户点过头的才装"这一族，随设置即时装卸。
 /// </summary>
 internal sealed class HotkeyModule
@@ -31,19 +31,11 @@ internal sealed class HotkeyModule
         ApplyWinVTakeover();
         ApplySelectionBadge();
 
-        // Hotkeys are dropped and taken again as a set: working out which
-        // individual ones changed would be more code than redoing all four.
+        // 常驻键在广播前已经切换，注册表没有更换，无需让面板放掉再抢回 Esc。
         shell.SettingsChanged += _ =>
         {
-            _registry?.Dispose();
-            _registry = new HotkeyRegistry(shell.MessageWindow);
-            RegisterHotkeys();
             ApplyWinVTakeover();
             ApplySelectionBadge();
-
-            // 新注册表装好之后才告诉持有作用域热键的窗口（票 41）：面板在场时它的 Esc
-            // 随旧注册表一起被注销了，要在这张新表上重挂。排在这里，次序是构造出来的。
-            shell.NoteHotkeysRebuilt();
         };
     }
 
@@ -93,43 +85,10 @@ internal sealed class HotkeyModule
             [HotkeyAction.ReverseInput] = () => shell.ShowReverseInput?.Invoke(),
         };
 
-        var (bindings, problems) = HotkeyPlan.Build(shell.Settings);
-        foreach (var problem in problems)
+        var warnings = shell.SettingsStore.AttachHotkeys(Current.TryRegisterBinding, actions);
+        if (warnings.Count > 0)
         {
-            // Unreadable or colliding settings, named per action. Never fatal:
-            // losing a hotkey is ordinary, and the ones that parse still work.
-            shell.Tray?.ShowNotification("拾语", problem);
-        }
-
-        // RegisterHotKey failures are a different thing from plan problems:
-        // those are other software winning, and are reported together rather
-        // than one balloon after another.
-        var conflicts = new List<HotkeyConflict>();
-        foreach (var binding in bindings)
-        {
-            var hotkey = new Hotkey(
-                Translate(binding.Spec.Modifiers),
-                binding.Spec.Key,
-                HotkeyPlan.ActionNames[binding.Action]);
-            if (_registry!.Register(hotkey, actions[binding.Action]) is { } conflict)
-            {
-                conflicts.Add(conflict);
-            }
-        }
-
-        if (conflicts.Count > 0)
-        {
-            shell.Tray?.ShowNotification("拾语", string.Join("\n", conflicts.Select(c => c.Message)));
-        }
-
-        static HotkeyModifiers Translate(HotkeyModifier modifiers)
-        {
-            var result = HotkeyModifiers.None;
-            if (modifiers.HasFlag(HotkeyModifier.Control)) result |= HotkeyModifiers.Control;
-            if (modifiers.HasFlag(HotkeyModifier.Shift)) result |= HotkeyModifiers.Shift;
-            if (modifiers.HasFlag(HotkeyModifier.Alt)) result |= HotkeyModifiers.Alt;
-            if (modifiers.HasFlag(HotkeyModifier.Windows)) result |= HotkeyModifiers.Windows;
-            return result;
+            shell.TellUser(string.Join("\n", warnings));
         }
     }
 

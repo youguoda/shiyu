@@ -15,10 +15,20 @@ public sealed record EmptyStateCopy(string Headline, string Hint, bool OfferClea
 /// </summary>
 public static class EmptyStates
 {
-    public static EmptyStateCopy For(HistoryFilter filter, string? groupName, int totalEntries)
+    public static EmptyStateCopy For(HistoryFilter filter, string? groupName, int totalEntries, bool recordingPaused = false)
     {
+        if (filter.Expressions is { } expressions)
+        {
+            var terms = expressions == ExpressionFilter.Terms;
+            return new EmptyStateCopy(terms ? "没有匹配的术语" : "没有匹配的双语表达",
+                terms ? "在历史中编辑双语表达，勾选「作为术语」；也可以清除筛选。"
+                      : "在翻译或反向输入中点「收藏表达」；也可以清除筛选。",
+                OfferClear: true);
+        }
         if (totalEntries == 0)
         {
+            if (recordingPaused)
+                return new EmptyStateCopy("还没有任何记录", "右键托盘图标恢复记录后，新复制的内容才会出现在这里。", false);
             return new EmptyStateCopy(
                 "还没有任何记录",
                 "复制一段文字、一张图或几个文件，它们会出现在这里。",
