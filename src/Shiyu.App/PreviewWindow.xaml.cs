@@ -1506,7 +1506,7 @@ internal partial class PreviewWindow : Window
         return kept.Image;
     }
 
-    private void KeepOriginal(string path, (int Width, int Height) size, BitmapSource image)
+    internal void KeepOriginal(string path, (int Width, int Height) size, BitmapSource image)
     {
         _originals.RemoveAll(kept => kept.Size == size && kept.Path == path);
         _originals.Insert(0, (path, size, image));
@@ -1515,6 +1515,12 @@ internal partial class PreviewWindow : Window
             _originals.RemoveRange(OriginalsKept, _originals.Count - OriginalsKept);
         }
     }
+
+    /// <summary>How many decoded originals the cache holds (test seam; the probes read <c>ProbeOriginalsCount</c>).</summary>
+    internal int OriginalsCount => _originals.Count;
+
+    /// <summary>Whether a picture source is currently assigned (test seam for release behaviour).</summary>
+    internal bool HasImageSource => ImageHost.Source is not null;
 
     /// <summary>
     /// Drops the decoded originals. Called when the host goes lightweight (bar

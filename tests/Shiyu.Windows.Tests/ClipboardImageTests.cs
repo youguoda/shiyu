@@ -152,6 +152,9 @@ public sealed class ClipboardImageTests
     [InlineData(5, 3)]
     [InlineData(4, 4)]
     [InlineData(7, 1)]
+    [InlineData(13, 7)]
+    [InlineData(2, 5)]
+    [InlineData(1, 9)]
     public void BuildDib_matches_the_previous_two_buffer_layout_byte_for_byte(int width, int height)
     {
         var bitmap = Source(width, height);
@@ -183,6 +186,64 @@ public sealed class ClipboardImageTests
         var lastRowStart = 2 * 3 * 4;
         Assert.Equal(pixels[lastRowStart..(lastRowStart + 4)], dib[40..44]);
         Assert.Equal(pixels[0..4], dib[(40 + 2 * 12)..(40 + 2 * 12 + 4)]);
+    }
+
+    [Fact]
+    public void A_png_whose_ihdr_disagrees_with_the_decoded_size_falls_back_to_re_encoding()
+    {
+        var png = Png(Source());
+        var bitmap = Decode(png);
+
+        // Same bytes, but the bitmap reports a different width: the stored
+        // full image must be re-encoded at the bitmap's real size, not passed
+        // through as a PNG that claims the wrong dimensions.
+        var reencoded = WindowsClipboardImage.FullPng(bitmap, LyingIhdr(png, width: 999, height: 999), isPng: true);
+        Assert.NotSame(png, reencoded);
+        Assert.Equal((Width, Height), PngSize.Read(reencoded));
+        Assert.Equal(Bgra(Source()), Bgra(Decode(reencoded)));
+    }
+
+    [Fact]
+    public void Bytes_that_are_not_a_png_are_never_passed_through_as_the_full_image()
+    {
+        var bitmap = Decode(Png(Source()));
+        var notPng = new byte[32];
+
+        var encoded = WindowsClipboardImage.FullPng(bitmap, notPng, isPng: true);
+
+        Assert.NotSame(notPng, encoded);
+        Assert.Equal((Width, Height), PngSize.Read(encoded));
+    }
+
+    [Fact]
+    public async Task A_png_with_alpha_keeps_its_bytes_and_still_produces_a_decodable_thumbnail()
+    {
+        // The source has partial alpha everywhere: the original bytes must be
+        // preserved and the thumbnail must still be a valid PNG of a known size.
+        var png = Png(Source(opaque: false));
+        var image = new WindowsClipboardImage(png, isPng: true);
+
+        var rendered = await image.RenderAsync();
+
+        Assert.Same(png, rendered.FullPng);
+        Assert.Equal((240, 90), PngSize.Read(rendered.ThumbnailPng));
+        Assert.Equal(Bgra(Source(opaque: false)), Bgra(Decode(rendered.FullPng)));
+        Assert.NotEqual(0, rendered.Fingerprint);
+    }
+
+    /// <summary>Rewrites only the IHDR width/height fields, keeping the rest of a valid PNG intact.</summary>
+    private static byte[] LyingIhdr(byte[] png, int width, int height)
+    {
+        var copy = (byte[])png.Clone();
+        copy[16] = (byte)(width >> 24);
+        copy[17] = (byte)(width >> 16);
+        copy[18] = (byte)(width >> 8);
+        copy[19] = (byte)width;
+        copy[20] = (byte)(height >> 24);
+        copy[21] = (byte)(height >> 16);
+        copy[22] = (byte)(height >> 8);
+        copy[23] = (byte)height;
+        return copy;
     }
 
     /// <summary>The original implementation, kept here as the reference: two buffers, counted copy, row flip.</summary>

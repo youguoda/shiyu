@@ -352,6 +352,128 @@ public class ImageEntryTests
         Assert.Equal(2, Directory.GetFiles(folder.Path_).Length);
     }
 
+    /// <summary>An old-style implementation that only knows RenderAsync: the default PrepareAsync must wrap it.</summary>
+    private sealed class RenderOnlyImage(long fingerprint) : IClipboardImage
+    {
+        public int Renders;
+
+        public Task<RenderedImage> RenderAsync(CancellationToken cancellation = default)
+        {
+            System.Threading.Interlocked.Increment(ref Renders);
+            return Task.FromResult(new RenderedImage([1], [2], 800, 600, fingerprint));
+        }
+    }
+
+    [Fact]
+    public async Task An_image_that_only_implements_RenderAsync_still_deduplicates_through_the_default_prepare()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        var clipboard = new FakeClipboardMonitor();
+        using var store = EntryStore.Open(database.FilePath);
+        using var pipeline = new ClipboardPipeline(
+            clipboard, store, new TestClock(Noon), new ExclusionPolicy(), new ImageArchive(folder.Path_));
+
+        var first = new RenderOnlyImage(0x1234);
+        var second = new RenderOnlyImage(0x1234);
+        clipboard.EmitImage(first);
+        clipboard.EmitImage(second);
+        await pipeline.Idle;
+
+        // The default PrepareAsync calls RenderAsync exactly once per image, and
+        // the pipeline still collapses the repeat on the fingerprint it returns.
+        Assert.Equal(1, first.Renders);
+        Assert.Equal(1, second.Renders);
+        Assert.Single(store.Recent(limit: 10));
+        Assert.Single(Directory.GetFiles(folder.Path_));
+    }
+
+    [Fact]
+    public async Task A_zero_fingerprint_is_never_collapsed_through_PrepareAsync_even_when_the_last_one_is_zero()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        var clipboard = new FakeClipboardMonitor();
+        using var store = EntryStore.Open(database.FilePath);
+        using var pipeline = new ClipboardPipeline(
+            clipboard, store, new TestClock(Noon), new ExclusionPolicy(), new ImageArchive(folder.Path_));
+
+        // Last fingerprint starts at 0; a zero-fingerprint image must still land
+        // every time, and must not leave the pipeline thinking it can collapse.
+        var first = new PreparedRepeat(0);
+        var second = new PreparedRepeat(0);
+        clipboard.EmitImage(first);
+        clipboard.EmitImage(second);
+        await pipeline.Idle;
+
+        Assert.Equal(1, first.EncodeCalls);
+        Assert.Equal(1, second.EncodeCalls);
+        Assert.Equal(2, store.Count());
+        Assert.Equal(2, Directory.GetFiles(folder.Path_).Length);
+    }
+
+    /// <summary>Prepare fails (bad bytes or cancellation); the pipeline must report it and leave no trace.</summary>
+    private sealed class FailingPrepare(Exception failure) : IClipboardImage
+    {
+        public int EncodeCalls;
+
+        public Task<RenderedImage> RenderAsync(CancellationToken cancellation = default)
+            => throw new InvalidOperationException("the pipeline should use PrepareAsync");
+
+        public Task<IPreparedImage> PrepareAsync(CancellationToken cancellation = default)
+            => Task.FromException<IPreparedImage>(failure);
+    }
+
+    [Theory]
+    [InlineData("corrupt")]
+    [InlineData("cancelled")]
+    public async Task A_failed_prepare_is_reported_and_leaves_nothing_behind(string kind)
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        var clipboard = new FakeClipboardMonitor();
+        using var store = EntryStore.Open(database.FilePath);
+        using var pipeline = new ClipboardPipeline(
+            clipboard, store, new TestClock(Noon), new ExclusionPolicy(), new ImageArchive(folder.Path_));
+
+        var failures = new List<string>();
+        pipeline.ImageFailed += failures.Add;
+        var recorded = 0;
+        pipeline.ImageRecorded += (_, _) => recorded++;
+
+        Exception failure = kind == "cancelled"
+            ? new OperationCanceledException("cancelled")
+            : new InvalidDataException("not a png");
+        clipboard.EmitImage(new FailingPrepare(failure));
+        await pipeline.Idle;
+
+        Assert.Single(failures);
+        Assert.Equal(0, store.Count());
+        Assert.Equal(0, recorded);
+        Assert.Empty(Directory.GetFiles(folder.Path_));
+    }
+
+    [Fact]
+    public async Task A_failure_clears_the_last_fingerprint_so_the_next_same_image_is_recorded()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        var clipboard = new FakeClipboardMonitor();
+        using var store = EntryStore.Open(database.FilePath);
+        using var pipeline = new ClipboardPipeline(
+            clipboard, store, new TestClock(Noon), new ExclusionPolicy(), new ImageArchive(folder.Path_));
+
+        // A first successful image, then a failed one (clears the remembered
+        // fingerprint), then the first image again: it must not be collapsed.
+        clipboard.EmitImage(new PreparedRepeat(0x5555));
+        clipboard.EmitImage(new FailingPrepare(new InvalidDataException("broken")));
+        clipboard.EmitImage(new PreparedRepeat(0x5555));
+        await pipeline.Idle;
+
+        Assert.Equal(2, store.Count());
+        Assert.Equal(2, Directory.GetFiles(folder.Path_).Length);
+    }
+
     [Fact]
     public async Task An_excluded_image_is_never_written_to_disk_at_all()
     {

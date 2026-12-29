@@ -165,7 +165,7 @@ internal partial class PreviewWindow
         ? FormattableString.Invariant($"{(int)Math.Round(source.Width)}x{(int)Math.Round(source.Height)}")
         : "none";
 
-    internal int ProbeOriginalsCount => _originals.Count;
+    internal int ProbeOriginalsCount => OriginalsCount;
 
     /// <summary>当前图源真正的像素数（ProbeImagePixelSize 读的是 DIP 尺寸，随图里的 DPI 变）。</summary>
     internal string ProbeSourcePixels => ImageHost.Source is System.Windows.Media.Imaging.BitmapSource bitmap

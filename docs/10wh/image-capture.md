@@ -16,7 +16,7 @@
 | `BuildDib` 1080p 分配/次 | 15.82 MiB | 7.92 MiB | −50% |
 | `PreviewWindow._originals`（轻量隐藏 / 关闭） | 保留 4 张按屏幕像素解码原图（2K@150% 实测 ~30.4 MiB，4K 41.5+） | 清空；释放后迟到的后台解码不再回填 | 归零 |
 
-Impact: **Medium-High** · Risk: **Low-Medium**。全部为内部实现优化，不改默认行为、不新增 UI、不改数据库 schema。
+Impact: **Medium-High** · Risk: **Low**。全部为内部实现优化，不改默认行为、不新增 UI、不改数据库 schema。
 
 ## 改了什么
 
@@ -52,14 +52,22 @@ Impact: **Medium-High** · Risk: **Low-Medium**。全部为内部实现优化，
 
 ### 构建 / 测试 / 静态检查
 - `dotnet build Shiyu.sln -c Release`：0 警告 0 错误。
-- `dotnet test Shiyu.sln -c Release --no-build`：Core 2821 / Windows 103 / App 211 全绿（含新增 `ClipboardImageTests` 与 `ImageEntryTests` 的编码前判重用例）。
-- Debug 构建 `src/Shiyu.App` 0 警告 0 错误；`tests/Shiyu.App.Tests -c Debug` 215 全绿。
+- `dotnet test Shiyu.sln -c Release --no-build`：Core 2826 / Windows 109 / App 214 全绿。
+- Debug 构建 `src/Shiyu.App` 0 警告 0 错误；`tests/Shiyu.App.Tests -c Debug` 218 全绿。
 - `tools/checks/no-silent-catch.ps1`、`no-hardcoded-tokens.ps1`、`no-release-probes.ps1`、`scan-release-overrides.ps1`（App/Core/Windows 三个 DLL）全部 clean。
 
+### 契约与边界回归（降风险硬化）
+- `IClipboardImage.PrepareAsync` 默认实现：只实现 `RenderAsync` 的旧式 fake 经默认成员仍只调用一次 `RenderAsync`，并照常按指纹折叠重复（`An_image_that_only_implements_RenderAsync_still_deduplicates_through_the_default_prepare`）。
+- `Fingerprint == 0`：即使 `_lastImageFingerprint == 0`，零指纹图不被误折叠（`A_zero_fingerprint_is_never_collapsed_through_PrepareAsync_even_when_the_last_one_is_zero`）。
+- 失败/取消：`PrepareAsync` 抛出（含 `OperationCanceledException`）时触发 `ImageFailed`、不落盘、不入库、不触发 `ImageRecorded`，并清空 `_lastImageFingerprint`（`A_failed_prepare_is_reported_and_leaves_nothing_behind`、`A_failure_clears_the_last_fingerprint_so_the_next_same_image_is_recorded`）。
+- `BuildDib` 单缓冲：与旧两缓冲参考实现逐字节一致，覆盖 1×1、3×2、5×3、4×4、7×1、13×7、2×5、1×9（含奇数行、高度 1、宽度非 4 倍数）；另有底向上行序断言。
+- PNG 原字节直存边界：IHDR 尺寸与解码尺寸不一致时回退重编码；非 PNG 字节绝不直传；带 alpha 的 PNG 保留原字节且缩略图/指纹可解。
+- `ReleaseOriginals`：`KeepOriginal` 超过 4 条截断；`ReleaseOriginals` 清空并清隐藏时的 `ImageHost.Source`；`TakeDown` 单独调用不清缓存；`Close` 清缓存（`tests/Shiyu.App.Tests/PreviewOriginalsTests.cs`）。
+
 ### 探针（Debug，`run-all.ps1 -SkipCoexistence -Strict`）
-- `preview-image,preview-decode-cost,preview-churn`：11/11 PASS。
-  - `perf:decode-cold-4k` coldMs=145、`perf:decode-warm-cache` warmMs=4、`perf:decode-off-thread` inputMaxMs=137。
-  - `flow:churn-originals-cap` originals=1（cap 4），working set +0 MB。
+- `preview-image,preview-decode-cost,preview-churn,bar-sharp,library-layout,interactions,recording`：91/91 PASS（71 s）。
+  - `perf:decode-cold-4k` coldMs=101、`perf:decode-warm-cache` warmMs=5、`perf:decode-off-thread` inputMaxMs=88。
+  - `flow:churn-originals-cap` originals=1（cap 4），working set +0 MB，handles +0。
 - `probe-image-paste.ps1`（动真剪贴板，脚本自行保存/恢复文本）：`flow:image-paste-pastes-the-image` PASS。
 
 ## 恶劣条件与残余风险

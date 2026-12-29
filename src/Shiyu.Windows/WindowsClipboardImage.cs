@@ -141,7 +141,7 @@ public sealed partial class WindowsClipboardImage : IClipboardImage
     /// checked against the decoded bitmap; anything unexpected falls back to
     /// the encoder, so the file on disk is always a PNG of the right size.
     /// </summary>
-    private static byte[] FullPng(BitmapSource bitmap, byte[] raw, bool isPng)
+    internal static byte[] FullPng(BitmapSource bitmap, byte[] raw, bool isPng)
         => isPng && PngSize.Read(raw) is { } size
             && size.Width == bitmap.PixelWidth && size.Height == bitmap.PixelHeight
             ? raw
