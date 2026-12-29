@@ -870,12 +870,13 @@ public partial class PanelWindow : Window
     }
 
     /// <summary>
-    /// 实际生效的逐句对照（票 42）：改写类模板下固定为整段——逐句对照是给译文用的，
-    /// 改写结果和原文的句子对不上。用户原来的选择仍留在 <see cref="_sentenceMode"/>
-    /// 里，切回翻译类模板时恢复。
+    /// 实际生效的逐句对照（票 42；评审 appa04-F003）：改写类模板与单词态的词典布局下
+    /// 固定为整段——改写结果和原文的句子对不上，单词也不是句子。用户原来的选择仍留在
+    /// <see cref="_sentenceMode"/> 里，回到翻译类模板的句子时恢复，模式分段也随之可用。
     /// </summary>
     private bool SentenceView
-        => _sentenceMode && _templateState.Template.Kind == PromptTemplateKind.Translate;
+        => PanelOutputPolicy.ShowsSentencePairs(
+            _sentenceMode, _templateState.WordLayout, _templateState.Template.Kind);
 
     /// <summary>
     /// 头部按模板换脸（票 42）：模板含 {target} 时读作"中文 ⇄ 英语 · 口语"，不含时隐藏

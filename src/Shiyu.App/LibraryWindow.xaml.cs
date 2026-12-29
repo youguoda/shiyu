@@ -302,6 +302,7 @@ public partial class LibraryWindow : Window
 
     private void Rebuild()
     {
+        _listDrag.Release();
         _items.Clear();
         Append(_browser.Loaded);
         UpdateChrome();
@@ -830,9 +831,10 @@ public partial class LibraryWindow : Window
     // --- 动作：复制 / 置顶 / 收藏 ------------------------------------------------------
 
     /// <summary>
-    /// Copy what is selected. Single: the entry's text (an image goes out by
-    /// dragging — clipboard interop for bitmaps is not this feature's job).
-    /// Multiple: the texts joined by blank lines — this window has no paste
+    /// Copy what is selected. Single: the entry's text, or a file entry's
+    /// stored paths (never its display label); an image goes out by dragging
+    /// — clipboard interop for bitmaps is not this feature's job. Multiple:
+    /// texts and file paths joined by blank lines — this window has no paste
     /// target, so that is what"复制全部"means here（§5.2：Enter 复制）.
     /// </summary>
     private void CopySelection()
@@ -852,27 +854,27 @@ public partial class LibraryWindow : Window
 
         if (selected.Count > 1)
         {
-            var texts = selected.Where(item => item.Kind != EntryKind.Image)
-                .Select(item => item.Text)
-                .ToList();
-            if (texts.Count == 0)
+            var copy = HistoryCopy.Payload(selected);
+            if (copy.Included == 0)
             {
-                ShowLightFeedback("所选都是图片——图片请逐条拖出另存");
+                ShowLightFeedback(copy.SkippedImages > 0
+                    ? "所选都是图片——图片请逐条拖出另存"
+                    : "所选文件条目没有可复制的路径");
                 return;
             }
 
-            if (_clipboard?.SetText(string.Join(Environment.NewLine + Environment.NewLine, texts)) != true)
+            if (_clipboard?.SetText(copy.Text) != true)
             {
                 ShowError("复制失败", "剪贴板被其他程序占用，稍后再试。");
                 return;
             }
 
-            ShowLightFeedback($"已复制 {texts.Count} 条文本");
+            ShowLightFeedback(copy.HasFiles ? $"已复制 {copy.Included} 条" : $"已复制 {copy.Included} 条文本");
             return;
         }
 
         var item = selected[0];
-        if (item.Thumbnail is not null)
+        if (item.Kind == EntryKind.Image)
         {
             // The clipboard writer handles text; putting a bitmap back would be
             // a separate piece of interop this feature does not need. Dragging
@@ -881,7 +883,14 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        if (_clipboard?.SetText(item.Text) != true)
+        var payload = HistoryCopy.Payload([item]);
+        if (payload.Included == 0)
+        {
+            ShowLightFeedback("这个文件条目没有可复制的路径");
+            return;
+        }
+
+        if (_clipboard?.SetText(payload.Text) != true)
         {
             ShowError("复制失败", "剪贴板被其他程序占用，稍后再试。");
             return;
@@ -1261,18 +1270,33 @@ public partial class LibraryWindow : Window
     // --- 拖出 ------------------------------------------------------------------------------
 
     /// <summary>
+    /// The press that may become a file drag (appa03-F003): only a single
+    /// left press on a draggable image row, not its scrollbar or a template
+    /// child that handles presses itself (the multi-select checkbox). Cleared
+    /// on release and before the modal drag loop so one press drags once.
+    /// </summary>
+    private readonly HistoryDrag _listDrag = new();
+
+    private void OnListPressed(object sender, MouseButtonEventArgs e)
+        => _listDrag.Press(
+            e.GetPosition(EntryList),
+            ItemsControl.ContainerFromElement(EntryList, (DependencyObject)e.OriginalSource)
+                is ListBoxItem { DataContext: EntryItem pressed } ? pressed : null,
+            grip: DragGrip.IsGrip(e.OriginalSource, EntryList),
+            e.ClickCount,
+            Keyboard.Modifiers);
+
+    private void OnListReleased(object sender, MouseButtonEventArgs e) => _listDrag.Release();
+
+    /// <summary>
     /// Starts a file drag for an image entry, so it can be dropped straight
     /// into Explorer or another application. The original is already a real
-    /// file on disk — an ordinary file drag.
+    /// file on disk — an ordinary file drag. Only movement beyond the
+    /// system's drag distance starts it; everything shorter stays a click.
     /// </summary>
     private void OnListMouseMove(object sender, MouseEventArgs e)
     {
-        if (e.LeftButton != MouseButtonState.Pressed || Primary is not { } item)
-        {
-            return;
-        }
-
-        if (!item.CanDrag)
+        if (_listDrag.Move(e.LeftButton == MouseButtonState.Pressed, e.GetPosition(EntryList)) is not { } item)
         {
             return;
         }
@@ -1281,11 +1305,103 @@ public partial class LibraryWindow : Window
         var payload = new DataObject();
         payload.SetFileDropList(files);
 
+        e.Handled = true;
         DragDrop.DoDragDrop(EntryList, payload, DragDropEffects.Copy);
     }
 
     // --- 行视图模型 --------------------------------------------------------------------------
 
+}
+
+/// <summary>
+/// History copy payload（appa03-F008）：text entries contribute their text, file
+/// entries their stored paths — never the display label — and images are
+/// skipped (they go out by dragging). Multi entries are joined by a blank line,
+/// matching the window's "复制全部" convention.
+/// </summary>
+internal sealed record HistoryCopyPayload(string Text, int Included, int SkippedImages, bool HasFiles);
+
+internal static class HistoryCopy
+{
+    public static HistoryCopyPayload Payload(IReadOnlyList<EntryItem> selected)
+    {
+        var parts = new List<string>();
+        var skipped = 0;
+        var hasFiles = false;
+        foreach (var item in selected)
+        {
+            if (item.Kind == EntryKind.Image)
+            {
+                skipped++;
+                continue;
+            }
+
+            if (item.Kind == EntryKind.Files)
+            {
+                var paths = string.Join(Environment.NewLine, item.Files);
+                if (paths.Length == 0)
+                {
+                    continue;
+                }
+
+                hasFiles = true;
+                parts.Add(paths);
+                continue;
+            }
+
+            parts.Add(item.Text);
+        }
+
+        return new HistoryCopyPayload(
+            string.Join(Environment.NewLine + Environment.NewLine, parts), parts.Count, skipped, hasFiles);
+    }
+}
+
+/// <summary>
+/// 历史图片行拖出的按下状态机（appa03-F003）：按下时只记一次起点，必须是
+/// 单次、无修饰键、按在可拖行本体上（不是滚动条或自带按下处理的行内控件）；
+/// 挪过系统最小拖动距离才交出条目，交出即清空（一次按下只拖一次）。
+/// </summary>
+internal sealed class HistoryDrag
+{
+    private (Point Origin, EntryItem Item)? _armed;
+
+    public bool Armed => _armed is not null;
+
+    public void Press(Point origin, EntryItem? row, bool grip, int clickCount, ModifierKeys modifiers)
+    {
+        _armed = null;
+        if (clickCount != 1 || modifiers != ModifierKeys.None || !grip || row is not { CanDrag: true } item)
+        {
+            return;
+        }
+
+        _armed = (origin, item);
+    }
+
+    public void Release() => _armed = null;
+
+    /// <summary>Returns the row to drag, or null while still a click / after the one shot.</summary>
+    public EntryItem? Move(bool pressed, Point here)
+    {
+        if (!pressed)
+        {
+            _armed = null;
+            return null;
+        }
+
+        if (_armed is not { } armed || !ExceedsThreshold(armed.Origin, here))
+        {
+            return null;
+        }
+
+        _armed = null;
+        return armed.Item.CanDrag ? armed.Item : null;
+    }
+
+    public static bool ExceedsThreshold(Point origin, Point here)
+        => !(Math.Abs(here.X - origin.X) < SystemParameters.MinimumHorizontalDragDistance
+            && Math.Abs(here.Y - origin.Y) < SystemParameters.MinimumVerticalDragDistance);
 }
 
 /// <summary>
@@ -1309,7 +1425,8 @@ internal sealed record EntryItem(
     public bool Favorite { get; init; }
     public ExpressionInfo? Expression { get; init; }
 
-    public EntrySubtype Subtype { get; init; }
+    /// <summary>文件条目的真实路径（Entry.Files）：复制用时它才是内容，Text 只是显示标签。</summary>
+    public IReadOnlyList<string> Files { get; init; } = [];
 
     public DateTimeOffset CreatedAt { get; init; }
 
@@ -1376,7 +1493,7 @@ internal sealed record EntryItem(
             Expression = entry.Expression,
             SearchHits = query?.Highlights(entry),
             Favorite = entry.Favorite,
-            Subtype = entry.Subtype,
+            Files = entry.Files,
             CreatedAt = entry.CreatedAt,
             GroupKey = entry.IsPinned
                 ? HistoryGroups.Pinned

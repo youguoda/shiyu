@@ -453,6 +453,8 @@
                                        VirtualizingPanel.VirtualizationMode="Recycling"
                                        ItemTemplate="{StaticResource EntryRowTemplate}"
                                        MouseDoubleClick="OnListDoubleClick"
+                                       PreviewMouseLeftButtonDown="OnListPressed"
+                                       PreviewMouseLeftButtonUp="OnListReleased"
                                        PreviewMouseMove="OnListMouseMove"
                                        SelectionChanged="OnSelectionChanged"/>
 
@@ -501,7 +503,9 @@
                 </Grid>
 
                 <!-- 详情侧：三态（空态 / 单选 / 多选批量）+ Agent 结果区。 -->
-                <Grid x:Name="DetailPane" Grid.Column="1" Margin="16,0,0,0">
+                <Grid x:Name="DetailPane" Grid.Column="1" Margin="16,0,0,0"
+                      Focusable="True" KeyboardNavigation.IsTabStop="False"
+                      FocusVisualStyle="{DynamicResource FocusRing}">
                     <ScrollViewer VerticalScrollBarVisibility="Visible">
                         <StackPanel x:Name="DetailBody" Margin="4,0,4,0"/>
                     </ScrollViewer>

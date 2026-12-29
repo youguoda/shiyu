@@ -563,12 +563,32 @@ public partial class LibraryWindow
         }.WithResource(System.Windows.Controls.Border.BackgroundProperty, "Brush.Divider"));
         body.Children.Add(MenuRow("管理分组…", "\uE8EC", () =>
         {
-            var manager = new GroupManagerWindow(_store) { Owner = this };
-            manager.Show();
+            CreateGroupManagerWindow().Show();
         }));
 
         _groupPopup = MakePopup(MoreButton, 240, ScrollableChoices(body));
         _groupPopup.IsOpen = true;
+    }
+
+    /// <summary>「管理分组…」开出的窗口：把里面的数据设置深链接回本窗的设置深链入口。</summary>
+    internal GroupManagerWindow CreateGroupManagerWindow()
+    {
+        var manager = new GroupManagerWindow(_store) { Owner = this };
+        return WireGroupManagerSettings(manager, OpenSettingsAt);
+    }
+
+    /// <summary>
+    /// 归组管理窗里的「删除保护与备份在设置中调整…」只是触发 DataSettingsRequested；
+    /// 和窄条那条路一样，由打开它的窗口转给设置深链的「store.protect」。窗口关闭即退订，
+    /// 非模态打开也不在宿主上留下事件引用。
+    /// </summary>
+    internal static GroupManagerWindow WireGroupManagerSettings(
+        GroupManagerWindow manager, Action<string>? openSettings)
+    {
+        void ForwardDataSettings() => openSettings?.Invoke("store.protect");
+        manager.DataSettingsRequested += ForwardDataSettings;
+        manager.Closed += (_, _) => manager.DataSettingsRequested -= ForwardDataSettings;
+        return manager;
     }
 
     private void AssignGroup(long? groupId)
