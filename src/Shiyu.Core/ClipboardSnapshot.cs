@@ -16,6 +16,8 @@ public interface IClipboardImage
     /// so the pipeline can recognise a repeated publication before paying for
     /// an encode. The default wraps <see cref="RenderAsync"/>: implementations
     /// that cannot split the two steps keep the single-step contract.
+    /// Called on the pipeline's background task chain; implementations may do
+    /// the work on the calling thread and return a completed task.
     /// </summary>
     async Task<IPreparedImage> PrepareAsync(CancellationToken cancellation = default)
         => await RenderAsync(cancellation).ConfigureAwait(false);
@@ -25,6 +27,9 @@ public interface IClipboardImage
 /// A decoded, fingerprinted image whose stored forms are built only when
 /// asked. A duplicate publication is dropped after <see cref="Fingerprint"/>
 /// and never reaches <see cref="EncodeAsync"/>.
+/// <see cref="EncodeAsync"/> is awaited right after <see cref="IClipboardImage.PrepareAsync"/>
+/// on the same background chain, so an implementation may keep its decoded
+/// bitmap on the preparing thread and build the forms synchronously.
 /// </summary>
 public interface IPreparedImage
 {

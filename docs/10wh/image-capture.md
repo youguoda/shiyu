@@ -7,9 +7,9 @@
 | `RenderAsync` 唯一图 1080p（PNG 源） | 25.2–29.9 ms | 5.2–5.4 ms | **~5.0×** |
 | `RenderAsync` 唯一图 4K 平图（PNG 源） | 108.7–111.3 ms | 16.6–17.5 ms | **~6.3×** |
 | `RenderAsync` 唯一图 4K 噪声截图（27.7 MB PNG） | 716.7–726.5 ms | 114.5–114.7 ms | **~6.3×** |
-| 重复图（真实 `ClipboardPipeline`，同 PNG 连发两次）1080p | 26.5 ms | 3.2 ms | **~8.3×** |
-| 重复图 4K 平图 | 105.8 ms | 10.7 ms | **~9.9×** |
-| 重复图 4K 噪声 | 730.9 ms | 108.4 ms | **~6.7×** |
+| 重复图（真实 `ClipboardPipeline`，同 PNG 连发两次）1080p | 26.5 ms | 3.0 ms | **~8.9×** |
+| 重复图 4K 平图 | 105.8 ms | 9.4 ms | **~11.2×** |
+| 重复图 4K 噪声 | 730.9 ms | 103.9 ms | **~7.0×** |
 | `BuildDib` 4K 分配/次 | 63.28 MiB（两个 33 MB 缓冲） | 31.66 MiB（单缓冲） | **−50%** |
 | `BuildDib` 4K 耗时 | 12.4–12.6 ms | 8.0–9.0 ms | ~1.4× |
 | `BuildDib` 4K 5 次调用 gen2 | +2 | +1 | — |
@@ -27,6 +27,7 @@ Impact: **Medium-High** · Risk: **Low-Medium**。全部为内部实现优化，
    - DIB 源路径完全不变（包装 BMP 文件头后仍走 `Encode`）。
 2. **指纹提前 + 编码前判重（`ClipboardSnapshot.cs` / `ClipboardPipeline.cs`）**
    - `IClipboardImage` 新增带默认实现的 `PrepareAsync()`（默认包装 `RenderAsync()`，`RenderedImage` 自身也实现 `IPreparedImage`，旧假实现零改动即可编译）。
+   - `WindowsClipboardImage.PrepareAsync` 在调用线程同步解码（管道在后台串行任务链上调用），`Prepared.EncodeAsync` 也在同一条链上同步执行：WPF 的解码帧带创建线程亲和性，`Freeze()` 并不能解除，跨线程搬 `TransformedBitmap`/`PngBitmapEncoder` 会抛 `InvalidOperationException`（首轮 CI 抓到，已修并加后台线程测试）。
    - `ClipboardPipeline.RecordImage` 先 `PrepareAsync()` 拿指纹，命中 `followsImage && Fingerprint != 0 && _lastImageFingerprint == Fingerprint` 直接 `return`——不编码整图/缩略图、不落盘、不入库、不触发 `ImageRecorded`、不更新 `_lastImageFingerprint`（与改动前 return 语义一致）。
    - 中间夹了文字/文件时 `followsImage` 为假，照常登记（有测试）；`Fingerprint == 0` 永不折叠（有测试）。
    - 失败路径仍清 `_lastImageFingerprint = 0` 并触发 `ImageFailed`。
@@ -44,6 +45,7 @@ Impact: **Medium-High** · Risk: **Low-Medium**。全部为内部实现优化，
 ### 基准（Release，3–7 次中位）
 - before 日志：`baseline.log`、`duploop-base.log`；after：`after.log`、`duploop.log`。
 - 唯一图 `RenderAsync`：alloc 4K 噪声 121,243 KiB → 352 KiB；4K 平图 459 KiB → 38 KiB。
+- 复测（修正线程亲和性后，`after2.log`）：1080p 5.09 ms / 4K 平图 18.06 ms / 4K 噪声 113.25 ms；重复图 2.97 / 9.44 / 103.87 ms，`entries=1 recorded=1 files=1`。
 - 重复图：`entries=1 recorded=1 files=1`（未落盘、未入库、未触发 `ImageRecorded`）。
 - `PrepareAsync` 单独：1080p 2.87 ms / 4K 平图 11.92 ms / 4K 噪声 107.27 ms。
 - `BuildDib` 4K SHA-256 前后均为 `F1FA955D…A75EF`（逐字节一致）。

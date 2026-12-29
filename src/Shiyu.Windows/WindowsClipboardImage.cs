@@ -111,17 +111,19 @@ public sealed partial class WindowsClipboardImage : IClipboardImage
     /// Decodes and fingerprints without encoding the stored forms. The pipeline
     /// checks the fingerprint first, so a repeated publication (the same copy
     /// announced in several clipboard formats in turn) never pays for the full
-    /// PNG or thumbnail encode. The decoded bitmap is frozen so the later
-    /// <see cref="IPreparedImage.EncodeAsync"/> — on another thread — can read it.
+    /// PNG or thumbnail encode. Runs on the calling thread — the pipeline calls
+    /// it on its background task chain — and the prepared handle's
+    /// <see cref="IPreparedImage.EncodeAsync"/> runs on that same thread, because
+    /// WPF's decoded bitmap frame carries decoder affinity to the thread that
+    /// made it (freezing does not remove it).
     /// </summary>
     public Task<IPreparedImage> PrepareAsync(CancellationToken cancellation = default)
-        => Task.Run<IPreparedImage>(() =>
-        {
-            cancellation.ThrowIfCancellationRequested();
-            var bitmap = Decode(_raw, _isPng);
-            cancellation.ThrowIfCancellationRequested();
-            return new Prepared(bitmap, _raw, _isPng, Fingerprint(bitmap));
-        }, cancellation);
+    {
+        cancellation.ThrowIfCancellationRequested();
+        var bitmap = Decode(_raw, _isPng);
+        cancellation.ThrowIfCancellationRequested();
+        return Task.FromResult<IPreparedImage>(new Prepared(bitmap, _raw, _isPng, Fingerprint(bitmap)));
+    }
 
     private static RenderedImage Render(BitmapSource bitmap, byte[] raw, bool isPng, long fingerprint)
         => new(
@@ -150,11 +152,10 @@ public sealed partial class WindowsClipboardImage : IClipboardImage
         public long Fingerprint => fingerprint;
 
         public Task<RenderedImage> EncodeAsync(CancellationToken cancellation = default)
-            => Task.Run(() =>
-            {
-                cancellation.ThrowIfCancellationRequested();
-                return Render(bitmap, raw, isPng, fingerprint);
-            }, cancellation);
+        {
+            cancellation.ThrowIfCancellationRequested();
+            return Task.FromResult(Render(bitmap, raw, isPng, fingerprint));
+        }
     }
 
     private static BitmapSource Decode(byte[] raw, bool isPng)
@@ -167,8 +168,8 @@ public sealed partial class WindowsClipboardImage : IClipboardImage
             throw new InvalidDataException("clipboard bitmap decodes to nothing");
         }
 
-        // Frozen so a Prepared image can cross from the decode thread to the
-        // encode thread.
+        // Frozen so callers that hand the frame to another bitmap (Shrink)
+        // cannot mutate it; decoder affinity still binds it to this thread.
         decoded.Freeze();
         return decoded;
     }

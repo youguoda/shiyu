@@ -129,10 +129,16 @@ public sealed class ClipboardImageTests
         var image = new WindowsClipboardImage(png, isPng: true);
         var rendered = await image.RenderAsync();
 
-        var prepared = await image.PrepareAsync();
-        Assert.Equal(rendered.Fingerprint, prepared.Fingerprint);
+        // Prepare and encode run on one background thread, as the pipeline
+        // awaits them on its serial task chain: WPF's decoded frame keeps the
+        // affinity of the thread that decoded it.
+        var (fingerprint, encoded) = await Task.Run(async () =>
+        {
+            var prepared = await image.PrepareAsync();
+            return (prepared.Fingerprint, await prepared.EncodeAsync());
+        });
 
-        var encoded = await prepared.EncodeAsync();
+        Assert.Equal(rendered.Fingerprint, fingerprint);
         Assert.Same(png, encoded.FullPng);
         Assert.Equal(rendered.ThumbnailPng, encoded.ThumbnailPng);
         Assert.Equal(rendered.Width, encoded.Width);
