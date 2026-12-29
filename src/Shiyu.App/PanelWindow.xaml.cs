@@ -314,6 +314,7 @@ public partial class PanelWindow : Window
         _template = PromptTemplates.ResolveDefault(settings);
         _templatesApply = settings.PromptTemplatesApply;
         _templateState = PanelTemplateState.For(_template, _templatesApply, wordMode: false);
+        ApplySentenceMode();
 
         Backdrop.AttachShell(this, Shell, () => BackdropKind.Acrylic);
 
@@ -1012,9 +1013,25 @@ public partial class PanelWindow : Window
         ApplySentenceMode();
     }
 
+    /// <summary>
+    /// ToggleButton 被再次点击（或 UIA 切换）时会先把自己取消勾选：只发 Unchecked，
+    /// Checked 不再触发。模式没有改变，<see cref="_sentenceMode"/> 仍是用户选的那个；
+    /// 按它把勾选原位摆回，保证「整段 / 逐句」任何一次点击后都恰好一个页签亮着。
+    /// </summary>
+    private void OnModeSegmentUnchecked(object sender, RoutedEventArgs e)
+    {
+        if (_applyingMode)
+        {
+            return;
+        }
+
+        ApplySentenceMode();
+    }
+
     /// <summary>开关只切显示：对照数据由同一份流式文本现算，切换零成本、随时可翻。
     /// Checked 事件（而非 Click）让键盘与 UIA 也能驱动；程序化设 IsChecked
-    /// 由 <see cref="_applyingMode"/> 挡住回环。</summary>
+    /// 由 <see cref="_applyingMode"/> 挡住回环；再次点击已选中的页签只发 Unchecked，
+    /// 由 <see cref="OnModeSegmentUnchecked"/> 摆回勾选。</summary>
     private void ApplySentenceMode()
     {
         _applyingMode = true;

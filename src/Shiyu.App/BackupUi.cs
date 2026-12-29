@@ -155,7 +155,7 @@ public sealed class BackupUi(
         };
     }
 
-    private sealed record PasswordAnswer(bool Cancelled, byte[]? Bytes, bool IncludeKey = false);
+    internal sealed record PasswordAnswer(bool Cancelled, byte[]? Bytes, bool IncludeKey = false);
 
     /// <summary>
     /// 定期备份的口令（评审 2026-10-16 F-20）：问两遍，字节交给调用方保护后存起来、随即抹掉。
@@ -173,7 +173,7 @@ public sealed class BackupUi(
     /// UTF-16; skip returns null bytes for an unsealed backup, and the confirm
     /// copy is cleared the moment it has been compared.
     /// </summary>
-    private static PasswordAnswer AskPassword(
+    internal static PasswordAnswer AskPassword(
         Window owner, string title, bool withConfirm, string accept, string skip, bool? offerKey = null)
     {
         var window = new Window
@@ -225,10 +225,9 @@ public sealed class BackupUi(
             Margin = new Thickness(0, 6, 0, 0),
         };
         hint.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Danger");
-        if (withConfirm)
-        {
-            root.Children.Add(hint);
-        }
+        // Import asks once (withConfirm: false) and still needs the
+        // empty-password hint ("口令不能为空…" below); only the text differs.
+        root.Children.Add(hint);
 
         byte[]? answer = null;
         var includeKeyValue = false;

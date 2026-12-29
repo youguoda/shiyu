@@ -39,15 +39,6 @@ public static partial class SubtypeClassifier
     [GeneratedRegex(@"^\s*[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\s*$")]
     private static partial Regex Email { get; }
 
-    [GeneratedRegex(@"^\s*#[0-9A-Fa-f]{3}\s*$")]
-    private static partial Regex ShortHex { get; }
-
-    [GeneratedRegex(@"^\s*#[0-9A-Fa-f]{6}\s*$")]
-    private static partial Regex LongHex { get; }
-
-    [GeneratedRegex(@"^\s*rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(,\s*(?:[01](?:\.\d+)?|\.\d+)\s*)?\)\s*$")]
-    private static partial Regex RgbFunction { get; }
-
     [GeneratedRegex(@"^\s*[A-Za-z]:[\\/][^<>:""|?*]*\s*$")]
     private static partial Regex DrivePath { get; }
 
@@ -76,7 +67,10 @@ public static partial class SubtypeClassifier
             return EntrySubtype.Email;
         }
 
-        if (ShortHex.IsMatch(trimmed) || LongHex.IsMatch(trimmed) || RgbFunction.IsMatch(trimmed))
+        // The parser is the one grammar for colour notation: Detect says Color
+        // exactly when SubtypeColor.TryParse succeeds, so a card never shows a
+        // colour label without a swatch.
+        if (SubtypeColor.TryParse(trimmed, out _))
         {
             return EntrySubtype.Color;
         }
@@ -99,12 +93,22 @@ public static partial class SubtypeClassifier
 public readonly record struct SubtypeColor(byte R, byte G, byte B, byte A)
 {
     /// <summary>
-    /// Parses the notations <see cref="SubtypeClassifier"/> calls a colour.
-    /// Returns false for anything else rather than guessing.
+    /// Parses the colour notations <see cref="SubtypeClassifier"/> recognises:
+    /// <c>#RGB</c>, <c>#RRGGBB</c>, and <c>rgb(...)</c>/<c>rgba(...)</c> with
+    /// decimal channels 0–255 and an optional alpha in 0–1 (opaque when
+    /// omitted). This is the single grammar for colour detection: malformed or
+    /// out-of-range input returns false rather than guessing or throwing, and
+    /// <see cref="SubtypeClassifier.Detect"/> reports
+    /// <see cref="EntrySubtype.Color"/> exactly when this returns true.
     /// </summary>
     public static bool TryParse(string text, out SubtypeColor colour)
     {
         colour = default;
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return false;
+        }
 
         var trimmed = text.Trim();
 
@@ -112,14 +116,16 @@ public readonly record struct SubtypeColor(byte R, byte G, byte B, byte A)
         {
             var digits = trimmed[1..];
 
-            if (digits.Length == 3 && TryHex(digits[..1], digits[1..2], digits[2..3], out var r, out var g, out var b))
+            if (digits.Length == 3
+                && TryHex(digits[..1], digits[1..2], digits[2..3], out var r, out var g, out var b))
             {
                 // #RGB is shorthand for doubled digits.
                 colour = new((byte)(r * 17), (byte)(g * 17), (byte)(b * 17), 255);
                 return true;
             }
 
-            if (digits.Length == 6 && TryHex(digits[..2], digits[2..4], digits[4..6], out var rr, out var gg, out var bb))
+            if (digits.Length == 6
+                && TryHex(digits[..2], digits[2..4], digits[4..6], out var rr, out var gg, out var bb))
             {
                 colour = new(rr, gg, bb, 255);
                 return true;
@@ -128,32 +134,38 @@ public readonly record struct SubtypeColor(byte R, byte G, byte B, byte A)
             return false;
         }
 
-        if (trimmed.StartsWith("rgb", StringComparison.OrdinalIgnoreCase)
-            && trimmed.EndsWith(')')
-            && trimmed.Contains(','))
+        // Validate the function shape before any slicing: "rgb,)" and friends
+        // have no '(' at all and must fall through to false, not throw.
+        var open = trimmed.IndexOf('(');
+        if (open < 0 || trimmed[^1] != ')')
         {
-            var inner = trimmed[trimmed.IndexOf('(')..].Trim('(', ')');
-            var parts = inner.Split(',');
-
-            if (parts.Length is 3 or 4
-                && byte.TryParse(parts[0], out var red)
-                && byte.TryParse(parts[1], out var green)
-                && byte.TryParse(parts[2], out var blue))
-            {
-                byte alpha = 255;
-
-                if (parts.Length == 4
-                    && double.TryParse(parts[3], System.Globalization.CultureInfo.InvariantCulture, out var ratio))
-                {
-                    alpha = (byte)Math.Clamp(Math.Round(ratio * 255), 0, 255);
-                }
-
-                colour = new(red, green, blue, alpha);
-                return true;
-            }
+            return false;
         }
 
-        return false;
+        var name = trimmed[..open];
+        if (!name.Equals("rgb", StringComparison.OrdinalIgnoreCase)
+            && !name.Equals("rgba", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var parts = trimmed[(open + 1)..^1].Split(',');
+        if (parts.Length is not (3 or 4)
+            || !TryChannel(parts[0], out var red)
+            || !TryChannel(parts[1], out var green)
+            || !TryChannel(parts[2], out var blue))
+        {
+            return false;
+        }
+
+        byte alpha = 255;
+        if (parts.Length == 4 && !TryAlpha(parts[3], out alpha))
+        {
+            return false;
+        }
+
+        colour = new(red, green, blue, alpha);
+        return true;
 
         static bool TryHex(string rr, string gg, string bb, out byte r, out byte g, out byte b)
         {
@@ -161,9 +173,31 @@ public readonly record struct SubtypeColor(byte R, byte G, byte B, byte A)
             g = 0;
             b = 0;
 
-            return byte.TryParse(rr, System.Globalization.NumberStyles.HexNumber, null, out r)
-                && byte.TryParse(gg, System.Globalization.NumberStyles.HexNumber, null, out g)
-                && byte.TryParse(bb, System.Globalization.NumberStyles.HexNumber, null, out b);
+            return byte.TryParse(rr, System.Globalization.NumberStyles.AllowHexSpecifier,
+                       System.Globalization.CultureInfo.InvariantCulture, out r)
+                && byte.TryParse(gg, System.Globalization.NumberStyles.AllowHexSpecifier,
+                       System.Globalization.CultureInfo.InvariantCulture, out g)
+                && byte.TryParse(bb, System.Globalization.NumberStyles.AllowHexSpecifier,
+                       System.Globalization.CultureInfo.InvariantCulture, out b);
+        }
+
+        static bool TryChannel(string part, out byte value)
+            => byte.TryParse(part.Trim(), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out value);
+
+        static bool TryAlpha(string part, out byte alpha)
+        {
+            alpha = 255;
+            if (!double.TryParse(part.Trim(), System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var ratio)
+                || double.IsNaN(ratio)
+                || ratio is < 0 or > 1)
+            {
+                return false;
+            }
+
+            alpha = (byte)Math.Clamp(Math.Round(ratio * 255), 0, 255);
+            return true;
         }
     }
 }

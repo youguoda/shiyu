@@ -846,12 +846,6 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        foreach (var chosen in selected)
-        {
-            // The entry came back into the world; that is what a use is.
-            SelfWrite(() => _store.BumpUse(chosen.Id));
-        }
-
         if (selected.Count > 1)
         {
             var copy = HistoryCopy.Payload(selected);
@@ -867,6 +861,13 @@ public partial class LibraryWindow : Window
             {
                 ShowError("复制失败", "剪贴板被其他程序占用，稍后再试。");
                 return;
+            }
+
+            // Only the entries that actually made it onto the clipboard were
+            // used: images are skipped, and a failed write used nothing.
+            foreach (var id in copy.IncludedIds)
+            {
+                SelfWrite(() => _store.BumpUse(id));
             }
 
             ShowLightFeedback(copy.HasFiles ? $"已复制 {copy.Included} 条" : $"已复制 {copy.Included} 条文本");
@@ -899,7 +900,11 @@ public partial class LibraryWindow : Window
         // Shiyu suppresses its own clipboard writes, so re-copying would
         // otherwise leave the entry where it was. Moving it to the top is what
         // the user just expressed a preference for.
-        SelfWrite(() => _store.Touch(item.Id, DateTimeOffset.UtcNow));
+        SelfWrite(() =>
+        {
+            _store.BumpUse(item.Id);
+            _store.Touch(item.Id, DateTimeOffset.UtcNow);
+        });
         ShowLightFeedback("已复制");
     }
 
@@ -926,7 +931,7 @@ public partial class LibraryWindow : Window
 
         // Reloaded rather than patched in place: pinning changes where the
         // entry belongs in the list, not just how it looks.
-        Reload();
+        ReloadPreservingSelection();
         ShowLightFeedback(pin ? $"已置顶 {selected.Count} 条" : $"已取消置顶 {selected.Count} 条");
     }
 
@@ -944,7 +949,7 @@ public partial class LibraryWindow : Window
             SelfWrite(() => _store.SetFavorite(item.Id, favorite));
         }
 
-        Reload();
+        ReloadPreservingSelection();
         ShowLightFeedback(favorite ? $"已收藏 {selected.Count} 条" : $"已取消收藏 {selected.Count} 条");
     }
 
@@ -959,7 +964,7 @@ public partial class LibraryWindow : Window
         }
     }
 
-    private void AddTagToSelection(string tag)
+    internal void AddTagToSelection(string tag)
     {
         var selected = SelectedItems();
         if (selected.Count == 0 || tag.Trim().Length == 0)
@@ -972,12 +977,11 @@ public partial class LibraryWindow : Window
             SelfWrite(() => _store.AddTag(item.Id, tag.Trim()));
         }
 
-        RefreshTagChoices();
-        Reload();
+        ReloadPreservingSelection();
         ShowLightFeedback($"已把「{tag.Trim()}」加到 {selected.Count} 条");
     }
 
-    private void RemoveTagFromSelection(string tag)
+    internal void RemoveTagFromSelection(string tag)
     {
         var selected = SelectedItems();
         if (selected.Count == 0)
@@ -990,8 +994,7 @@ public partial class LibraryWindow : Window
             SelfWrite(() => _store.RemoveTag(item.Id, tag));
         }
 
-        RefreshTagChoices();
-        Reload();
+        ReloadPreservingSelection();
         ShowLightFeedback($"已从 {selected.Count} 条去掉「{tag}」");
     }
 
@@ -1045,12 +1048,26 @@ public partial class LibraryWindow : Window
     private List<(Entry Entry, string? Group)>? _undoItems;
 
     /// <summary>
+    /// Kept originals whose undo window already closed but whose file was
+    /// still held by another process. Retried on every later commit (and at
+    /// close) so a locked file is not silently dropped and left orphaned.
+    /// </summary>
+    private readonly List<string> _pendingOriginalDeletes = [];
+
+    /// <summary>
     /// Holds a deletion open for five seconds（撤销条的悬停暂停可以延长它——
     /// 暂停就是用户在说"等等"）。The kept-back original file is removed only
     /// when the window closes without an undo, so "撤销" restores everything
     /// the delete took away.
     /// </summary>
-    private void OfferUndo(List<(Entry Entry, string? Group)> items) => _undoItems = items;
+    private void OfferUndo(List<(Entry Entry, string? Group)> items)
+    {
+        // A new delete replaces the undo bar, so the previous batch's undo
+        // window closes now. Commit it first: its kept originals would
+        // otherwise be forgotten and left on disk forever.
+        CommitUndoExpiry();
+        _undoItems = items;
+    }
 
     private void CommitUndoExpiry()
     {
@@ -1063,11 +1080,19 @@ public partial class LibraryWindow : Window
             {
                 if (entry.OriginalPath is { Length: > 0 } original)
                 {
-                    _images.Delete(original);
+                    _pendingOriginalDeletes.Add(original);
                 }
             }
 
             _undoItems = null;
+        }
+
+        for (var i = _pendingOriginalDeletes.Count - 1; i >= 0; i--)
+        {
+            if (_images.Delete(_pendingOriginalDeletes[i]))
+            {
+                _pendingOriginalDeletes.RemoveAt(i);
+            }
         }
     }
 
@@ -1098,22 +1123,29 @@ public partial class LibraryWindow : Window
         ShowLightFeedback($"已恢复 {items.Count} 条");
     }
 
-    /// <summary>Removes the files behind image entries that are about to go.</summary>
-    private void DeleteOriginalsOf(IEnumerable<Entry> entries)
+    /// <summary>
+    /// Removes the files behind image entries that are about to go. Returns the
+    /// ids whose original could not be removed: their rows must stay so the
+    /// file is not orphaned, and a later delete can retry.
+    /// </summary>
+    private HashSet<long> DeleteOriginalsOf(IEnumerable<Entry> entries)
     {
+        var kept = new HashSet<long>();
         foreach (var entry in entries)
         {
-            if (entry.OriginalPath is { Length: > 0 } path)
+            if (entry.OriginalPath is { Length: > 0 } path && !_images.Delete(path))
             {
-                _images.Delete(path);
+                kept.Add(entry.Id);
             }
         }
+
+        return kept;
     }
 
     // --- 危险操作（§6.5 分级确认）--------------------------------------------------------
 
     /// <summary>「清空全部历史」：不可撤销·全部级——按钮写明条数，先提醒可导出。</summary>
-    private void AskClearAll()
+    internal void AskClearAll()
     {
         var total = _store.Count();
         if (total == 0)
@@ -1145,13 +1177,33 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        DeleteOriginalsOf(_store.ImagesWithOriginals(keepFavorites, keepPinned));
-        SelfWrite(() => _ = _store.DeleteAll(keepFavorites, keepPinned));
+        var locked = DeleteOriginalsOf(_store.ImagesWithOriginals(keepFavorites, keepPinned));
+        var removed = 0;
+        if (locked.Count == 0)
+        {
+            SelfWrite(() => removed = _store.DeleteAll(keepFavorites, keepPinned));
+        }
+        else
+        {
+            SelfWrite(() => removed = DeleteEntriesExcept(HistoryFilter.None, locked, keepFavorites, keepPinned));
+        }
+
         Reload();
         RefreshTagChoices();
-        ShowLightFeedback(protectedCount > 0
-            ? $"已删除 {total - protectedCount} 条，保留 {protectedCount} 条受保护"
-            : $"已清空 {total} 条");
+        if (locked.Count > 0)
+        {
+            HideToast();
+            ShowError("部分记录未能删除",
+                $"已删除 {removed} 条；{locked.Count} 条的原图文件无法删除，对应记录已保留。"
+                + "请关闭占用原图的程序后重试。");
+        }
+        else
+        {
+            DetailNotice.IsOpen = false;
+            ShowLightFeedback(protectedCount > 0
+                ? $"已删除 {removed} 条，保留 {protectedCount} 条受保护"
+                : $"已清空 {removed} 条");
+        }
     }
 
     /// <summary>
@@ -1159,7 +1211,7 @@ public partial class LibraryWindow : Window
     /// 3.8 P1：页面上四枚一模一样的日期选择正是它挪走的理由），条数实时可见
     /// ——按之前就知道要按掉多少。
     /// </summary>
-    private void AskDeleteRange()
+    internal void AskDeleteRange()
     {
         var from = new DatePicker { Width = 132 };
         var to = new DatePicker { Width = 132, Margin = new Thickness(8, 0, 0, 0) };
@@ -1238,13 +1290,73 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        DeleteOriginalsOf(_store.ImagesCreatedBetween(start2, end2, keepFavorites, keepPinned));
-        SelfWrite(() => _ = _store.DeleteCreatedBetween(start2, end2, keepFavorites, keepPinned));
+        var locked = DeleteOriginalsOf(_store.ImagesCreatedBetween(start2, end2, keepFavorites, keepPinned));
+        var removed = 0;
+        if (locked.Count == 0)
+        {
+            SelfWrite(() => removed = _store.DeleteCreatedBetween(start2, end2, keepFavorites, keepPinned));
+        }
+        else
+        {
+            var range = new HistoryFilter { From = start2, To = end2 };
+            SelfWrite(() => removed = DeleteEntriesExcept(range, locked, keepFavorites, keepPinned));
+        }
+
         Reload();
         RefreshTagChoices();
-        ShowLightFeedback(counts2.Protected > 0
-            ? $"已删除该时间段，保留 {counts2.Protected} 条受保护"
-            : "已删除该时间段");
+        if (locked.Count > 0)
+        {
+            HideToast();
+            ShowError("部分记录未能删除",
+                $"已删除 {removed} 条；{locked.Count} 条的原图文件无法删除，对应记录已保留。"
+                + "请关闭占用原图的程序后重试。");
+        }
+        else
+        {
+            DetailNotice.IsOpen = false;
+            ShowLightFeedback(counts2.Protected > 0
+                ? $"已删除该时间段，保留 {counts2.Protected} 条受保护"
+                : "已删除该时间段");
+        }
+    }
+
+    /// <summary>
+    /// Bulk delete fallback when some originals are locked: walks the same
+    /// selection as the one-shot store delete, row by row, sparing the ids
+    /// whose original file must stay referenced. Protection is still checked
+    /// at write time by <see cref="EntryStore.Delete(long, bool, bool)"/>.
+    /// </summary>
+    private int DeleteEntriesExcept(
+        HistoryFilter filter, IReadOnlySet<long> kept, bool keepFavorites, bool keepPinned)
+    {
+        const int batchSize = 200;
+        var removed = 0;
+        PageCursor? after = null;
+        while (true)
+        {
+            var batch = _store.Find(filter, batchSize, after);
+            if (batch.Count == 0)
+            {
+                break;
+            }
+
+            foreach (var entry in batch)
+            {
+                if (!kept.Contains(entry.Id) && _store.Delete(entry.Id, keepFavorites, keepPinned))
+                {
+                    removed++;
+                }
+            }
+
+            if (batch.Count < batchSize)
+            {
+                break;
+            }
+
+            after = PageCursor.Of(batch[^1]);
+        }
+
+        return removed;
     }
 
     private static (DateTimeOffset? Start, DateTimeOffset? End) RangeFromPickers(DatePicker from, DatePicker to)
@@ -1319,13 +1431,18 @@ public partial class LibraryWindow : Window
 /// skipped (they go out by dragging). Multi entries are joined by a blank line,
 /// matching the window's "复制全部" convention.
 /// </summary>
-internal sealed record HistoryCopyPayload(string Text, int Included, int SkippedImages, bool HasFiles);
+internal sealed record HistoryCopyPayload(string Text, int Included, int SkippedImages, bool HasFiles)
+{
+    /// <summary>Ids that actually contributed text: the only entries a copy used.</summary>
+    public IReadOnlyList<long> IncludedIds { get; init; } = [];
+}
 
 internal static class HistoryCopy
 {
     public static HistoryCopyPayload Payload(IReadOnlyList<EntryItem> selected)
     {
         var parts = new List<string>();
+        var includedIds = new List<long>();
         var skipped = 0;
         var hasFiles = false;
         foreach (var item in selected)
@@ -1346,14 +1463,19 @@ internal static class HistoryCopy
 
                 hasFiles = true;
                 parts.Add(paths);
+                includedIds.Add(item.Id);
                 continue;
             }
 
             parts.Add(item.Text);
+            includedIds.Add(item.Id);
         }
 
         return new HistoryCopyPayload(
-            string.Join(Environment.NewLine + Environment.NewLine, parts), parts.Count, skipped, hasFiles);
+            string.Join(Environment.NewLine + Environment.NewLine, parts), parts.Count, skipped, hasFiles)
+        {
+            IncludedIds = includedIds,
+        };
     }
 }
 

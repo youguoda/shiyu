@@ -100,9 +100,11 @@ public sealed class RetentionService(
     /// 手改成不在档上的值归到不早于它删的那一档，宁可多留（<see cref="TranslationLogRetention.ChoiceOf"/>）。
     ///
     /// 与管理窗「按时间段删除」同一个次序：先删原图文件、再删行——中途打断最多留下指向空处的行，
-    /// 而不是没人认领的文件。
+    /// 而不是没人认领的文件。原图被占用删不掉时（<see cref="ImageArchive.Delete"/> 返回 false），
+    /// 对应行连同原图路径保留，孤儿文件不会产生，下次清扫再试；没有原图路径的条目（文字、文件、
+    /// 已清掉原图的图片）照常删除。
     /// </summary>
-    /// <returns>删掉的条目数。</returns>
+    /// <returns>实际删掉的条目数（因原图删不掉而保留的行不计入）。</returns>
     public int SweepHistory(int days, bool keepFavorites = false, bool keepPinned = false)
     {
         if (TranslationLogRetention.CutoffAt(days, clock.GetUtcNow()) is not { } cutoff)
@@ -113,14 +115,53 @@ public sealed class RetentionService(
         var before = cutoff - TimeSpan.FromMilliseconds(1);
         var since = DateTimeOffset.FromUnixTimeMilliseconds(0);
 
+        // Rows may only go once their original is really gone. A locked
+        // original keeps its row (and path) so the file is not orphaned and
+        // the next sweep can retry it.
+        var kept = new HashSet<long>();
         foreach (var image in store.ImagesCreatedBetween(since, before, keepFavorites, keepPinned))
         {
-            if (image.OriginalPath is { Length: > 0 } path)
+            if (image.OriginalPath is { Length: > 0 } path && !archive.Delete(path))
             {
-                archive.Delete(path);
+                kept.Add(image.Id);
             }
         }
 
-        return store.DeleteCreatedBetween(since, before, keepFavorites, keepPinned);
+        if (kept.Count == 0)
+        {
+            return store.DeleteCreatedBetween(since, before, keepFavorites, keepPinned);
+        }
+
+        // Some originals are locked: delete the remaining rows individually,
+        // leaving the ones that still own a file on disk. Text, files and
+        // images without an original path are ordinary deletes.
+        var removed = 0;
+        var range = new HistoryFilter { From = since, To = before };
+        PageCursor? after = null;
+        while (true)
+        {
+            var batch = store.Find(range, BatchSize, after);
+            if (batch.Count == 0)
+            {
+                break;
+            }
+
+            foreach (var entry in batch)
+            {
+                if (!kept.Contains(entry.Id) && store.Delete(entry.Id, keepFavorites, keepPinned))
+                {
+                    removed++;
+                }
+            }
+
+            if (batch.Count < BatchSize)
+            {
+                break;
+            }
+
+            after = PageCursor.Of(batch[^1]);
+        }
+
+        return removed;
     }
 }

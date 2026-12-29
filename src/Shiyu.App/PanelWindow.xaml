@@ -77,15 +77,17 @@
                     </StackPanel>
                 </Button>
                 </WrapPanel>
+                <!-- 再次点击已选中的页签，ToggleButton 先把自己取消勾选（只发 Unchecked）。
+                     OnModeSegmentUnchecked 按 _sentenceMode 把勾选摆回，始终恰好一个亮着。 -->
                 <StackPanel x:Name="ModeSegment" Grid.Column="1" Orientation="Horizontal"
                             VerticalAlignment="Top" Margin="0,0,8,0">
                     <ToggleButton x:Name="WholeSegment" Style="{DynamicResource KindTab}"
                                   Height="{DynamicResource Control.Height}" Content="整段"
-                                  Cursor="Hand" Checked="OnModeWholeSegment"
+                                  Cursor="Hand" Checked="OnModeWholeSegment" Unchecked="OnModeSegmentUnchecked"
                                   ToolTip="译文整段流式显示（默认）"/>
                     <ToggleButton x:Name="SentenceSegment" Style="{DynamicResource KindTab}"
                                   Height="{DynamicResource Control.Height}" Content="逐句"
-                                  Cursor="Hand" Checked="OnModeSentenceSegment"
+                                  Cursor="Hand" Checked="OnModeSentenceSegment" Unchecked="OnModeSegmentUnchecked"
                                   ToolTip="原文与译文按句对照"/>
                 </StackPanel>
                 <!-- 钉住（用户需求 2026-10-19）：钉着就不自动收起，面板一直在屏幕上；Esc 第一击

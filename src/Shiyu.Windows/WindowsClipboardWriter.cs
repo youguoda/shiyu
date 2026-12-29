@@ -163,7 +163,7 @@ public sealed class WindowsClipboardWriter : IHistoryClipboard
         catch (Exception failure)
         {
             // expected: 字节解不出一张图——调用方按失败说一声。
-            Shiyu.Core.Log.Event(Shiyu.Core.LogEvent.OpenLinkFailed, failure, ("clipboard", 3));
+            Shiyu.Core.Log.Event(Shiyu.Core.LogEvent.ClipboardImageFailed, failure);
             return false;
         }
 

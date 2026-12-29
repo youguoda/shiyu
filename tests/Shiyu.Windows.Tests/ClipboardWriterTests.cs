@@ -1,13 +1,21 @@
+using Shiyu.Core;
 using Shiyu.Windows;
 
 namespace Shiyu.Windows.Tests;
 
 // Exercise the actual Windows writer without opening, reading or replacing the
 // machine clipboard. Tokens stand in for global allocations in the native port.
+[Collection("Clipboard diagnostics")]
 public sealed class ClipboardWriterTests
 {
     private static readonly byte[] OnePixel = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+
+    private sealed class Diagnostics : ILogSink
+    {
+        public List<string> Lines { get; } = [];
+        public void WriteLine(string line) => Lines.Add(line);
+    }
 
     private sealed class Fixture
     {
@@ -132,5 +140,33 @@ public sealed class ClipboardWriterTests
         Assert.Equal(3, f.Transferred.Count);
         Assert.Empty(f.Released);
         Assert.Empty(f.Owned);
+    }
+
+    [Fact]
+    public void A_corrupt_png_is_logged_as_a_clipboard_image_failure_without_touching_the_clipboard()
+    {
+        // win01-F002: the decode failure used to be logged as OpenLinkFailed with
+        // a fabricated ("clipboard", 3) field.
+        var f = new Fixture();
+        var log = new Diagnostics();
+        Log.Attach(log);
+        bool written;
+        try
+        {
+            written = f.Writer.SetImage([1, 2, 3, 4], 12);
+        }
+        finally
+        {
+            Log.Detach();
+        }
+
+        Assert.False(written);
+        Assert.Equal(0, f.Closes);
+        Assert.Empty(f.Buffers);
+        Assert.Empty(f.Transferred);
+        var line = Assert.Single(log.Lines);
+        Assert.Matches(@"^\S+ error ClipboardImageFailed ex=\w+Exception:", line);
+        Assert.DoesNotContain("OpenLinkFailed", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("clipboard=", line, StringComparison.Ordinal);
     }
 }

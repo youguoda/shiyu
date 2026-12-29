@@ -591,7 +591,7 @@ public partial class LibraryWindow
         return manager;
     }
 
-    private void AssignGroup(long? groupId)
+    internal void AssignGroup(long? groupId)
     {
         var selected = SelectedItems();
         foreach (var item in selected)
@@ -599,7 +599,7 @@ public partial class LibraryWindow
             SelfWrite(() => _store.SetEntryGroup(item.Id, groupId));
         }
 
-        Reload();
+        ReloadPreservingSelection();
         ShowLightFeedback(groupId is null
             ? $"已把 {selected.Count} 条移出分组"
             : $"已把 {selected.Count} 条归入「{_store.Groups().FirstOrDefault(g => g.Id == groupId)?.Name}」");
@@ -714,7 +714,7 @@ public partial class LibraryWindow
 
     // --- 备注编辑器（N；与窄条同款：一个框，三个出口）------------------------------------
 
-    private void EditNoteSelection()
+    internal void EditNoteSelection()
     {
         var selected = SelectedItems();
         if (selected.Count == 0)
@@ -767,7 +767,7 @@ public partial class LibraryWindow
             }
 
             editor.Close();
-            Reload();
+            ReloadPreservingSelection();
             ShowLightFeedback($"已保存备注（{selected.Count} 条）");
         };
 
@@ -779,7 +779,7 @@ public partial class LibraryWindow
             }
 
             editor.Close();
-            Reload();
+            ReloadPreservingSelection();
             ShowLightFeedback("已删除备注");
         };
 
