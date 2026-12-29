@@ -59,18 +59,28 @@ OneDrive 占位目录。普通本机 NVMe 上 `File.Exists` 约 0.1–0.5 ms/次
 4. **历史列表拖出**（`LibraryWindow.xaml.cs`）
    - `EntryItem.CanDrag` 从 computed property 改为 `init` 布尔：`EntryItem.From` 按
      `fileProbe?.Lookup(path)?.Exists != false` 赋值（未知按「在」，允许拖）。
-   - `OnListMouseMove` 读 `item.CanDrag` 并复查一次**缓存**（`_fileProbe.Lookup`，
-     不触盘），不再每次鼠标移动都 `File.Exists`；拖出一次是用户动作，若原图在拖出
-     前真被清理，`DoDragDrop` 失败/前端自然表现。
+   - `OnListMouseMove` 读 `item.CanDrag` 并在内存里复查 `_fileProbe.Lookup`：
+     命中 `Exists:false` 时直接不拖（不触盘）；缓存**未知**时（首次拖拽）做**一次**
+     真实 `File.Exists`、`Record` 写回缓存——文件在才 `DoDragDrop`，文件已丢失则
+     提示「原图已不在，无法拖出。」而不是发起一次空拖放。每次鼠标移动仍不触盘：
+     只有真正开始拖拽（左键按下+移动）才会走到那一次检查。
 5. **保留真实检查的显式一次性动作**（取舍）
    - `BarInteractions.PasteEntryTo` 贴图前、`WriteCard` 复制图片、`OnCardMouseMove`
      拖出原图、`RunWorkbenchAction` copy-image、打开/定位：仍保留真实
      `File.Exists` / `FileEntries.Alive`，因为它们是用户明确的一次性动作，需要准确结果
      （UNC 上最多一次数秒，用户已主动触发，不是每卡/每帧）。
    - `OcrModule` 在后台线程，保留；`Entry.HasOriginal` 保留，仅加注释提醒热路径走缓存。
-6. **测试**：`tests/Shiyu.App.Tests/FileProbeWiringTests.cs` 覆盖
-   `EntryItem.CanDrag`（缓存未知→true、新鲜 miss→false、无路径→false）与
-   `BarCard.HasOriginal` 变更通知。`FileExistenceCache` 既有语义测试不动。
+6. **测试**：`tests/Shiyu.App.Tests/FileProbeWiringTests.cs`（9 项，StaHost + 纯逻辑）覆盖：
+   - `EntryItem.CanDrag` 三态：缓存未知→true、`Exists:true`→true、`Exists:false`→false、
+     `Invalidate` 后回到 true；无路径/文本条目→false。
+   - `BarCard.HasOriginal` 变更通知：true→false 发一次 `HasOriginal`，重复赋值静默。
+   - `BarCardContainer.RebuildsTray`：`HasOriginal`/`ProtectionVisibility` 触发、其余不触发；
+     并驱动真实 `ActionTray.Configure`+`Open` 验证原图在时托盘含「打开/定位」、翻成
+     `HasOriginal=false` 重配后不再含而仍有「复制」。
+   - `BarWindow.ActionsFor`：`HasOriginal` true→false 后 `open`/`locate` 消失、`copy` 保留。
+   - `PreviewWindow.KindHeader` 与 `ApplyOriginalVerdict`：`Exists:false` 标题变
+     「… · 原图已不在，这是缩略图」，`Exists:true` 还原；非图片条目永不带该注记。
+   - `FileExistenceCache` 既有语义测试不动。
 
 ## 缓存回填语义
 
@@ -87,10 +97,11 @@ OneDrive 占位目录。普通本机 NVMe 上 `File.Exists` 约 0.1–0.5 ms/次
 | 项 | 结果 |
 | --- | --- |
 | `dotnet build Shiyu.sln -c Release` | 0 警告 0 错误 |
-| `dotnet test Shiyu.sln -c Release --no-build` | Core 2819 / App 211 / Windows 93 全绿 |
-| `dotnet build src/Shiyu.App -c Debug` + App 测试 | 0 警告 0 错误；App 219 全绿（含新 4 项） |
+| `dotnet test Shiyu.sln -c Release --no-build` | Core 2819 / App 220 / Windows 93 全绿 |
+| `dotnet build src/Shiyu.App -c Debug` + App 测试 | 0 警告 0 错误；App 224 全绿（含新 9 项） |
 | 静态检查 `no-silent-catch` / `no-hardcoded-tokens` / `scan-release-overrides` | 全 clean |
-| 探针 `run-all.ps1 -SkipCoexistence -Strict -Name "library-layout,library,library-ai,interactions,recording,bar-sharp,bar-newest,preview-decode-cost,preview-churn"` | **PASS 150 / FAIL 0 / SKIP 0**（96s）；`bar-sharp` 含 expired 原图 → 缩略图 320px、其余原图锐化均通过 |
+| 探针（收窄集）`-Name "library-layout,library,library-ai,interactions,recording,bar-sharp,bar-newest,preview-decode-cost,preview-churn"` | **PASS 150 / FAIL 0 / SKIP 0**（96s） |
+| 探针（硬化后广集）`-Name "bar-sharp,bar-newest,preview-image,preview-decode-cost,preview-churn,library-layout,library,library-ai,interactions,recording,shortcuts"` | **PASS 184 / FAIL 0 / SKIP 0**（109s）；含 `preview-image`（原图锐化/无退回缩略图/0 seam）与 `shortcuts` |
 
 探针命令（Debug 构建，隔离数据目录由探针脚本自建在 `%TEMP%\shiyu-probe-run`）：
 
@@ -118,8 +129,12 @@ dotnet run --project "$env:TEMP\10wh-static2-smbtest" -c Release
   窗口通常是一次后台探测（毫秒级本地盘；慢盘上到探测落地为止）；不阻塞 UI。
 - **显式动作仍真实检查**：`PasteEntryTo` / `WriteCard` / 拖出原图 / copy-image 在
   离线 UNC 上仍可能各阻塞一次 SMB 超时（用户主动触发、一次性，非热路径）。
-- **历史列表拖出允许「未知」**：`CanDrag` 在缓存未知时为 true；若原图恰在拖出瞬间
-  已丢失，拖放结果可能为空/失败，而不是静默拒绝。
+- **历史列表拖出**：`CanDrag` 在缓存未知时为 true（列表构建不触盘）；真正开始拖拽
+  时缓存未知会做一次真实 `File.Exists` 并写回缓存——丢失则提示「原图已不在，无法
+  拖出。」。慢盘上这一次（且仅首次）可能等一次 SMB 超时，但不再每鼠标移动都查。
+- **托盘/标题回填**：`HasOriginal` 变化经 `BarCardContainer.OnCardChanged`（已测
+  `RebuildsTray`）触发 `PrepareTray` 重建按钮；预览标题经 `ApplyOriginalVerdict`
+  同步更新（均已由 `FileProbeWiringTests` 钉住）。
 - **未覆盖**：`OcrModule`（后台线程）、`BackupArchive`/导出（后台/一次性）、
   探针自身的 `File.Exists` 断言；`FileExistenceCache` 的 TTL/容量策略未改（另案）。
 - `LibraryWindow` 探针构造不传 `fileProbe` 时自建独立缓存（与现状一致，测试/探针兼容）。

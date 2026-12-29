@@ -210,7 +210,7 @@ internal sealed partial class BarCardContainer : ListBoxItem
     /// </summary>
     private void OnCardChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(BarCard.ProtectionVisibility) or nameof(BarCard.HasOriginal))
+        if (RebuildsTray(e.PropertyName))
         {
             PrepareTray();
         }
@@ -219,6 +219,14 @@ internal sealed partial class BarCardContainer : ListBoxItem
             host.ApplyKeyHintsTo(_subscribed, Tree.FindDescendant<RowKeyBadge>(this), null);
         }
     }
+
+    /// <summary>
+    /// A card change that alters the hover tray's buttons. The protection
+    /// visibility and the original's existence both decide which actions are
+    /// offered, so either has to reconfigure the tray on the same row.
+    /// </summary>
+    internal static bool RebuildsTray(string? propertyName)
+        => propertyName is nameof(BarCard.ProtectionVisibility) or nameof(BarCard.HasOriginal);
 }
 
 /// <summary>

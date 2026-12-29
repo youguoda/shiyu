@@ -1480,10 +1480,19 @@ internal partial class PreviewWindow : Window
     }
 
     /// <summary>Header label for the shown card, including the missing-original note.</summary>
-    private void ShowKindText(BarCard card)
-        => KindText.Text = card.Kind == EntryKind.Image && !card.HasOriginal
+    internal static string KindHeader(BarCard card)
+        => card.Kind == EntryKind.Image && !card.HasOriginal
             ? card.KindText + " · 原图已不在，这是缩略图"
             : card.KindText;
+
+    private void ShowKindText(BarCard card) => KindText.Text = KindHeader(card);
+
+    /// <summary>Lands a background existence verdict on the shown card and its header.</summary>
+    internal void ApplyOriginalVerdict(BarCard card, bool exists)
+    {
+        card.HasOriginal = exists;
+        ShowKindText(card);
+    }
 
     /// <summary>
     /// Originals decoded moments ago, newest first, by path and decode size.
@@ -1540,8 +1549,7 @@ internal partial class PreviewWindow : Window
         // show the header note right away.
         if (_fileProbe.Lookup(path) is { Exists: false })
         {
-            card.HasOriginal = false;
-            ShowKindText(card);
+            ApplyOriginalVerdict(card, exists: false);
             return;
         }
 
@@ -1563,8 +1571,7 @@ internal partial class PreviewWindow : Window
                     return;
                 }
 
-                card.HasOriginal = file;
-                ShowKindText(card);
+                ApplyOriginalVerdict(card, file);
             });
 
             if (!file)

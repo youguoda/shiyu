@@ -1280,14 +1280,33 @@ public partial class LibraryWindow : Window
             return;
         }
 
+        if (item.OriginalPath is not { Length: > 0 } original)
+        {
+            return;
+        }
+
         // The row's flag was decided when the list was built from the shared
         // cache; re-read it here in memory in case a later view (the detail
         // pane, the preview) learned the original is gone since. Never touches
-        // the disk: dragging must not wait out an SMB timeout.
-        if (item.OriginalPath is not { Length: > 0 } original
-            || _fileProbe.Lookup(original) is { Exists: false })
+        // the disk while the cache has a verdict. A drag is a user gesture, so
+        // the one case the cache cannot answer — no verdict yet — pays a
+        // single real check here, teaches the cache, and refuses with a toast
+        // instead of starting an empty drag towards a file that is gone.
+        var verdict = _fileProbe.Lookup(original);
+        if (verdict is { Exists: false })
         {
             return;
+        }
+
+        if (verdict is null)
+        {
+            var exists = File.Exists(original);
+            _fileProbe.Record(original, exists, isDirectory: false);
+            if (!exists)
+            {
+                ShowLightFeedback("原图已不在，无法拖出。");
+                return;
+            }
         }
 
         var files = new System.Collections.Specialized.StringCollection { original };
