@@ -45,14 +45,15 @@ function Find-BlockEnd {
                 break
             }
             '"' {
-                # String literal (regular or verbatim): both use "" escaping.
+                # Regular string: backslash escapes; verbatim @"..." doubles quotes.
+                $verbatim = $i -gt 0 -and $Text[$i - 1] -eq '@'
                 $i++
                 while ($i -lt $length) {
                     if ($Text[$i] -eq '"') {
-                        if ($i + 1 -lt $length -and $Text[$i + 1] -eq '"') { $i += 2; continue }
+                        if ($verbatim -and $i + 1 -lt $length -and $Text[$i + 1] -eq '"') { $i += 2; continue }
                         break
                     }
-                    if ($Text[$i] -eq '`') { $i++ }  # escaped char in a regular string
+                    if (-not $verbatim -and $Text[$i] -eq '\') { $i++ }  # backslash escape in a regular string
                     $i++
                 }
                 break

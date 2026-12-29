@@ -52,8 +52,8 @@ function Check([string]$What, [bool]$Ok) {
 $tasks = if ($WithDesktopIcon) { 'desktopicon' } else { '' }
 $log = $dir + '.log'
 $p = Start-Process -FilePath $Setup -Wait -PassThru -ArgumentList @(
-    '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$dir", "/TASKS=$tasks",
-    '/SMOKEWINBUILD=19045', "/LOG=$log")
+    '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', ('/DIR="' + $dir.TrimEnd('\') + '"'), "/TASKS=$tasks",
+    '/SMOKEWINBUILD=19045', ('/LOG="' + $log + '"'))
 Check "setup exits 0 (got $($p.ExitCode))" ($p.ExitCode -eq 0)
 Check 'Shiyu.App.exe is in the chosen folder' (Test-Path (Join-Path $dir 'Shiyu.App.exe'))
 Check 'the uninstaller is there' (Test-Path (Join-Path $dir 'unins000.exe'))

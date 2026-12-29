@@ -59,7 +59,7 @@
 | 视觉矩阵 | `tools/probes/visual-matrix.ps1`：按 `docs/visual-test-plan.md` 的 A1–G 场景逐张截图到 `%TEMP%\shiyu-visual`；PASS 只表示"拍到了图"，判断靠人看图 | 25 场景 | 分钟 | 手动；不在 `run-all`，无定时 |
 | 场景探针 | `probe-reverse`（真记事本回贴）、`probe-capture-restore`（6 个剪贴板争用场景） | 2 | 分钟 | 手动，需无人在场、无正式实例 |
 | 网络契约 | `probe-free-engines`（直连 / 代理两路、每种语言一次） | 1 | 分钟 | 发布清单 |
-| 安装与发布 | `tools/installer/smoke-installer.ps1`（静默装 → 查 → 删数据 → 静默卸）；`release.yml` 发布前用公钥复验签名；`ReleasePackagingDrillTests` | — | 分钟 | CI 每次推送 + 发布阻断 |
+| 安装与发布 | `tools/installer/smoke-installer.ps1`（静默装 → 查 → 删数据 → 静默卸）；`release.yml` 发布前用公钥复验签名；`ReleasePackagingDrillTests`（普通本地测试按环境变量 opt-in；`ci.yml` 的 installer job 与 `release.yml` 用临时 EC256 密钥 + `SHIYU_DRILL_REQUIRED=1` 真跑 3 个断言） | — | 分钟 | CI 每次推送 + 发布阻断 |
 | 性能 | `tools/benchmarks/storage-bench.ps1`（10 万条：启动 / 搜索 / 入库 / v11 升级）、`measure-cold-summon.ps1`、`probe-stream-jank`（输入等待 max ≤ 150 ms、p95 ≤ 50 ms） | 3 | 分钟 | 只有 stream-jank 在 run-all 里 |
 | 人工验收 | `docs/manual-test-v5.md`（35 项）、`v6.md`（54 项，按票分节）；`release-checklist.md` | 89 项 | 小时 | 票 ready-for-human → done |
 
