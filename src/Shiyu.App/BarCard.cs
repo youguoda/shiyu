@@ -129,7 +129,24 @@ internal sealed class BarCard : INotifyPropertyChanged
 
     public string? OriginalPath { get; init; }
 
-    public bool HasOriginal { get; init; }
+    private bool _hasOriginal;
+
+    /// <summary>
+    /// Whether the original image is on disk. Seeded from the shared
+    /// <see cref="FileExistenceCache"/> (unknown renders as alive) and
+    /// corrected in place when a background probe lands (O-36): the render
+    /// path never waits on an SMB timeout for an image card.
+    /// </summary>
+    public bool HasOriginal
+    {
+        get => _hasOriginal;
+        set
+        {
+            if (_hasOriginal == value) return;
+            _hasOriginal = value;
+            Changed(nameof(HasOriginal));
+        }
+    }
 
     public EntrySubtype Subtype { get; init; }
 

@@ -63,6 +63,13 @@ internal partial class BarWindow
                 ? candidate
                 : null;
 
+        // 图片原图的存在性同样走缓存（O-36 补漏）：未知按「在」渲染，后台
+        // FileStatusBatch 探到真结果后由 PatchExistence 原地改正。
+        FileVerdict? originalVerdict = entry.Kind == EntryKind.Image
+            && entry.OriginalPath is { Length: > 0 } originalPath
+                ? paths.Read(originalPath)
+                : null;
+
         var card = new BarCard
         {
             Id = entry.Id,
@@ -109,7 +116,9 @@ internal partial class BarWindow
             ShowIcon = _settings.ShowSourceIcons,
             Thumbnail = null,
             OriginalPath = entry.OriginalPath,
-            HasOriginal = entry.HasOriginal,
+            HasOriginal = entry.Kind == EntryKind.Image
+                && entry.OriginalPath is { Length: > 0 }
+                && originalVerdict?.Exists != false,
             Subtype = entry.Subtype,
             Files = entry.Files,
             Favorite = entry.Favorite,
@@ -450,6 +459,12 @@ internal partial class BarWindow
 
         foreach (var card in _pinned.Concat(_cards))
         {
+            if (card.Kind == EntryKind.Image && card.OriginalPath is { Length: > 0 } originalPath
+                && verdicts.TryGetValue(originalPath, out var originalVerdict))
+            {
+                card.HasOriginal = originalVerdict.Exists;
+            }
+
             if (card.Kind != EntryKind.Files)
             {
                 continue;

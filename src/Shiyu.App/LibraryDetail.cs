@@ -248,13 +248,20 @@ public partial class LibraryWindow
             decode = PreviewSizing.DecodeSize(entry.ImageWidth, entry.ImageHeight, display, scale);
         }
 
-        var original = entry.HasOriginal ? entry.OriginalPath : null;
+        // The existence check moves into the background task (O-36): the
+        // original can live on a slow or offline drive, and this method runs
+        // on the UI thread as the selection changes. The verdict is recorded
+        // in the shared cache for the next render.
+        var originalPath = entry.OriginalPath;
         var thumbnail = entry.ThumbnailPng;
         var dispatcher = Dispatcher;
+        var probe = _fileProbe;
 
         Task.Run(() =>
         {
-            var source = original is { Length: > 0 } path ? DecodeImageFile(path, decode.Width, decode.Height) : null;
+            var source = originalPath is { Length: > 0 } path && OriginalPresent(path, probe)
+                ? DecodeImageFile(path, decode.Width, decode.Height)
+                : null;
             source ??= AppIconCache.Decode(thumbnail, 480);
 
             dispatcher.BeginInvoke(() =>
@@ -274,6 +281,14 @@ public partial class LibraryWindow
                 target.Source = source;
             });
         });
+    }
+
+    /// <summary>Reads the original's existence off the UI thread and teaches the shared cache.</summary>
+    private static bool OriginalPresent(string path, FileExistenceCache probe)
+    {
+        var present = File.Exists(path);
+        probe.Record(path, present, isDirectory: false);
+        return present;
     }
 
     /// <summary>

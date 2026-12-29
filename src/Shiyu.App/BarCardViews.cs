@@ -210,7 +210,7 @@ internal sealed partial class BarCardContainer : ListBoxItem
     /// </summary>
     private void OnCardChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(BarCard.ProtectionVisibility))
+        if (e.PropertyName is nameof(BarCard.ProtectionVisibility) or nameof(BarCard.HasOriginal))
         {
             PrepareTray();
         }

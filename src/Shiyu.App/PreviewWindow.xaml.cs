@@ -1363,10 +1363,10 @@ internal partial class PreviewWindow : Window
         // 800×500"); appending it here again printed it twice. An image whose
         // original is gone (cleared by the retention period, say) can only
         // show its 240-pixel thumbnail: the header says so, rather than
-        // leaving the blur unexplained.
-        KindText.Text = card.Kind == EntryKind.Image && !card.HasOriginal
-            ? card.KindText + " · 原图已不在，这是缩略图"
-            : card.KindText;
+        // leaving the blur unexplained. The flag comes from the shared
+        // FileExistenceCache (O-36): unknown renders as alive and the
+        // background check in LoadOriginalBehind corrects the header.
+        ShowKindText(card);
         WhenText.Text = card.WhenText;
 
         TextHost.Visibility = card.Kind == EntryKind.Text ? Visibility.Visible : Visibility.Collapsed;
@@ -1479,6 +1479,12 @@ internal partial class PreviewWindow : Window
         name.ToolTip = dead ? "路径不存在" : null;
     }
 
+    /// <summary>Header label for the shown card, including the missing-original note.</summary>
+    private void ShowKindText(BarCard card)
+        => KindText.Text = card.Kind == EntryKind.Image && !card.HasOriginal
+            ? card.KindText + " · 原图已不在，这是缩略图"
+            : card.KindText;
+
     /// <summary>
     /// Originals decoded moments ago, newest first, by path and decode size.
     /// A few only — each is up to a few megabytes — enough for Space let go
@@ -1529,6 +1535,16 @@ internal partial class PreviewWindow : Window
             return;
         }
 
+        // A fresh verdict already says the original is gone (retention runs
+        // once; the path never comes back): skip the redundant disk probe and
+        // show the header note right away.
+        if (_fileProbe.Lookup(path) is { Exists: false })
+        {
+            card.HasOriginal = false;
+            ShowKindText(card);
+            return;
+        }
+
         var wanted = card.Id;
         var generation = _backfills.Epoch;
         var dispatcher = Dispatcher;
@@ -1537,6 +1553,19 @@ internal partial class PreviewWindow : Window
         {
             var file = File.Exists(path);
             _fileProbe.Record(path, file, isDirectory: false);
+
+            // The verdict lands on the card and the header: a missing original
+            // gets the explanation, a stale cached miss is corrected.
+            dispatcher.BeginInvoke(() =>
+            {
+                if (!ReferenceEquals(_shown, card))
+                {
+                    return;
+                }
+
+                card.HasOriginal = file;
+                ShowKindText(card);
+            });
 
             if (!file)
             {
