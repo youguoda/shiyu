@@ -1139,26 +1139,33 @@ internal partial class BarWindow
         var files = ProbeFindCard(card => card.Kind == EntryKind.Files);
         if (text is null || image is null || files is null)
         {
-            return "churn|cards=False\n";
+            // 种子不对就没有测到任何东西：照实写 cards=False，并让脚本能从 error| 行看出原因。
+            return ChurnCardsLines(text is not null, image is not null, files is not null);
         }
 
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
-        var process = Process.GetCurrentProcess();
+        using var process = Process.GetCurrentProcess();
+        // Process caches its counters: without Refresh() the "after" reads would just repeat the
+        // "before" snapshot and both deltas would always be 0 (audit appp02-F004).
+        process.Refresh();
         var wsBefore = process.WorkingSet64;
         var handlesBefore = process.HandleCount;
         var gcBefore = GC.GetTotalMemory(false);
 
+        var cycles = 0;
+        var failedCycle = -1;
         for (var cycle = 0; cycle < 30; cycle++)
         {
             var card = (cycle % 3) switch { 0 => text, 1 => image, _ => files };
             if (!await ProbeShowPreviewForAsync(card))
             {
-                log.AppendLine(FormattableString.Invariant($"churn|cycle={cycle}|visible=False"));
+                failedCycle = cycle;
                 break;
             }
 
+            cycles++;
             await ProbeSettleAsync();
             await ClosePreviewAsync();
             await Task.Delay(60);
@@ -1168,17 +1175,34 @@ internal partial class BarWindow
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
+        process.Refresh();
         var wsAfter = process.WorkingSet64;
         var handlesAfter = process.HandleCount;
         var gcAfter = GC.GetTotalMemory(false);
-        var gcBeforeMb = gcBefore / 1048576.0;
-        var gcAfterMb = gcAfter / 1048576.0;
-        var wsBeforeMb = wsBefore / 1048576.0;
-        var wsAfterMb = wsAfter / 1048576.0;
-        var wsDeltaMb = (wsAfter - wsBefore) / 1048576.0;
-        log.AppendLine(FormattableString.Invariant(
-            $"churn|cycles=30|wsBeforeMB={wsBeforeMb:F0}|wsAfterMB={wsAfterMb:F0}|wsDeltaMB={wsDeltaMb:F0}|gcBeforeMB={gcBeforeMb:F0}|gcAfterMB={gcAfterMb:F0}|handlesBefore={handlesBefore}|handlesDelta={handlesAfter - handlesBefore}|originals={_preview?.ProbeOriginalsCount ?? -1}"));
+        log.AppendLine(ChurnSummaryLine(cycles, cards: true, visible: failedCycle < 0, failedCycle,
+            wsBefore, wsAfter, handlesBefore, handlesAfter, gcBefore, gcAfter,
+            _preview?.ProbeOriginalsCount ?? -1));
+        if (failedCycle >= 0)
+        {
+            // 「done 且无 error|」在脚本里等于流程完成；可见性失败必须留下 error| 行，
+            // 否则会像以前一样仍报 flow:churn-completes PASS（审计 probes01-F004）。
+            log.AppendLine(FormattableString.Invariant($"error|churn-visible|cycle={failedCycle}"));
+        }
+
         return log.ToString();
     }
+
+    /// <summary>preview-churn 的汇总行：cycles 是实际完整跑过的轮数，不是写死的 30。</summary>
+    internal static string ChurnSummaryLine(int cycles, bool cards, bool visible, int failedCycle,
+        long wsBefore, long wsAfter, long handlesBefore, long handlesAfter,
+        long gcBefore, long gcAfter, int originals)
+        => FormattableString.Invariant(
+            $"churn|cycles={cycles}|cards={cards}|visible={visible}|failedCycle={failedCycle}|wsBeforeMB={wsBefore / 1048576.0:F0}|wsAfterMB={wsAfter / 1048576.0:F0}|wsDeltaMB={(wsAfter - wsBefore) / 1048576.0:F0}|gcBeforeMB={gcBefore / 1048576.0:F0}|gcAfterMB={gcAfter / 1048576.0:F0}|handlesBefore={handlesBefore}|handlesDelta={handlesAfter - handlesBefore}|originals={originals}");
+
+    /// <summary>preview-churn 种子漂移（三张卡没找齐）时的日志：cards=False 加 error| 原因行。</summary>
+    internal static string ChurnCardsLines(bool hasText, bool hasImage, bool hasFiles)
+        => "churn|cycles=0|cards=False|visible=False|failedCycle=-1" + Environment.NewLine
+            + FormattableString.Invariant(
+                $"error|churn-cards|text={hasText}|image={hasImage}|files={hasFiles}") + Environment.NewLine;
 }
 #endif

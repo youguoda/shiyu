@@ -142,8 +142,8 @@
 | 文件 | 条数 | 覆盖 |
 |---|---|---|
 | PreviewPolicyTests | 28 | 悬停预览的完整开/转/收时序状态机 |
-| PreviewPlacementTests 5 / PreviewSizingTests 16 / PreviewTeachingTests 4 / PreviewImageTransformTests 4 / CardImageFitTests 6 | | 预览摆放、尺寸、教学行、图片缩放算术 |
-| WorkbenchChipsTests | 7 | 每形态动作芯片表 |
+| PreviewPlacementTests 5 / PreviewSizingTests 16 / PreviewTeachingTests 4 / CardImageFitTests 6 | | 预览摆放、尺寸、教学行、图片缩放算术 |
+| WorkbenchChipsTests | 8 | 每形态动作芯片表 |
 | BarPlacementTests 3 / BarRefreshPolicyTests 11 / BarKeyboardTests 5 / ZBandTests 2 | | 窄条摆放、刷新策略、按键路由（搜索 vs 选中）、Z 序 |
 | HoverActionTests 11 / WinVFilterTests 11 | | 悬停动作与 Win+V 筛选 |
 | MotionTokenTests 4 / DesignTokenTests 10 | | 动效时长与设计令牌 |

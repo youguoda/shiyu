@@ -42,6 +42,44 @@ function Add-RunnerFailure([string]$Source, [string]$Detail) {
     Write-Host "  [FAIL] runner:$Source - $Detail"
 }
 
+# --- coexistence: which processes count as the user's real instance ---------
+# A "user" instance is any Shiyu.App process NOT running from this worktree's
+# own build tree. The old filter dropped every process whose path matched
+# '*guodapro-wt*', which was wrong: that older checkout is where real non-probe
+# instances run from, so they were missed and the same-dir rejection test's
+# broadcast popped the user's SETTINGS window (App.xaml.cs AnotherInstanceStarted
+# -> ShowSettings). The prefix is computed from this script's location instead
+# of a literal: tools\probes -> the current worktree root. Anything under that
+# root (this worktree's Debug/Release build, including a leftover probe of this
+# worktree) is excluded; everything else - the installed build, the older
+# guodapro-wt checkout, the main checkout, any other path - counts as the user.
+# A null/unreadable Path is counted as the user (conservative: SKIP only). A
+# custom -Exe outside this worktree is NOT excluded by exact path: a normally
+# launched user instance running that same exe would otherwise be missed - a
+# leftover probe there can only make coexistence skip.
+function Get-WorktreeRoot {
+    return [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..')).TrimEnd('\')
+}
+
+function Test-UserShiyuProcess {
+    param($Process, [string]$WorktreeRoot)
+    if (-not $Process) { return $false }
+    $exePath = $null
+    try { $exePath = $Process.Path } catch { $exePath = $null }
+    if ([string]::IsNullOrWhiteSpace($exePath)) { return $true }
+    if ([string]::IsNullOrWhiteSpace($WorktreeRoot)) { return $true }
+    try { $path = [IO.Path]::GetFullPath($exePath) } catch { return $true }
+    $prefix = $WorktreeRoot.TrimEnd('\') + '\'
+    if ($path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return $true
+}
+
+function Get-CoexistenceUserInstances {
+    param([string]$WorktreeRoot = (Get-WorktreeRoot))
+    return @(Get-Process -Name 'Shiyu.App' -ErrorAction SilentlyContinue |
+        Where-Object { Test-UserShiyuProcess -Process $_ -WorktreeRoot $WorktreeRoot })
+}
+
 # --- coexistence with the user's real instance -------------------------------
 
 function Invoke-CoexistenceChecks {
@@ -51,7 +89,7 @@ function Invoke-CoexistenceChecks {
     #    someone else - that is what "running beside the user's instance"
     #    means. The caller holds Local\Shiyu for the duration.
     $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\coexist'
-    & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir | Out-Null
+    & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
     $probe = Start-ProbeApp -Exe $Exe -DataDir $dataDir -Cmd ''
     try {
         Start-Sleep -Seconds 5
@@ -67,11 +105,11 @@ function Invoke-CoexistenceChecks {
 
     # 2. Two probes on the SAME directory must still reject each other.
     #    A second probe broadcasts "another instance" on its way out, which
-    #    would pop the library window of any REAL running instance - so this
-    #    check is skipped whenever a Shiyu process from outside this
-    #    worktree is running.
-    $userRunning = @(Get-Process -Name 'Shiyu.App' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and $_.Path -notlike '*guodapro-wt*' })
+    #    would pop the SETTINGS window (App.xaml.cs AnotherInstanceStarted ->
+    #    shell.ShowSettings) of any REAL running instance - so this check is
+    #    skipped whenever a non-probe Shiyu.App instance is running, from any
+    #    checkout (including the older guodapro-wt and installed builds).
+    $userRunning = @(Get-CoexistenceUserInstances)
     if ($userRunning.Count -gt 0) {
         $null = $all.Add([pscustomobject]@{
             Check = 'coexistence:probe-mutex-per-dir'

@@ -57,17 +57,11 @@ internal static class Backdrop
     /// <summary>
     /// Attaches a material to a window for its whole lifetime and re-applies it
     /// whenever the theme moves. Safe to call from the constructor: the DWM
-    /// work waits for the handle to exist.
-    /// </summary>
-    public static void Attach(Window window, Func<BackdropKind> kind)
-        => Attach(window, kind, applied: null);
-
-    /// <summary>
-    /// <see cref="Attach(Window, Func{BackdropKind})"/> plus the verdict:
-    /// <paramref name="applied"/> fires with true once DWM has accepted the
-    /// shell attributes (rounding, and the material when one was asked for),
-    /// or with false when this system will not paint them and the window is
-    /// on its own — the overlay shells' cue to draw their fallback chrome.
+    /// work waits for the handle to exist. <paramref name="applied"/> fires
+    /// with true once DWM has accepted the shell attributes (rounding, and the
+    /// material when one was asked for), or with false when this system will
+    /// not paint them and the window is on its own — the overlay shells' cue
+    /// to draw their fallback chrome.
     /// </summary>
     public static void Attach(Window window, Func<BackdropKind> kind, Action<bool>? applied)
     {

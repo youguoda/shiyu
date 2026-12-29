@@ -1,5 +1,7 @@
 using System.Net.Http;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Text.RegularExpressions;
 using Shiyu.Core;
 
 namespace Shiyu.Core.Tests;
@@ -40,6 +42,64 @@ public class TranslationUserErrorTests
         Assert.Equal("服务响应超时|网络较慢或服务繁忙。", TitleAndDetail(error));
         Assert.True(error.ShowRetry);
         Assert.False(error.ShowSettings);
+    }
+
+    [Fact]
+    public void Localized_authentication_failures_map_to_security_by_runtime_type()
+    {
+        // core04-F001: the guard used a non-existent "System.Net.Security.AuthenticationException"
+        // name. The real type lives in System.Net.Security but is named
+        // System.Security.Authentication.AuthenticationException; a localized message carries
+        // no SSL/TLS/certificate keyword for the regex fallback to catch.
+        Assert.Equal(
+            "System.Security.Authentication.AuthenticationException",
+            typeof(AuthenticationException).FullName);
+        Assert.NotEqual(
+            "System.Net.Security.AuthenticationException",
+            typeof(AuthenticationException).FullName);
+
+        var plain = "远程连接已关闭。";
+        Assert.False(Regex.IsMatch(plain, "SSL|TLS|certificate", RegexOptions.IgnoreCase));
+
+        var direct = TranslationUserErrorMapper.Describe(
+            new AuthenticationException(plain), plain);
+        var wrapped = TranslationUserErrorMapper.Describe(
+            new TranslationFailedException(
+                "翻译失败：" + plain, new HttpRequestException("boom", new AuthenticationException(plain))),
+            "翻译失败：" + plain);
+
+        foreach (var error in new[] { direct, wrapped })
+        {
+            Assert.Equal(TranslationErrorKind.Security, error.Kind);
+            Assert.Equal("无法建立安全连接", error.Title);
+            Assert.True(error.ShowRetry);
+            Assert.True(error.ShowSettings);
+            Assert.Contains("AuthenticationException", error.Raw);
+        }
+    }
+
+    [Fact]
+    public void A_keyword_free_failure_of_another_type_does_not_become_security()
+    {
+        var plain = "远程连接已关闭。";
+
+        var error = TranslationUserErrorMapper.Describe(new InvalidOperationException(plain), plain);
+
+        Assert.Equal(TranslationErrorKind.Other, error.Kind);
+        Assert.NotEqual("无法建立安全连接", error.Title);
+    }
+
+    [Theory]
+    [InlineData("The SSL connection could not be established.")]
+    [InlineData("The request was aborted: Could not create SSL/TLS secure channel.")]
+    [InlineData("certificate verify failed")]
+    public void The_keyword_fallback_still_recognises_security_messages(string message)
+    {
+        // core04-F001 keeps the wording fallback for failures that are not
+        // AuthenticationException (proxy/cert wrappers and older transports).
+        var error = TranslationUserErrorMapper.Describe(new InvalidOperationException(message), message);
+
+        Assert.Equal(TranslationErrorKind.Security, error.Kind);
     }
 
     [Fact]

@@ -53,14 +53,14 @@ public sealed partial class EntryStore
         {
             // Text entries predate images, so they default to kind 0 and carry
             // no thumbnail or original — exactly what an existing row means.
-            Execute("ALTER TABLE entries ADD COLUMN kind INTEGER NOT NULL DEFAULT 0;");
-            Execute("ALTER TABLE entries ADD COLUMN thumbnail BLOB NULL;");
-            Execute("ALTER TABLE entries ADD COLUMN original_path TEXT NULL;");
+            AddColumn("kind", "INTEGER NOT NULL DEFAULT 0");
+            AddColumn("thumbnail", "BLOB NULL");
+            AddColumn("original_path", "TEXT NULL");
         }
 
         if (from < 3)
         {
-            Execute("ALTER TABLE entries ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;");
+            AddColumn("pinned", "INTEGER NOT NULL DEFAULT 0");
 
             // Tags are their own rows rather than a comma-separated column, so
             // renaming one is a single update and filtering by one is an index
@@ -99,22 +99,22 @@ public sealed partial class EntryStore
         {
             // What a text entry is — link, email, colour, path — recorded at
             // write time so lists and filters never re-derive it per row.
-            Execute("ALTER TABLE entries ADD COLUMN sub_type TEXT NULL;");
+            AddColumn("sub_type", "TEXT NULL");
         }
 
         if (from < 6)
         {
             // The formatted forms of a rich copy, kept for pasting back with
             // formatting. Existing rows have none, and stay as they are.
-            Execute("ALTER TABLE entries ADD COLUMN html TEXT NULL;");
-            Execute("ALTER TABLE entries ADD COLUMN rtf TEXT NULL;");
+            AddColumn("html", "TEXT NULL");
+            AddColumn("rtf", "TEXT NULL");
         }
 
         if (from < 7)
         {
             // A file copy's paths, newline-joined and capped. Existing rows
             // have none, and stay as they are.
-            Execute("ALTER TABLE entries ADD COLUMN files TEXT NULL;");
+            AddColumn("files", "TEXT NULL");
         }
 
         if (from < 8)
@@ -122,9 +122,9 @@ public sealed partial class EntryStore
             // Organisation, not content: a favourite belongs to a collection
             // without moving; a note is the entry's public face; a use count
             // remembers how often the entry came back.
-            Execute("ALTER TABLE entries ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;");
-            Execute("ALTER TABLE entries ADD COLUMN note TEXT NULL;");
-            Execute("ALTER TABLE entries ADD COLUMN use_count INTEGER NOT NULL DEFAULT 0;");
+            AddColumn("favorite", "INTEGER NOT NULL DEFAULT 0");
+            AddColumn("note", "TEXT NULL");
+            AddColumn("use_count", "INTEGER NOT NULL DEFAULT 0");
         }
 
         if (from < 9)
@@ -142,7 +142,7 @@ public sealed partial class EntryStore
                     hidden   INTEGER NOT NULL DEFAULT 0
                 );
                 """);
-            Execute("ALTER TABLE entries ADD COLUMN group_id INTEGER NULL REFERENCES groups(id) ON DELETE SET NULL;");
+            AddColumn("group_id", "INTEGER NULL REFERENCES groups(id) ON DELETE SET NULL");
             Execute("CREATE INDEX IF NOT EXISTS idx_entries_group ON entries (group_id);");
         }
 
@@ -151,7 +151,7 @@ public sealed partial class EntryStore
             // A translation the user chose to keep, linked to the entry it
             // came from. The link is a reference, not a leash: delete the
             // original and the translation stays, merely unlinked.
-            Execute("ALTER TABLE entries ADD COLUMN translated_from INTEGER NULL REFERENCES entries(id) ON DELETE SET NULL;");
+            AddColumn("translated_from", "INTEGER NULL REFERENCES entries(id) ON DELETE SET NULL");
         }
 
         if (from < 11)
@@ -160,8 +160,8 @@ public sealed partial class EntryStore
             // its final size from the database without loading a thing. Rows
             // that predate the column get theirs read back out of the
             // thumbnail header — same aspect, and it is already in the row.
-            Execute("ALTER TABLE entries ADD COLUMN image_width INTEGER NOT NULL DEFAULT 0;");
-            Execute("ALTER TABLE entries ADD COLUMN image_height INTEGER NOT NULL DEFAULT 0;");
+            AddColumn("image_width", "INTEGER NOT NULL DEFAULT 0");
+            AddColumn("image_height", "INTEGER NOT NULL DEFAULT 0");
             BackfillImageSizes();
         }
 
@@ -248,9 +248,9 @@ public sealed partial class EntryStore
         // Each step also tolerates a previous version resetting user_version.
         if (from < 18)
         {
-            if (!HasColumn("expression_original")) Execute("ALTER TABLE entries ADD COLUMN expression_original TEXT NULL;");
-            if (!HasColumn("expression_app")) Execute("ALTER TABLE entries ADD COLUMN expression_app TEXT NULL;");
-            if (!HasColumn("expression_term")) Execute("ALTER TABLE entries ADD COLUMN expression_term INTEGER NOT NULL DEFAULT 0;");
+            AddColumn("expression_original", "TEXT NULL");
+            AddColumn("expression_app", "TEXT NULL");
+            AddColumn("expression_term", "INTEGER NOT NULL DEFAULT 0");
             Execute("""
                 CREATE INDEX IF NOT EXISTS idx_entries_expression ON entries (pinned DESC, created_at DESC, id DESC)
                 WHERE expression_original IS NOT NULL;
@@ -541,8 +541,24 @@ public sealed partial class EntryStore
         var version = Convert.ToInt32(command.ExecuteScalar());
 
         // A database created before versioning began still has the original
-        // three columns and reports zero; treat it as version 1.
-        return version == 0 && HasColumn("kind") ? 2 : Math.Max(version, 1);
+        // four columns and reports zero; treat it as version 1.  A partially
+        // interrupted early migration may already have added `kind` (or more)
+        // while still reporting zero — stay at 1 and let the guarded steps
+        // fill in whatever is missing.  Only a complete image-era schema
+        // (v2: kind + thumbnail + original_path) is safe to start at 2.
+        return version == 0 && HasColumn("kind") && HasColumn("thumbnail") && HasColumn("original_path")
+            ? 2
+            : Math.Max(version, 1);
+    }
+
+    /// <summary>Adds a missing column; a previous crashed migration may
+    /// already have created it while user_version is still behind.</summary>
+    private void AddColumn(string name, string definition)
+    {
+        if (!HasColumn(name))
+        {
+            Execute($"ALTER TABLE entries ADD COLUMN {name} {definition};");
+        }
     }
 
     private bool HasColumn(string name, string table = "entries")

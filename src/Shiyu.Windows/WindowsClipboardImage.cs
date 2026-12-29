@@ -67,7 +67,7 @@ public sealed partial class WindowsClipboardImage : IClipboardImage
     }
 
     /// <summary>Requires the clipboard to already be open.</summary>
-    private static byte[]? ReadBytes(uint format)
+    internal static byte[]? ReadBytes(uint format)
     {
         var handle = NativeMethods.GetClipboardData(format);
         if (handle == IntPtr.Zero)

@@ -137,6 +137,7 @@ public sealed class UserDataRemovalTests : IDisposable
             Touch(Path.Combine(Moved, "hints.json")),
             Touch(Path.Combine(Moved, "images", "20261010-123456-a1b2c3.png")),
             Touch(Path.Combine(Moved, "logs", "shiyu-20261010.log")),
+            Touch(Path.Combine(Moved, "logs", "shiyu-20261010.log.1")),
             Touch(Path.Combine(Moved, "updates", "pending.json")),
             Touch(Path.Combine(Moved, "updates", "staged", "Shiyu.App.exe")),
         };
@@ -155,6 +156,19 @@ public sealed class UserDataRemovalTests : IDisposable
         Assert.All(shiyu, path => Assert.False(File.Exists(path), path));
         Assert.All(theirs, path => Assert.True(File.Exists(path), path));
         Assert.False(Directory.Exists(Path.Combine(Moved, "updates", "staged")));
+    }
+
+    [Fact]
+    public void A_moved_location_removes_a_rotated_daily_log_and_its_empty_folder()
+    {
+        Touch(Path.Combine(Moved, "history.db"));
+        Touch(Path.Combine(Moved, "logs", "shiyu-20261010.log.1"));
+
+        var failed = UserDataRemoval.Remove(DefaultRoot, Moved);
+
+        Assert.Empty(failed);
+        Assert.False(Directory.Exists(Path.Combine(Moved, "logs")));
+        Assert.False(Directory.Exists(Moved));
     }
 
     [Fact]

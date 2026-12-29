@@ -1,4 +1,5 @@
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -779,38 +780,75 @@ internal partial class BarWindow
     }
 
     /// <summary>
-    /// The success feedback: the pressed button becomes a tick for a second,
-    /// and — only if the user asked — a sound joins it.
+    /// A tray button's in-flight ✓/✗ feedback. Keyed per button so a second
+    /// click during the flash, or a tray close/reopen that keeps the same
+    /// buttons, can never make an older timer restore "✓" as if it were the
+    /// original glyph (appa01-F005).
     /// </summary>
-    private void Confirm(Button? button, bool succeeded)
+    private sealed class ConfirmFlash
+    {
+        public object? Original { get; init; }
+        public System.Windows.Threading.DispatcherTimer? Timer { get; set; }
+        public int Generation { get; set; }
+    }
+
+    private readonly ConditionalWeakTable<Button, ConfirmFlash> _confirmFlashes = new();
+
+    /// <summary>
+    /// The action feedback: the pressed button becomes ✓ or ✗ for a second
+    /// and then returns to its own glyph, and — only if the user asked — a
+    /// sound joins a success. The failure glyph used to stay forever, across
+    /// tray close/reopen, until the button was rebound.
+    /// </summary>
+    internal void Confirm(Button? button, bool succeeded)
     {
         if (button is null)
         {
             return;
         }
 
-        if (!succeeded)
-        {
-            button.Content = "✗";
-            return;
-        }
-
-        if (_settings.ActionSound)
+        if (succeeded && _settings.ActionSound)
         {
             System.Media.SystemSounds.Asterisk.Play();
         }
 
-        var glyph = button.Content;
-        button.Content = "✓";
+        var flash = _confirmFlashes.GetValue(button, b => new ConfirmFlash { Original = b.Content });
+        flash.Timer?.Stop();
+
+        // A repeat click while ✓/✗ is on screen reuses the face captured
+        // before the first flash instead of capturing the feedback glyph.
+        var generation = ++flash.Generation;
+        button.Content = succeeded ? "✓" : "✗";
 
         var restore = new System.Windows.Threading.DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(1),
         };
+        flash.Timer = restore;
         restore.Tick += (_, _) =>
         {
             restore.Stop();
-            button.Content = glyph;
+            if (flash.Generation != generation)
+            {
+                return;
+            }
+
+            flash.Timer = null;
+            _confirmFlashes.Remove(button);
+            button.Content = flash.Original;
+
+            // Ctrl may have been pressed or released during the flash: the
+            // tray skipped this button while it showed ✓/✗, so re-apply the
+            // current hint face to the restored glyph.
+            for (var parent = VisualTreeHelper.GetParent(button); parent is not null;
+                 parent = VisualTreeHelper.GetParent(parent))
+            {
+                if (parent is ActionTray tray)
+                {
+                    tray.ShowHints(_keyHintsOn);
+                    break;
+                }
+            }
         };
         restore.Start();
     }

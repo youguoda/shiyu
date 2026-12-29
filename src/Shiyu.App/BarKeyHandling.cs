@@ -137,12 +137,14 @@ internal partial class BarWindow
 
     private bool _keyHintsOn;
 
+    internal bool KeyHintsOn => _keyHintsOn;
+
     /// <summary>
     /// Hold Ctrl and every actionable icon swaps in place for the key that
     /// drives it — the whole keyboard model taught at the place it applies,
     /// for exactly as long as the user asks.
     /// </summary>
-    private void SetKeyHints(bool on)
+    internal void SetKeyHints(bool on)
     {
         if (_keyHintsOn == on)
         {
@@ -280,8 +282,14 @@ internal partial class BarWindow
     /// "every reason pays the same" invariant stays testable), minus the
     /// foreground restore the deliberate exits do.
     /// </summary>
-    private void HideAfterFocusLost()
+    internal void HideAfterFocusLost()
     {
+        // Losing focus may take the Ctrl key-up with it (Ctrl+Tab, another
+        // window stealing activation). Clear the hint state here, before the
+        // unpinned early exit used to skip it — otherwise badges and tray
+        // letters stay stale on the next summon (appa02-F002).
+        SetKeyHints(false);
+
         // Dismiss clears the flag itself; doing it here first keeps this path
         // terminal even if a re-entrant Deactivated arrives mid-hide.
         _summoned = false;
@@ -298,8 +306,18 @@ internal partial class BarWindow
         if (IsActive) target.Focus();
     }
 
-    private bool RouteCommandKey(KeyEventArgs e)
+    internal bool RouteCommandKey(KeyEventArgs e)
     {
+        // Holding Ctrl is the hint gesture itself. When focus is on a kind
+        // chip or the favourite star (a focusable ToggleButton), the command
+        // route below would swallow LeftCtrl/RightCtrl before OnPreviewKeyDown
+        // reaches SetKeyHints(true). Let modifier keys fall through; the
+        // Ctrl+letter shortcuts still take the button-owned route (ADR-0016).
+        if (e.Key is Key.LeftCtrl or Key.RightCtrl)
+        {
+            return false;
+        }
+
         var command = e.OriginalSource as ButtonBase;
         var modifiers = Keyboard.Modifiers;
         if (e.Key == Key.F6 && modifiers == ModifierKeys.None)

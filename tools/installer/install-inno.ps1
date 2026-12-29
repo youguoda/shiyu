@@ -25,7 +25,7 @@ $actual = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actual -ne $sha256) { throw "Inno Setup $version download does not match its pinned SHA-256 (got $actual)" }
 
 $p = Start-Process -FilePath $setup -Wait -PassThru -ArgumentList @(
-    '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/PORTABLE=1', "/DIR=$Destination", '/NOICONS')
+    '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/PORTABLE=1', ('/DIR="' + $Destination.TrimEnd('\') + '"'), '/NOICONS')
 Remove-Item $setup -Force -ErrorAction SilentlyContinue
 if ($p.ExitCode -ne 0 -or -not (Test-Path $iscc)) { throw "Inno Setup $version did not unpack (exit $($p.ExitCode))" }
 

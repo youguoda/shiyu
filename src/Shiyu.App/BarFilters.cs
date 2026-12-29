@@ -429,7 +429,6 @@ internal partial class BarWindow
             }
 
             var item = MenuChoice($"{group.Icon ?? "组"} {group.Name}", _selectedGroup == group.Id);
-            item.Tag = group.Id;
             item.Click += (_, _) =>
             {
                 _overflowPopup!.IsOpen = false;

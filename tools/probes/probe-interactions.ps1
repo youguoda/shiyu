@@ -15,7 +15,7 @@ try {
     if ($p) { Stop-ProbeApp $p }
 }
 
-$lines = if (Test-Path $log) { Get-Content $log -Encoding UTF8 } else { 'no log' }
+$lines = if (Test-Path $log) { @(Get-Content $log -Encoding UTF8) } else { @('no log') }
 $cases = [ordered]@{
     idleTray = 'unhovered row does not build a hidden set of buttons'
     trayHints = 'opening a tray with Ctrl held shows the correct actions without shifting the row'
@@ -52,8 +52,33 @@ $cases = [ordered]@{
     textRelease = 'a dismissed text preview releases the card and previous text'
     cardBodies = 'recycled rows construct only the active text, image or files body'
 }
+
+# Run-level gate (audit probes01-F005). The App logs one name=True/False line
+# per contract and appends error=<type>:<site> when the scenario throws; there is
+# no done marker. An error after every key was recorded true must still fail the
+# run, and so must a missing, truncated or malformed log. Individual rows keep
+# their own result so a single False is still attributable.
+$logExists = Test-Path $log
+$expected = @($cases.Keys)
+$errorLines = @($lines | Where-Object { $_ -match '^error=' })
+$malformed = @($lines | Where-Object {
+    $_ -notmatch '^error=' -and $_ -notmatch '^[A-Za-z][A-Za-z0-9]*=(True|False)$'
+})
+$badKeys = @()
+foreach ($key in $expected) {
+    $hits = @($lines | Where-Object { $_ -ceq "$key=True" -or $_ -ceq "$key=False" })
+    if ($hits.Count -ne 1) { $badKeys += "$key($($hits.Count))" }
+}
+$runOk = $logExists -and ($lines.Count -gt 0) -and ($errorLines.Count -eq 0) -and
+    ($malformed.Count -eq 0) -and ($badKeys.Count -eq 0)
+$runDetail = "log=$logExists lines=$($lines.Count) errors=$($errorLines.Count) malformed=$($malformed.Count) missingOrDuplicateKeys=$($badKeys.Count)"
+if ($errorLines.Count -gt 0) { $runDetail += "; errors: $($errorLines -join ' | ')" }
+if ($malformed.Count -gt 0) { $runDetail += "; malformed: $($malformed[0])" }
+if ($badKeys.Count -gt 0) { $runDetail += "; keys: $($badKeys -join ', ')" }
+Add-Check 'flow:interactions-run' $(if ($runOk) { 'PASS' } else { 'FAIL' }) $runDetail
+
 foreach ($key in $cases.Keys) {
-    $ok = $lines -contains "$key=True"
+    $ok = $lines -ccontains "$key=True"
     $detail = if ($ok) { $cases[$key] } else { "$($cases[$key]): $($lines -join ', ')" }
     Add-Check "flow:interactions-$key" $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 }

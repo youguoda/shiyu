@@ -1,7 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
-using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using Shiyu.Core;
@@ -26,11 +25,9 @@ internal sealed class ItemState
 /// there is no second set of definitions to drift.
 ///
 /// Ticket 23 adds two shapes: the settings card carries the hint itself
-/// (label and description in one column, §6.3), so every builder takes a
-/// <c>withHint</c> switch — the card passes false and keeps descriptions out
-/// of the editors; the onboarding rows keep the inline hint they always
-/// had. And <see cref="Choice"/> edits a text value through display names
-/// (languages are picked, not typed — §3.9 P1).
+/// (label and description in one column, §6.3) and keeps descriptions out of
+/// the editors. And <see cref="Choice"/> edits a text value through display
+/// names (languages are picked, not typed — §3.9 P1).
 /// </summary>
 internal static class ItemEditors
 {
@@ -56,7 +53,7 @@ internal static class ItemEditors
             box.VerticalContentAlignment = VerticalAlignment.Top;
         }
 
-        return withHint ? Wrap(box, item.Hint) : box;
+        return box;
     }
 
     /// <param name="changed">Raised on picks; settings uses it to collapse dependent rows.</param>
@@ -166,24 +163,7 @@ internal static class ItemEditors
             changed?.Invoke();
         };
 
-        if (!withHint || item.Hint is not { Length: > 0 })
-        {
-            return box;
-        }
-
-        var stack = new StackPanel();
-        stack.Children.Add(box);
-        var hint = new TextBlock
-        {
-            Text = item.Hint,
-            TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(0, 2, 0, 0),
-        };
-        // 说明文字走令牌色，不再乘 Opacity——透明度会绕过对比度测试（票 18/R6）。
-        hint.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
-        hint.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
-        stack.Children.Add(hint);
-        return stack;
+        return box;
     }
 
     /// <summary>The bare switch, for hosts that wire their own commit timing.</summary>
@@ -200,7 +180,7 @@ internal static class ItemEditors
         box.SetResourceReference(PasswordBox.BackgroundProperty, "Brush.SurfaceInput");
         box.PasswordChanged += (_, _) => state.Text = box.Password;
 
-        return (withHint ? Wrap(box, item.Hint) : box, box);
+        return (box, box);
     }
 
     /// <summary>
@@ -255,26 +235,4 @@ internal static class ItemEditors
         return picker;
     }
 
-    private static FrameworkElement Wrap(FrameworkElement editor, string? hint)
-    {
-        if (hint is not { Length: > 0 })
-        {
-            return editor;
-        }
-
-        var stack = new StackPanel();
-        editor.Margin = new Thickness(0, 0, 0, 2);
-        stack.Children.Add(editor);
-
-        var text = new TextBlock
-        {
-            Text = hint,
-            TextWrapping = TextWrapping.Wrap,
-        };
-        // 同上：说明文字只靠令牌色分层，透明度一律不上（票 18/R6）。
-        text.SetResourceReference(TextElement.FontSizeProperty, "Type.Caption");
-        text.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextSecondary");
-        stack.Children.Add(text);
-        return stack;
-    }
 }

@@ -224,27 +224,6 @@ internal static class SettingsBindings
             && string.Equals(text.Trim(), state.Text.Trim(), StringComparison.Ordinal),
     };
 
-    /// <summary>
-    /// 把编辑器状态变成"在最新设置上只应用改过项"的增量函数。
-    /// </summary>
-    public static Func<AppSettings, AppSettings> ChangedOnly(
-        AppSettings baseline, IReadOnlyDictionary<string, ItemState> states)
-        => current =>
-        {
-            var updated = current;
-            foreach (var (id, state) in states)
-            {
-                if (IsUnchanged(id, baseline, state))
-                {
-                    continue;
-                }
-
-                updated = Apply(id, updated, state.Text, state.Choice);
-            }
-
-            return updated;
-        };
-
     internal static List<StoredExclusionRule> ParseExclusionRules(string text)
         => text
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)

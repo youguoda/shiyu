@@ -391,20 +391,30 @@ public partial class LibraryWindow
     /// <summary>F6 在 头部搜索 → 列表 → 详情 之间循环（§5.2）。</summary>
     private void CycleFocus()
     {
-        if (Keyboard.FocusedElement == SearchBox)
+        var target = FocusRegionCycle.Next(
+            inSearch: IsFocusWithin(SearchBox),
+            inList: IsFocusWithin(EntryList),
+            detailVisible: DetailPane.Visibility == Visibility.Visible,
+            inDetail: IsFocusWithin(DetailPane));
+        switch (target)
         {
-            EntryList.Focus();
-        }
-        else if (DetailPane.Visibility == Visibility.Visible
-            && Keyboard.FocusedElement != DetailPane)
-        {
-            DetailPane.Focus();
-        }
-        else
-        {
-            SearchBox.Focus();
+            case FocusRegion.Search:
+                SearchBox.Focus();
+                break;
+            case FocusRegion.List:
+                EntryList.Focus();
+                break;
+            case FocusRegion.Detail:
+                // DetailPane 自身可聚焦（XAML Focusable=True，不入 Tab 顺序），
+                // 这样空态、批量面板与单选正文都是同一个“详情”停靠点。
+                DetailPane.Focus();
+                break;
         }
     }
+
+    private bool IsFocusWithin(FrameworkElement element)
+        => Keyboard.FocusedElement is DependencyObject focused
+            && (ReferenceEquals(focused, element) || element.IsAncestorOf(focused));
 
     /// <summary>
     /// ↑↓ 的程序化选择：非扩展 = 单选移动（锚点随行）；Shift = 锚点不动、
@@ -450,5 +460,37 @@ public partial class LibraryWindow
         {
             _movingSelection = false;
         }
+    }
+}
+
+/// <summary>F6 循环的落点（appa03-F002）：头部搜索 → 列表 → 详情（可见时）→ 头部搜索。</summary>
+internal enum FocusRegion
+{
+    Search,
+    List,
+    Detail,
+}
+
+/// <summary>
+/// F6 区域循环的纯决策（由 <see cref="LibraryWindow.CycleFocus"/> 调用）：
+/// 焦点在搜索框 → 列表；在列表（或窗外）→ 详情（可见时；不可见直接回搜索）；
+/// 在详情里的任何控件（或详情容器本身）→ 搜索。用“焦点是否落在该区域子树内”
+/// 而不是“Focus 对象是否等于容器”，才能从详情里的正文/按钮按 F6 离开详情。
+/// </summary>
+internal static class FocusRegionCycle
+{
+    public static FocusRegion Next(bool inSearch, bool inList, bool detailVisible, bool inDetail)
+    {
+        if (inSearch)
+        {
+            return FocusRegion.List;
+        }
+
+        if (inList)
+        {
+            return detailVisible ? FocusRegion.Detail : FocusRegion.Search;
+        }
+
+        return inDetail ? FocusRegion.Search : (detailVisible ? FocusRegion.Detail : FocusRegion.Search);
     }
 }

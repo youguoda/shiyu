@@ -475,7 +475,7 @@ internal partial class BarWindow
                 break;
 
             default:
-                var alive = card.Files.Where(File.Exists).ToList();
+                var alive = DraggedFiles(card.Files);
                 if (alive.Count == 0)
                 {
                     // Every path gone: a drag that silently produces nothing
@@ -495,6 +495,10 @@ internal partial class BarWindow
 
     /// <summary>Sent upward so the tray can say what the card cannot.</summary>
     public event Action<string>? DeadDragNotice;
+
+    /// <summary>拖出时留下的仍存在的路径：文件与目录都算（appa01-F003）。</summary>
+    internal static IReadOnlyList<string> DraggedFiles(IReadOnlyList<string> paths)
+        => paths.Where(FileEntries.Alive).ToList();
 
     /// <summary>
     /// The archived original, decoded at full size for a drag-out. OnLoad +
@@ -897,40 +901,42 @@ internal partial class BarWindow
     /// 解析，存为新条目直接入库（用户亲手改写的草稿，无需再过排除名单）。
     /// 反馈一律走托盘：钉住的预览常常在窄条隐藏时独自工作。
     /// </summary>
-    private void RunWorkbenchAction(string action, long cardId, string text)
+    internal void RunWorkbenchAction(string action, long cardId, string text)
     {
         switch (action)
         {
             case "copy":
-                if (_clipboard.SetText(text))
+                if (WorkbenchCopyText(_store.Get(cardId), text) is { } copied)
                 {
-                    DeadDragNotice?.Invoke("已复制");
+                    if (_clipboard.SetText(copied))
+                    {
+                        DeadDragNotice?.Invoke("已复制");
+                    }
                 }
                 break;
             case "open-uri":
                 OpenUrl(text);
                 break;
             case "open-path":
-                if (FileEntries.Alive(text))
-                {
-                    _ = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(text)
-                    {
-                        UseShellExecute = true,
-                    });
-                }
-                else
+                var openTarget = WorkbenchPath(_store.Get(cardId), text);
+                if (openTarget is null)
                 {
                     DeadDragNotice?.Invoke("原路径已不存在。");
+                }
+                else if (!OpenPath(openTarget, locate: false))
+                {
+                    DeadDragNotice?.Invoke("没能打开原文件，它可能已被移动或删除。");
                 }
                 break;
             case "locate-path":
-                if (FileEntries.Alive(text))
-                {
-                    _ = System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{text}\"");
-                }
-                else
+                var locateTarget = WorkbenchPath(_store.Get(cardId), text);
+                if (locateTarget is null)
                 {
                     DeadDragNotice?.Invoke("原路径已不存在。");
+                }
+                else if (!OpenPath(locateTarget, locate: true))
+                {
+                    DeadDragNotice?.Invoke("没能定位原文件的位置。");
                 }
                 break;
             case "copy-image":
@@ -943,6 +949,54 @@ internal partial class BarWindow
                 SelfWrite(() => _store.Append(text, "Shiyu", DateTimeOffset.UtcNow));
                 DeadDragNotice?.Invoke("已存为新条目");
                 break;
+        }
+    }
+
+    /// <summary>
+    /// 工作台「复制」对文件条目复制存储的真实路径（每行一条，与历史详情一致），
+    /// 其余条目照旧复制此刻的可见/草稿文本；文件条目的路径为空时返回 null，不写剪贴板。
+    /// </summary>
+    internal static string? WorkbenchCopyText(Entry? entry, string text)
+        => entry switch
+        {
+            { Kind: EntryKind.Files } files => files.Files.Count == 0
+                ? null
+                : string.Join(Environment.NewLine, files.Files),
+            _ => text,
+        };
+
+    /// <summary>
+    /// 工作台路径动作的真实目标：文件条目用已存的首个仍存在的路径（目录也算存在），
+    /// 文本路径仍用当前草稿（尚未保存的编辑以文字为准）；没有可用目标时返回 null。
+    /// </summary>
+    internal static string? WorkbenchPath(Entry? entry, string text)
+        => entry switch
+        {
+            { Kind: EntryKind.Files } files => FileEntries.FirstAlive(files.Files),
+            _ => FileEntries.Alive(text) ? text : null,
+        };
+
+    /// <summary>打开或定位一个已解析路径，复用窄条路径动作的异常处理与释放约定。</summary>
+    private static bool OpenPath(string path, bool locate)
+    {
+        try
+        {
+            if (locate)
+            {
+                using var explorer = System.Diagnostics.Process.Start("explorer.exe", $"/select,\"{path}\"");
+                return true;
+            }
+
+            using var opened = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path)
+            {
+                UseShellExecute = true,
+            });
+            return true;
+        }
+        catch (Exception failure)
+        {
+            Log.Event(LogEvent.OpenLinkFailed, failure, locate ? ("locate", 1) : ("file", 1));
+            return false;
         }
     }
 

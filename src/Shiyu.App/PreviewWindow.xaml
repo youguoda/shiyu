@@ -78,8 +78,16 @@
             </DockPanel>
 
             <Grid Grid.Row="1" ClipToBounds="True">
-                <!-- 钉住工作台（用户需求 2026-10-20）：文字类可直接编辑；色值卡给颜色条。 -->
-                <TextBox x:Name="EditHost" Visibility="Collapsed"
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                </Grid.RowDefinitions>
+                <!-- 钉住工作台（用户需求 2026-10-20）：文字类可直接编辑；色值卡只读展示色块与色值
+                     （WorkbenchChips 只给「复制色值」）。色块与色值文本分行，互不遮挡。 -->
+                <Border x:Name="SwatchHost" Grid.Row="0" Height="48" Margin="0,0,0,6"
+                        CornerRadius="{DynamicResource Radius.Control}"
+                        Visibility="Collapsed" VerticalAlignment="Top"/>
+                <TextBox x:Name="EditHost" Grid.Row="1" Visibility="Collapsed"
                          AcceptsReturn="True" TextWrapping="Wrap"
                          VerticalScrollBarVisibility="Auto" Padding="4,3"
                          Background="{DynamicResource Brush.SurfaceInput}"
@@ -87,10 +95,22 @@
                          FontSize="{DynamicResource Type.Content}"
                          AutomationProperties.Name="钉住的文字，可直接编辑"
                          AutomationProperties.HelpText="F6 切换操作区，Esc 返回只读预览"/>
-                <Border x:Name="SwatchHost" Height="48"
-                        CornerRadius="{DynamicResource Radius.Control}"
-                        Visibility="Collapsed" VerticalAlignment="Top"/>
-                <ScrollViewer x:Name="TextHost" Focusable="False"
+                <!-- 色值卡在钉住时只读：色块下方只写色值文本，不放进编辑框（不可编辑，也不遮字）。 -->
+                <Border x:Name="SwatchValueHost" Grid.Row="1" Visibility="Collapsed" Padding="4,3"
+                        VerticalAlignment="Top"
+                        Background="{DynamicResource Brush.SurfaceInput}"
+                        BorderBrush="{DynamicResource Brush.Border}" BorderThickness="1"
+                        CornerRadius="{DynamicResource Radius.Control}">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                  Focusable="False">
+                        <TextBlock x:Name="SwatchText" TextWrapping="Wrap" Focusable="False"
+                                   FontFamily="{DynamicResource Font.Mono}"
+                                   FontSize="{DynamicResource Type.ContentMono}"
+                                   Foreground="{DynamicResource Brush.Text}"
+                                   AutomationProperties.Name="钉住的色值"/>
+                    </ScrollViewer>
+                </Border>
+                <ScrollViewer x:Name="TextHost" Grid.Row="1" Focusable="False"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled">
                     <!-- 预览正文：被阅读的内容，Type.Content 18/31（ADR-0012 排版 2）；
@@ -103,11 +123,11 @@
                 </ScrollViewer>
 
                 <!-- 显示框（MaxWidth/MaxHeight）由 Fill 按屏幕像素定，缩略图与原图画进同一个框。 -->
-                <local:PreviewImage x:Name="ImageHost" Stretch="Uniform"
+                <local:PreviewImage x:Name="ImageHost" Grid.Row="1" Stretch="Uniform"
                        HorizontalAlignment="Center" VerticalAlignment="Center"
                        RenderOptions.BitmapScalingMode="HighQuality"/>
 
-                <ScrollViewer x:Name="FilesHost" Focusable="False"
+                <ScrollViewer x:Name="FilesHost" Grid.Row="1" Focusable="False"
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Auto">
                     <StackPanel x:Name="FilesBody"/>

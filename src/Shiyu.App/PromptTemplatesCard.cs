@@ -61,8 +61,12 @@ internal sealed class PromptTemplatesCard
     /// <summary>正在编辑的模板 id；null 表示新建（保存时才发新 id）。</summary>
     private string? _editingId;
 
-    /// <summary>当前行集合的指纹（id + 名字 + 预览）：集合没变就原地刷新状态，不重建控件。</summary>
-    private string _shape = string.Empty;
+    /// <summary>
+    /// 上一次建行时的完整模板快照（含正文全文，不只是预览）：内容没变就原地刷新开关，
+    /// 不重建控件；正文任何一处改了（哪怕只是末尾）都要重建，行上的名字、说明与无障碍名
+    /// 才会跟着更新。行内动作也只按 id 现查最新模板，不把旧 PromptTemplate 捕进闭包。
+    /// </summary>
+    private IReadOnlyList<PromptTemplate> _rows = [];
 
     public FrameworkElement Element => _root;
 
@@ -91,11 +95,10 @@ internal sealed class PromptTemplatesCard
     public void Refresh(AppSettings settings)
     {
         var templates = PromptTemplates.All(settings);
-        var shape = string.Join('\n', templates.Select(template => $"{template.Id}\t{template.Name}\t{Preview(template)}"));
-        if (shape != _shape)
+        if (!templates.SequenceEqual(_rows))
         {
             RebuildRows(templates);
-            _shape = shape;
+            _rows = [.. templates];
         }
 
         var defaultId = PromptTemplates.ResolveDefault(settings).Id;
@@ -261,12 +264,12 @@ internal sealed class PromptTemplatesCard
         if (template.IsBuiltIn)
         {
             actions.Children.Add(ActionLink(
-                "复制为自建", $"复制「{template.Name}」为自建模板", () => Duplicate(template)));
+                "复制为自建", $"复制「{template.Name}」为自建模板", () => Duplicate(template.Id)));
         }
         else
         {
-            actions.Children.Add(ActionLink("编辑", $"编辑「{template.Name}」", () => Edit(template)));
-            actions.Children.Add(ActionLink("删除", $"删除「{template.Name}」", () => Delete(template), danger: true));
+            actions.Children.Add(ActionLink("编辑", $"编辑「{template.Name}」", () => Edit(template.Id)));
+            actions.Children.Add(ActionLink("删除", $"删除「{template.Name}」", () => Delete(template.Id), danger: true));
         }
 
         words.Children.Add(actions);
@@ -511,9 +514,18 @@ internal sealed class PromptTemplatesCard
         _prompt.Focus();
     }
 
-    private void Edit(PromptTemplate template)
+    private void Edit(string id)
     {
-        var inCycle = PromptTemplates.Cycle(_current()).Any(entry => entry.Id == template.Id);
+        var settings = _current();
+        var template = PromptTemplates.Custom(settings).FirstOrDefault(entry => entry.Id == id);
+        if (template is null)
+        {
+            // 别处刚把它删了，广播还没走到这里：先让行跟上事实，别打开一个已不存在的模板。
+            Refresh(settings);
+            return;
+        }
+
+        var inCycle = PromptTemplates.Cycle(settings).Any(entry => entry.Id == template.Id);
         OpenEditor(template.Id, $"编辑「{template.Name}」", template.Name, template.Text ?? string.Empty, inCycle);
     }
 
@@ -521,9 +533,17 @@ internal sealed class PromptTemplatesCard
     /// 复制为自建：副本立刻存下，再在编辑框里改（"复制为自建，再在副本上改"）。取消
     /// 编辑只是不改它，副本仍在，要不要留由用户删。
     /// </summary>
-    private void Duplicate(PromptTemplate source)
+    private void Duplicate(string id)
     {
-        var copy = PromptTemplates.Duplicate(_current(), source);
+        var settings = _current();
+        var source = PromptTemplates.All(settings).FirstOrDefault(entry => entry.Id == id);
+        if (source is null)
+        {
+            Refresh(settings);
+            return;
+        }
+
+        var copy = PromptTemplates.Duplicate(settings, source);
         if (_update(settings => PromptTemplates.AddCustom(settings, copy, inCycle: false)))
         {
             OpenEditor(copy.Id, $"编辑「{copy.Name}」", copy.Name, copy.Prompt, inCycle: false);
@@ -562,9 +582,16 @@ internal sealed class PromptTemplatesCard
         CloseEditor();
     }
 
-    private void Delete(PromptTemplate template)
+    private void Delete(string id)
     {
         var settings = _current();
+        var template = PromptTemplates.Custom(settings).FirstOrDefault(entry => entry.Id == id);
+        if (template is null)
+        {
+            Refresh(settings);
+            return;
+        }
+
         var isPanelDefault = PromptTemplates.ResolveDefault(settings).Id == template.Id;
         var isReverseDefault = PromptTemplates.ResolveReverseDefault(settings).Id == template.Id;
 

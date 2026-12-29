@@ -39,6 +39,21 @@ function Start-ProbeApp {
     [pscustomobject]@{ HasExited=$true; ExitCode=0 }
 }
 function Stop-ProbeApp($p) {}
+function Read-ProbeLog([string]$Path) {
+    $lines = @{}
+    if (-not (Test-Path $Path)) { return $lines }
+    foreach ($line in Get-Content $Path -Encoding UTF8) {
+        if ($line -match '^(\w+)\|(.*)$') {
+            $fields = @{}
+            foreach ($pair in $Matches[2].Split('|')) {
+                $kv = $pair.Split('=', 2)
+                if ($kv.Count -eq 2) { $fields[$kv[0]] = $kv[1] }
+            }
+            $lines[$Matches[1]] = $fields
+        }
+    }
+    return $lines
+}
 '@ | Set-Content (Join-Path $root 'lib.ps1') -Encoding ASCII
 
     function Assert-Probe([string]$Name, [string]$Command, [string[]]$Fixture, [string]$Check, [string]$Status, [hashtable]$Options = @{}) {

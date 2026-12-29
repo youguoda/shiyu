@@ -563,15 +563,35 @@ public partial class LibraryWindow
         }.WithResource(System.Windows.Controls.Border.BackgroundProperty, "Brush.Divider"));
         body.Children.Add(MenuRow("管理分组…", "\uE8EC", () =>
         {
-            var manager = new GroupManagerWindow(_store) { Owner = this };
-            manager.Show();
+            CreateGroupManagerWindow().Show();
         }));
 
         _groupPopup = MakePopup(MoreButton, 240, ScrollableChoices(body));
         _groupPopup.IsOpen = true;
     }
 
-    private void AssignGroup(long? groupId)
+    /// <summary>「管理分组…」开出的窗口：把里面的数据设置深链接回本窗的设置深链入口。</summary>
+    internal GroupManagerWindow CreateGroupManagerWindow()
+    {
+        var manager = new GroupManagerWindow(_store) { Owner = this };
+        return WireGroupManagerSettings(manager, OpenSettingsAt);
+    }
+
+    /// <summary>
+    /// 归组管理窗里的「删除保护与备份在设置中调整…」只是触发 DataSettingsRequested；
+    /// 和窄条那条路一样，由打开它的窗口转给设置深链的「store.protect」。窗口关闭即退订，
+    /// 非模态打开也不在宿主上留下事件引用。
+    /// </summary>
+    internal static GroupManagerWindow WireGroupManagerSettings(
+        GroupManagerWindow manager, Action<string>? openSettings)
+    {
+        void ForwardDataSettings() => openSettings?.Invoke("store.protect");
+        manager.DataSettingsRequested += ForwardDataSettings;
+        manager.Closed += (_, _) => manager.DataSettingsRequested -= ForwardDataSettings;
+        return manager;
+    }
+
+    internal void AssignGroup(long? groupId)
     {
         var selected = SelectedItems();
         foreach (var item in selected)
@@ -579,7 +599,7 @@ public partial class LibraryWindow
             SelfWrite(() => _store.SetEntryGroup(item.Id, groupId));
         }
 
-        Reload();
+        ReloadPreservingSelection();
         ShowLightFeedback(groupId is null
             ? $"已把 {selected.Count} 条移出分组"
             : $"已把 {selected.Count} 条归入「{_store.Groups().FirstOrDefault(g => g.Id == groupId)?.Name}」");
@@ -694,7 +714,7 @@ public partial class LibraryWindow
 
     // --- 备注编辑器（N；与窄条同款：一个框，三个出口）------------------------------------
 
-    private void EditNoteSelection()
+    internal void EditNoteSelection()
     {
         var selected = SelectedItems();
         if (selected.Count == 0)
@@ -747,7 +767,7 @@ public partial class LibraryWindow
             }
 
             editor.Close();
-            Reload();
+            ReloadPreservingSelection();
             ShowLightFeedback($"已保存备注（{selected.Count} 条）");
         };
 
@@ -759,7 +779,7 @@ public partial class LibraryWindow
             }
 
             editor.Close();
-            Reload();
+            ReloadPreservingSelection();
             ShowLightFeedback("已删除备注");
         };
 

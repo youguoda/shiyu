@@ -150,10 +150,11 @@ public static class TranslationUserErrorMapper
         return TranslationErrorKind.Other;
     }
 
-    /// <summary>TLS 失败的两种脸：类型是 AuthenticationException，或消息里
-    /// 带着 SSL/TLS/certificate 字样（各 .NET 版本的措辞不一，按字面认）。</summary>
+    /// <summary>TLS 失败的两种脸：类型是 System.Security.Authentication.AuthenticationException
+    /// （程序集 System.Net.Security；本地化消息里没有任何关键词也要认出来），或
+    /// 消息里带着 SSL/TLS/certificate 字样（各 .NET 版本的措辞不一，按字面认）。</summary>
     private static bool IsSecurity(Exception ex)
-        => ex.GetType().FullName == "System.Net.Security.AuthenticationException"
+        => ex is System.Security.Authentication.AuthenticationException
            || Regex.IsMatch(ex.Message, "SSL|TLS|certificate", RegexOptions.IgnoreCase);
 
     private static bool Matches(Exception? failure, string message, Func<Exception, bool> predicate)

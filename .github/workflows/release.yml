@@ -92,6 +92,42 @@ jobs:
           # 格式与 UpdateStaging.VerifyInstaller 的解析一致：首个空白分隔字段是十六进制哈希。
           "$hash  shiyu-win-x64.zip" | Set-Content -NoNewline shiyu-win-x64.zip.sha256
 
+      - name: 发布包演练（真实产物，不过不发布）
+        shell: pwsh
+        run: |
+          # 用一次性的测试 EC256 密钥给真实 zip 签名，点亮 ReleasePackagingDrillTests 的
+          # 校验和/zip 布局/openssl 互通/版本尾缀断言；不进正式签名产物。
+          $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
+          if (-not $openssl) { $openssl = 'C:\Program Files\Git\usr\bin\openssl.exe' }
+          $key = Join-Path $env:RUNNER_TEMP ('shiyu-drill-key-' + [guid]::NewGuid().ToString('N') + '.pem')
+          $pub = "$key.pub.pem"
+          $sig = Join-Path $env:RUNNER_TEMP ('shiyu-drill-' + [guid]::NewGuid().ToString('N') + '.sig')
+          try {
+            & $openssl ecparam -name prime256v1 -genkey -noout -out $key
+            if ($LASTEXITCODE -ne 0) { throw 'drill key generation failed' }
+            & $openssl ec -in $key -pubout -out $pub
+            if ($LASTEXITCODE -ne 0) { throw 'drill public key export failed' }
+            & $openssl dgst -sha256 -sign $key -out $sig shiyu-win-x64.zip
+            if ($LASTEXITCODE -ne 0) { throw 'drill signature failed' }
+            $env:SHIYU_DRILL_DIR = $PWD.Path
+            $env:SHIYU_DRILL_PUB = $pub
+            $env:SHIYU_DRILL_VERSION = '${{ steps.version.outputs.version }}'
+            $env:SHIYU_DRILL_REQUIRED = '1'
+            # The test reads shiyu-win-x64.zip.sig; stage the drill signature there, then restore actual later.
+            $drillSig = Join-Path $PWD 'shiyu-win-x64.zip.sig'
+            Copy-Item -LiteralPath $sig -Destination $drillSig -Force
+            try {
+              dotnet test tests/Shiyu.Core.Tests/Shiyu.Core.Tests.csproj -c Release --filter 'FullyQualifiedName~ReleasePackagingDrillTests'
+              if ($LASTEXITCODE -ne 0) { throw 'release packaging drill failed' }
+            }
+            finally {
+              Remove-Item -LiteralPath $drillSig -Force -ErrorAction SilentlyContinue
+            }
+          }
+          finally {
+            Remove-Item -LiteralPath $key, $pub, $sig -Force -ErrorAction SilentlyContinue
+          }
+
       # Inno Setup 版本钉死在 install-inno.ps1 里（下载按 SHA-256 核对、便携解包）：
       # 构建机悄悄换了大版本，发出去的安装包也会跟着变。
       - name: 打安装包与校验和（ADR-0015）

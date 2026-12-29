@@ -31,7 +31,7 @@ internal sealed partial class ActionTray : Grid
     /// <summary>Past eight buttons the low-frequency pair folds into ⋯ (§6.1).</summary>
     private const int MaxButtons = 8;
 
-    private const string MoreId = "more";
+    internal const string MoreId = "more";
 
     /// <summary>The folded pair, in tray order; emptied unless the tray overflows.</summary>
     private IReadOnlyList<string> _folded = [];
@@ -82,29 +82,47 @@ internal sealed partial class ActionTray : Grid
     private void BuildButtons(StackPanel buttons, BarCard card, IReadOnlyList<string> actions)
     {
         // 超过 8 枚收 ⋯：打开/定位入内，删除恒在可见面上（§6.1）。
-        var fold = actions.Count > MaxButtons;
-        _folded = fold ? actions.Where(id => id is "open" or "locate").ToArray() : [];
-        var folding = _folded.Count > 0;
+        _folded = FoldedActions(actions);
 
-        var visible = actions.Where(id => !_folded.Contains(id)).ToList();
-        var moreAt = folding ? actions.Count - visible.Count : -1;
-
-        for (var i = 0; i < visible.Count; i++)
+        foreach (var id in VisibleActions(actions))
         {
-            if (folding && i == moreAt)
+            if (id == MoreId)
             {
                 buttons.Children.Add(MakeButton(MoreId, card));
+                continue;
             }
 
             // The divider sits before delete wherever delete travels — the
             // destructive act is separated from the rest of the row.
-            if (visible[i] == "delete")
+            if (id == "delete")
             {
                 buttons.Children.Add(Divider());
             }
 
-            buttons.Children.Add(MakeButton(visible[i], card));
+            buttons.Children.Add(MakeButton(id, card));
         }
+    }
+
+    /// <summary>超过上限时收进 ⋯ 的低频动作，保持盘面顺序。</summary>
+    internal static string[] FoldedActions(IReadOnlyList<string> actions)
+        => actions.Count > MaxButtons ? actions.Where(id => id is "open" or "locate").ToArray() : [];
+
+    /// <summary>
+    /// 托盘最终显示的动作序列（appa01-F002）：折叠后的可见动作按原顺序排列，
+    /// ⋯ 落在可见动作尾部、删除分隔线之前；没有删除（受保护条目）时仍在尾部。
+    /// </summary>
+    internal static IReadOnlyList<string> VisibleActions(IReadOnlyList<string> actions)
+    {
+        var folded = FoldedActions(actions);
+        var visible = actions.Where(id => !folded.Contains(id)).ToList();
+        if (folded.Length == 0)
+        {
+            return visible;
+        }
+
+        var moreAt = visible.IndexOf("delete");
+        visible.Insert(moreAt < 0 ? visible.Count : moreAt, MoreId);
+        return visible;
     }
 
     private static Border Divider()

@@ -10,6 +10,7 @@ namespace Shiyu.Core.Tests;
 ///   SHIYU_DRILL_DIR     — 放 shiyu-win-x64.zip / .sha256 / .sig 的目录
 ///   SHIYU_DRILL_PUB     — 签名所用测试公钥的 PEM 文件（演练自造，非真钥）
 ///   SHIYU_DRILL_VERSION — 发布用的 -p:Version（默认 0.9.0-rc1）
+///   SHIYU_DRILL_REQUIRED = 1 — CI/发布流水线用：未配置 Dir/Pub 时直接失败，绝不静默通过
 /// </summary>
 public class ReleasePackagingDrillTests
 {
@@ -17,15 +18,23 @@ public class ReleasePackagingDrillTests
         => Environment.GetEnvironmentVariable("SHIYU_DRILL_DIR") is { Length: > 0 }
             && Environment.GetEnvironmentVariable("SHIYU_DRILL_PUB") is { Length: > 0 };
 
+    private static bool Required
+        => Environment.GetEnvironmentVariable("SHIYU_DRILL_REQUIRED") == "1";
+
+    private static bool TryDisarm()
+    {
+        if (Armed) return false;
+        if (Required)
+            throw new InvalidOperationException("SHIYU_DRILL_REQUIRED=1 时必须设置 SHIYU_DRILL_DIR 和 SHIYU_DRILL_PUB");
+        return true;
+    }
+
     private static string Dir => Environment.GetEnvironmentVariable("SHIYU_DRILL_DIR")!;
 
     [Fact]
     public void A_published_package_survives_the_updater_path()
     {
-        if (!Armed)
-        {
-            return;
-        }
+        if (TryDisarm()) return;
 
         var zip = Path.Combine(Dir, "shiyu-win-x64.zip");
         var checksum = File.ReadAllText(Path.Combine(Dir, "shiyu-win-x64.zip.sha256"));
@@ -46,10 +55,7 @@ public class ReleasePackagingDrillTests
     [Fact]
     public void The_openssl_signature_verifies_in_dotnet()
     {
-        if (!Armed)
-        {
-            return;
-        }
+        if (TryDisarm()) return;
 
         var package = File.ReadAllBytes(Path.Combine(Dir, "shiyu-win-x64.zip"));
         var signature = File.ReadAllBytes(Path.Combine(Dir, "shiyu-win-x64.zip.sig"));
@@ -66,10 +72,7 @@ public class ReleasePackagingDrillTests
     [Fact]
     public void The_published_version_keeps_its_prerelease_tail_for_display()
     {
-        if (!Armed)
-        {
-            return;
-        }
+        if (TryDisarm()) return;
 
         var version = Environment.GetEnvironmentVariable("SHIYU_DRILL_VERSION") is { Length: > 0 } v
             ? v

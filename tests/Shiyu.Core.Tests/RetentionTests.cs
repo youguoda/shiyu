@@ -30,6 +30,13 @@ public class RetentionTests
         return store.AppendImage($"图片 {at:HHmmss}", [9], path, "test", at);
     }
 
+    private static string WriteOriginal(string directory, string name)
+    {
+        var path = Path.Combine(directory, name);
+        File.WriteAllBytes(path, [9, 9, 9]);
+        return path;
+    }
+
     [Fact]
     public void Originals_past_the_retention_period_are_deleted()
     {
@@ -333,5 +340,193 @@ public class RetentionTests
             System.Text.Json.JsonSerializer.Serialize(new AppSettings { HistoryRetentionDays = 7 }),
             out var changed));
         Assert.Equal(7, changed.HistoryRetentionDays);
+    }
+
+    // ── core03-F001: 原图删不掉时不能删行（否则孤儿文件 + 假成功） ──
+
+    [Fact]
+    public void History_period_keeps_the_row_when_the_original_is_locked_and_retries_after_unlock()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+        var locked = SaveImage(store, archive, Noon.AddDays(-40));
+        var old = Noon.AddDays(-40);
+        store.Append("old text", "test", old);
+        store.AppendFiles([@"C:\old\report.docx"], "test", old);
+        var service = new RetentionService(store, archive, new TestClock(Noon));
+        var lockedPath = locked.OriginalPath!;
+
+        int removed;
+        using (new FileStream(lockedPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            removed = service.SweepHistory(30);
+        }
+
+        // The locked original keeps its row (so it is not orphaned); every other
+        // old entry — text, files — still goes, and no original is left unreferenced.
+        Assert.Equal(2, removed);
+        Assert.True(File.Exists(lockedPath));
+        Assert.Equal(locked.Id, Assert.Single(store.Page(10)).Id);
+        Assert.Equal(lockedPath, store.Get(locked.Id)!.OriginalPath);
+
+        Assert.Equal(1, service.SweepHistory(30));
+        Assert.False(File.Exists(lockedPath));
+        Assert.Empty(store.Page(10));
+    }
+
+    [Fact]
+    public void History_period_deletes_rows_with_no_original_even_when_another_original_is_locked()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+        var locked = SaveImage(store, archive, Noon.AddDays(-40));
+        // An image whose original is already gone from disk: Delete reports
+        // success for missing files, so the row still goes.
+        var missing = store.AppendImage("已无原图", [9], Path.Combine(folder.Path_, "missing.png"), "test", Noon.AddDays(-40));
+        // An image whose original path was already cleared (archived only).
+        var cleared = SaveImage(store, archive, Noon.AddDays(-40));
+        store.ClearOriginal(cleared.Id);
+
+        var service = new RetentionService(store, archive, new TestClock(Noon));
+        int removed;
+        using (new FileStream(locked.OriginalPath!, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            removed = service.SweepHistory(30);
+        }
+
+        Assert.Equal(2, removed);
+        Assert.Equal(locked.Id, Assert.Single(store.Page(10)).Id);
+        Assert.Null(store.Get(missing.Id));
+        Assert.Null(store.Get(cleared.Id));
+    }
+
+    [Fact]
+    public void History_period_reports_the_actual_removed_count_when_an_original_is_locked()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+        var locked = SaveImage(store, archive, Noon.AddDays(-40));
+        var other = SaveImage(store, archive, Noon.AddDays(-40).AddSeconds(1));
+
+        var removed = default(int);
+        using (new FileStream(locked.OriginalPath!, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            removed = new RetentionService(store, archive, new TestClock(Noon)).SweepHistory(30);
+        }
+
+        Assert.Equal(1, removed);
+        Assert.Null(store.Get(other.Id));
+        Assert.False(File.Exists(other.OriginalPath!));
+        Assert.NotNull(store.Get(locked.Id));
+        Assert.True(File.Exists(locked.OriginalPath!));
+    }
+
+    [Fact]
+    public void History_period_keeps_protected_originals_locked_or_not()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+        var pinned = SaveImage(store, archive, Noon.AddDays(-90));
+        store.SetPinned(pinned.Id, true);
+        var starred = SaveImage(store, archive, Noon.AddDays(-90));
+        store.SetFavorite(starred.Id, true);
+        var plain = SaveImage(store, archive, Noon.AddDays(-90));
+
+        var service = new RetentionService(store, archive, new TestClock(Noon));
+        var kept = default(int);
+        using (new FileStream(plain.OriginalPath!, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            kept = service.SweepHistory(30, keepFavorites: true, keepPinned: true);
+        }
+
+        // Only the unprotected, unlocked entry goes; the locked one and the
+        // protected ones all survive with their originals intact.
+        Assert.Equal(0, kept);
+        Assert.True(File.Exists(plain.OriginalPath!));
+        Assert.True(File.Exists(pinned.OriginalPath!));
+        Assert.Equal(3, store.Count());
+
+        var removed = service.SweepHistory(30, keepFavorites: true, keepPinned: true);
+        Assert.Equal(1, removed);
+        Assert.Null(store.Get(plain.Id));
+        Assert.False(File.Exists(plain.OriginalPath!));
+        Assert.NotNull(store.Get(pinned.Id));
+        Assert.NotNull(store.Get(starred.Id));
+        Assert.True(File.Exists(pinned.OriginalPath!));
+    }
+
+    [Fact]
+    public void History_period_walks_past_a_locked_page_and_removes_later_entries()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+        var at = Noon.AddDays(-40);
+        var lockedPath = WriteOriginal(folder.Path_, "locked.png");
+        store.RunInTransaction(() =>
+        {
+            for (var i = 0; i < 205; i++) store.AppendImage("旧图", [9], lockedPath, "test", at.AddSeconds(i));
+        });
+        var text = store.Append("old text", "test", at.AddMinutes(10));
+        var recent = store.Append("recent text", "test", Noon.AddDays(-1));
+
+        int removed;
+        using (new FileStream(lockedPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            removed = new RetentionService(store, archive, new TestClock(Noon)).SweepHistory(30);
+        }
+
+        Assert.Equal(1, removed);
+        Assert.Null(store.Get(text.Id));
+        Assert.NotNull(store.Get(recent.Id));
+        Assert.Equal(205, store.ImagesWithOriginals().Count);
+        Assert.True(File.Exists(lockedPath));
+
+        Assert.Equal(205, new RetentionService(store, archive, new TestClock(Noon)).SweepHistory(30));
+        Assert.False(File.Exists(lockedPath));
+        Assert.Equal(recent.Id, Assert.Single(store.Page(10)).Id);
+    }
+
+    [Fact]
+    public void History_period_still_removes_unprotected_originals_when_one_locked_file_has_many_rows()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+        var at = Noon.AddDays(-40);
+        var lockedPath = WriteOriginal(folder.Path_, "locked.png");
+        var freePath = WriteOriginal(folder.Path_, "free.png");
+        store.RunInTransaction(() =>
+        {
+            for (var i = 0; i < 201; i++) store.AppendImage("旧图", [9], lockedPath, "test", at.AddSeconds(i));
+            for (var i = 0; i < 3; i++) store.AppendImage("旧图", [9], freePath, "test", at.AddMinutes(1).AddSeconds(i));
+        });
+        var oldText = store.Append("old text", "test", at.AddMinutes(2));
+        var protectedText = store.Append("protected", "test", at.AddMinutes(3));
+        store.SetFavorite(protectedText.Id, true);
+
+        int removed;
+        using (new FileStream(lockedPath, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            removed = new RetentionService(store, archive, new TestClock(Noon))
+                .SweepHistory(30, keepFavorites: true, keepPinned: true);
+        }
+
+        Assert.Equal(4, removed);
+        Assert.Null(store.Get(oldText.Id));
+        Assert.NotNull(store.Get(protectedText.Id));
+        Assert.False(File.Exists(freePath));
+        Assert.True(File.Exists(lockedPath));
+        Assert.Equal(201, store.ImagesWithOriginals().Count);
     }
 }

@@ -28,6 +28,7 @@ public class BackupTests : IDisposable
 
     public void Dispose()
     {
+        _database.Dispose();
         try
         {
             Directory.Delete(_images, recursive: true);
@@ -455,7 +456,8 @@ public class BackupTests : IDisposable
         Assert.Equal(0, first.Added);
         Assert.Null(first.SettingsJson);
 
-        using var other = EntryStore.Open(new TempDatabase().FilePath);
+        using var otherDb = new TempDatabase();
+        using var other = EntryStore.Open(otherDb.FilePath);
         other.Append("something new", "ZCode", Noon);
         BackupArchive.Import(
             backup, other, _images, overwrite: false, passwordUtf16: null);
@@ -470,7 +472,8 @@ public class BackupTests : IDisposable
         using var store = EntryStore.Open(_database.FilePath);
         store.Append("same words", "ZCode", Noon);
 
-        using var other = EntryStore.Open(new TempDatabase().FilePath);
+        using var timeDb = new TempDatabase();
+        using var other = EntryStore.Open(timeDb.FilePath);
         other.Append("same words", "another machine", Noon.AddYears(1));
 
         var backup = Path.Combine(_images, "time.shiyubk");
@@ -514,7 +517,8 @@ public class BackupTests : IDisposable
         var backup = Path.Combine(_images, "replace.shiyubk");
         BackupArchive.Export(backup, store, _images, settingsJson: null, passwordUtf16: null);
 
-        using var target = EntryStore.Open(new TempDatabase().FilePath);
+        using var targetDb = new TempDatabase();
+        using var target = EntryStore.Open(targetDb.FilePath);
         target.Append("old world", "explorer", Noon);
         var outcome = BackupArchive.Import(
             backup, target, _images, overwrite: true, passwordUtf16: null);
@@ -732,7 +736,8 @@ public class BackupTests : IDisposable
     [Fact]
     public void A_merge_that_fails_part_way_also_rolls_back_to_the_letter()
     {
-        using var other = EntryStore.Open(new TempDatabase().FilePath);
+        using var mergeDb = new TempDatabase();
+        using var other = EntryStore.Open(mergeDb.FilePath);
         other.Append("same words", "ZCode", Noon);
         other.Append("brand new", "ZCode", Noon.AddMinutes(1));
         var backup = Path.Combine(_images, "merge-fail.shiyubk");

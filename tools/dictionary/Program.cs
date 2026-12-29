@@ -59,7 +59,7 @@ internal static class Program
                     return 2;
             }
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or SqliteException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ArgumentException or SqliteException or UnauthorizedAccessException)
         {
             Console.Error.WriteLine($"出错：{ex.Message}");
             return 1;
@@ -322,8 +322,12 @@ internal static class Program
                 switch (args[i])
                 {
                     case "--commit": commit = Value(); break;
-                    case "--rank": rankLimit = int.Parse(Value(), CultureInfo.InvariantCulture); break;
-                    case "--page-size": pageSize = int.Parse(Value(), CultureInfo.InvariantCulture); break;
+                    case "--rank":
+                        rankLimit = ParseInt(Value(), "--rank");
+                        break;
+                    case "--page-size":
+                        pageSize = ParseInt(Value(), "--page-size");
+                        break;
                     case "--audit": auditDir = Value(); break;
                     default:
                         if (args[i].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException($"不认识的选项 {args[i]}");
@@ -337,6 +341,16 @@ internal static class Program
             if (commit == "unknown") Console.Error.WriteLine("提示：没有给 --commit，meta 里的来源提交会记成 unknown。");
 
             return new BuildOptions(positional[0], positional[1], commit, rankLimit, pageSize, auditDir);
+        }
+
+        private static int ParseInt(string raw, string option)
+        {
+            if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
+            {
+                throw new ArgumentException($"{option} 需要整数，收到「{raw}」");
+            }
+
+            return value;
         }
     }
 }

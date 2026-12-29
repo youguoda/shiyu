@@ -27,9 +27,6 @@ public partial class LibraryWindow
     /// <summary>空态里「去设置」用：打开设置窗并定位到某一项。</summary>
     internal Action<string>? OpenSettingsAt { get; init; }
 
-    /// <summary>此刻在翻译记录页。</summary>
-    internal bool LogPageActive => _logPageActive;
-
     /// <summary>切到翻译记录页（设置里的「查看翻译记录」、探针）。</summary>
     public void ShowTranslationLogPage() => SwitchPage(log: true);
 
@@ -174,6 +171,7 @@ public partial class LibraryWindow
             .ToList();
         LogList.ItemsSource = items;
 
+        _logAnchor = _logLead = -1;
         var index = previous is { } id ? items.FindIndex(item => item.Id == id) : -1;
         if (index < 0 && keepIndex is { } at)
         {
@@ -245,6 +243,11 @@ public partial class LibraryWindow
 
     private void OnLogSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        if (!_movingLogSelection)
+        {
+            _logAnchor = _logLead = LogList.SelectedIndex;
+        }
+
         UpdateLogExpansion();
         UpdateLogCommands();
     }
@@ -369,6 +372,11 @@ public partial class LibraryWindow
 
     /// <summary>按下的地方：只有按在一行上、挪过系统的拖动距离，才算拖出（用户需求 2026-10-28）。</summary>
     private (Point Origin, List<TranslationLogItem> Items)? _logDrag;
+
+    /// <summary>方向键连选的锚点与游标（appa03-F001）：SelectedItems.Add 不推进 SelectedIndex。</summary>
+    private int _logAnchor = -1;
+    private int _logLead = -1;
+    private bool _movingLogSelection;
 
     private void OnLogPressed(object sender, MouseButtonEventArgs e)
     {
@@ -646,17 +654,20 @@ public partial class LibraryWindow
             return;
         }
 
-        var next = Math.Clamp(LogList.SelectedIndex + step, 0, count - 1);
-        if (extend)
+        (_logAnchor, _logLead) = TranslationLogSelection.Move(
+            _logAnchor, _logLead, LogList.SelectedIndex, step, extend, count);
+
+        _movingLogSelection = true;
+        try
         {
-            LogList.SelectedItems.Add(LogList.Items[next]);
+            TranslationLogSelection.Select(LogList, _logAnchor, _logLead);
         }
-        else
+        finally
         {
-            LogList.SelectedIndex = next;
+            _movingLogSelection = false;
         }
 
-        LogList.ScrollIntoView(LogList.Items[next]);
+        LogList.ScrollIntoView(LogList.Items[_logLead]);
     }
 
 #if DEBUG
@@ -693,6 +704,55 @@ public partial class LibraryWindow
             + FormattableString.Invariant($"logDrag|single={singleDrag}|multiple={multipleDrag}") + Environment.NewLine;
     }
 #endif
+}
+
+/// <summary>
+/// 翻译记录页方向键选区的纯逻辑（appa03-F001）：与历史页同一套锚点/游标语义——
+/// 非扩展 = 单选移动（锚点随行）；Shift = 锚点不动、游标走，选中 = 锚点..游标。
+/// 单独拆出来是因为 WPF 的 <c>SelectedItems.Add</c> 不会推进 <c>SelectedIndex</c>，
+/// 用 <c>SelectedIndex</c> 当锚点第二次扩选就停在原处。
+/// </summary>
+internal static class TranslationLogSelection
+{
+    public static (int Anchor, int Lead) Move(
+        int anchor, int lead, int selectedIndex, int step, bool extend, int count)
+    {
+        if (count <= 0)
+        {
+            return (-1, -1);
+        }
+
+        if (anchor < 0 || lead < 0 || anchor >= count || lead >= count)
+        {
+            anchor = lead = Math.Clamp(selectedIndex, 0, count - 1);
+        }
+
+        if (!extend)
+        {
+            var next = Math.Clamp(lead + step, 0, count - 1);
+            return (next, next);
+        }
+
+        return (anchor, Math.Clamp(lead + step, 0, count - 1));
+    }
+
+    public static (int Low, int High) Range(int anchor, int lead)
+        => (Math.Min(anchor, lead), Math.Max(anchor, lead));
+
+    public static void Select(ListBox list, int anchor, int lead)
+    {
+        var (low, high) = Range(anchor, lead);
+        if (low < 0 || high >= list.Items.Count)
+        {
+            return;
+        }
+
+        list.SelectedItems.Clear();
+        for (var i = low; i <= high; i++)
+        {
+            list.SelectedItems.Add(list.Items[i]);
+        }
+    }
 }
 
 /// <summary>

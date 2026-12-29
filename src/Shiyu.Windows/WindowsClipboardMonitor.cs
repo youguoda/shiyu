@@ -329,43 +329,15 @@ public sealed class WindowsClipboardMonitor : IClipboardMonitor, IDisposable
     /// </summary>
     internal static string? ReadFormatted()
     {
-        var bytes = ReadBytes(HtmlFormat);
+        var bytes = WindowsClipboardImage.ReadBytes(HtmlFormat);
         return bytes is null ? null : ClipboardHtml.ExtractFragment(bytes);
     }
 
     /// <summary>Requires the clipboard to already be open.</summary>
     internal static string? ReadString(uint format)
     {
-        var bytes = ReadBytes(format);
+        var bytes = WindowsClipboardImage.ReadBytes(format);
         return bytes is null ? null : System.Text.Encoding.UTF8.GetString(bytes).TrimEnd('\0');
-    }
-
-    /// <summary>Requires the clipboard to already be open.</summary>
-    private static byte[]? ReadBytes(uint format)
-    {
-        var handle = NativeMethods.GetClipboardData(format);
-        if (handle == IntPtr.Zero)
-        {
-            return null;
-        }
-
-        var pointer = NativeMethods.GlobalLock(handle);
-        if (pointer == IntPtr.Zero)
-        {
-            return null;
-        }
-
-        try
-        {
-            var size = (int)NativeMethods.GlobalSize(handle);
-            var bytes = new byte[size];
-            Marshal.Copy(pointer, bytes, 0, size);
-            return bytes;
-        }
-        finally
-        {
-            NativeMethods.GlobalUnlock(handle);
-        }
     }
 
     public void Dispose()

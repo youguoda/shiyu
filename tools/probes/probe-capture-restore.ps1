@@ -45,7 +45,13 @@
 # hold the clipboard exactly the way that crashes the clipboard monitor of versions up
 # to 0.16.0 - a run on 2026-10-15 crashed the user's live instance that way - and a
 # fixed instance would still record the probe's copies into the real history.
-# A Windows 11 Notepad may keep the temp file as a restored tab; close it.
+# Cleanup closes ONLY the Notepad window this probe launched (tracked by its
+# snapshot baseline, PID and window handle - see lib.ps1's Stop-ProbeNotepad);
+# it never kills Notepad by name. A Windows 11 Notepad shares one process
+# across tabs, so a tab the user opens inside the probe's own Notepad process
+# during the run closes with it; that is documented and never touches any
+# other Notepad process. A Windows 11 Notepad may keep the temp file as a
+# restored tab; close it.
 #
 # ASCII only (see lib.ps1 header).
 
@@ -129,27 +135,28 @@ New-Item -ItemType Directory -Force -Path (Split-Path $targetFile) | Out-Null
 Set-Content -Path $targetFile -Value $Sentence -Encoding ASCII -NoNewline
 
 $notepad = $null
+$notepadWindow = $null
+$baselineWindows = @()
+$baselinePids = @()
 $p = $null
 $fields = @{}
 try {
     Set-Clipboard -Value $KnownClip
 
+    $baselineWindows = @([Shiyu.Probe.Native]::ListWindows())
+    $baselinePids = @(Get-ProbeNotepadPids)
     $notepad = Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $targetFile + '"') -PassThru
-    $npWindow = $null
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Date) -lt $deadline -and -not $npWindow) {
-        Start-Sleep -Milliseconds 500
-        $npWindow = @(Get-Process -Name 'notepad' -ErrorAction SilentlyContinue |
-            Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })[0]
-    }
-    if (-not $npWindow) {
+    $notepadWindow = Find-ProbeNotepadWindow -BaselineWindows $baselineWindows `
+        -BaselinePids $baselinePids -LaunchedPid $notepad.Id -TimeoutSec 15
+    if (-not $notepadWindow) {
         Skip-All 'Notepad did not open a window'
         return $script:Checks
     }
+    $npHandle = [IntPtr]$notepadWindow.Handle
     Start-Sleep -Milliseconds 800
-    [void][CaptureProbeWin]::SetForegroundWindow($npWindow.MainWindowHandle)
+    [void][CaptureProbeWin]::SetForegroundWindow($npHandle)
     Start-Sleep -Milliseconds 500
-    if ([CaptureProbeWin]::GetForegroundWindow() -ne $npWindow.MainWindowHandle) {
+    if ([CaptureProbeWin]::GetForegroundWindow() -ne $npHandle) {
         Skip-All 'could not bring Notepad to the foreground (focus lock); nothing was sent'
         return $script:Checks
     }
@@ -170,12 +177,10 @@ try {
     }
 } finally {
     if ($p) { Stop-ProbeApp $p }
-    # Only the Notepad this run started; never anything that was already there
-    # (a running Notepad is a SKIP above).
-    if ($notepad) {
-        Get-Process -Name 'notepad' -ErrorAction SilentlyContinue |
-            ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
-    }
+    # Only the Notepad window/process this run started - identified by the
+    # pre-launch snapshot, the launched PID and the tracked window handle
+    # (Windows 11 launcher/child handoff included). Never kill by name.
+    Stop-ProbeNotepad -Tracked $notepadWindow -Launcher $notepad -BaselinePids $baselinePids
     if ($null -ne $savedClipboard) {
         try { Set-Clipboard -Value $savedClipboard } catch { }
     } else {

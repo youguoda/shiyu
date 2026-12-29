@@ -314,6 +314,7 @@ public partial class PanelWindow : Window
         _template = PromptTemplates.ResolveDefault(settings);
         _templatesApply = settings.PromptTemplatesApply;
         _templateState = PanelTemplateState.For(_template, _templatesApply, wordMode: false);
+        ApplySentenceMode();
 
         Backdrop.AttachShell(this, Shell, () => BackdropKind.Acrylic);
 
@@ -870,12 +871,13 @@ public partial class PanelWindow : Window
     }
 
     /// <summary>
-    /// 实际生效的逐句对照（票 42）：改写类模板下固定为整段——逐句对照是给译文用的，
-    /// 改写结果和原文的句子对不上。用户原来的选择仍留在 <see cref="_sentenceMode"/>
-    /// 里，切回翻译类模板时恢复。
+    /// 实际生效的逐句对照（票 42；评审 appa04-F003）：改写类模板与单词态的词典布局下
+    /// 固定为整段——改写结果和原文的句子对不上，单词也不是句子。用户原来的选择仍留在
+    /// <see cref="_sentenceMode"/> 里，回到翻译类模板的句子时恢复，模式分段也随之可用。
     /// </summary>
     private bool SentenceView
-        => _sentenceMode && _templateState.Template.Kind == PromptTemplateKind.Translate;
+        => PanelOutputPolicy.ShowsSentencePairs(
+            _sentenceMode, _templateState.WordLayout, _templateState.Template.Kind);
 
     /// <summary>
     /// 头部按模板换脸（票 42）：模板含 {target} 时读作"中文 ⇄ 英语 · 口语"，不含时隐藏
@@ -1011,9 +1013,25 @@ public partial class PanelWindow : Window
         ApplySentenceMode();
     }
 
+    /// <summary>
+    /// ToggleButton 被再次点击（或 UIA 切换）时会先把自己取消勾选：只发 Unchecked，
+    /// Checked 不再触发。模式没有改变，<see cref="_sentenceMode"/> 仍是用户选的那个；
+    /// 按它把勾选原位摆回，保证「整段 / 逐句」任何一次点击后都恰好一个页签亮着。
+    /// </summary>
+    private void OnModeSegmentUnchecked(object sender, RoutedEventArgs e)
+    {
+        if (_applyingMode)
+        {
+            return;
+        }
+
+        ApplySentenceMode();
+    }
+
     /// <summary>开关只切显示：对照数据由同一份流式文本现算，切换零成本、随时可翻。
     /// Checked 事件（而非 Click）让键盘与 UIA 也能驱动；程序化设 IsChecked
-    /// 由 <see cref="_applyingMode"/> 挡住回环。</summary>
+    /// 由 <see cref="_applyingMode"/> 挡住回环；再次点击已选中的页签只发 Unchecked，
+    /// 由 <see cref="OnModeSegmentUnchecked"/> 摆回勾选。</summary>
     private void ApplySentenceMode()
     {
         _applyingMode = true;

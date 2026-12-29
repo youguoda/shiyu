@@ -535,7 +535,7 @@ internal partial class PreviewWindow : Window
     {
         if (_shown is not { Kind: EntryKind.Text } card) return;
         App.EditResult(EditHost.IsVisible && EditHost.SelectionLength > 0
-            ? EditHost.SelectedText : EditHost.Text, card.SourceApp, card.Expression?.SourceApp);
+            ? EditHost.SelectedText : WorkbenchText(), card.SourceApp, card.Expression?.SourceApp);
     }
 
     /// <summary>
@@ -579,6 +579,61 @@ internal partial class PreviewWindow : Window
 
     private static readonly Thickness EditingPadding = new(6, 6, 6, 6);
 
+    /// <summary>色块高度与它和色值文本之间的间距（appa04-F004）。</summary>
+    private const double SwatchHeight = 48;
+
+    private const double SwatchGap = 6;
+
+    internal enum WorkbenchBody { Reading, Editing, Colour }
+
+    /// <summary>钉住时正文区的形态：色值卡只读展示色块与色值，其余文本条目可编辑。</summary>
+    internal static WorkbenchBody BodyFor(BarCard? card)
+    {
+        if (card is null || card.Kind != EntryKind.Text)
+        {
+            return WorkbenchBody.Reading;
+        }
+
+        return card.Subtype == EntrySubtype.Color && SubtypeColor.TryParse(card.Text, out _)
+            ? WorkbenchBody.Colour
+            : WorkbenchBody.Editing;
+    }
+
+    /// <summary>
+    /// 把钉住的正文区切到卡片形态对应的布局：色值卡只读显示色块与色值文本，
+    /// 普通文本进编辑框，图片/文件保持只读查看。
+    /// </summary>
+    internal WorkbenchBody ApplyWorkbenchBody(BarCard card)
+    {
+        var isText = card.Kind != EntryKind.Image && card.Kind != EntryKind.Files;
+        var body = BodyFor(card);
+        var isColour = body == WorkbenchBody.Colour;
+        if (isColour)
+        {
+            SubtypeColor.TryParse(card.Text, out var colour);
+            SwatchHost.Background = new SolidColorBrush(
+                System.Windows.Media.Color.FromArgb(colour.A, colour.R, colour.G, colour.B));
+        }
+        else
+        {
+            SwatchHost.Background = null;
+        }
+
+        SwatchHost.Visibility = isColour ? Visibility.Visible : Visibility.Collapsed;
+        SwatchValueHost.Visibility = isColour ? Visibility.Visible : Visibility.Collapsed;
+        SwatchText.Text = isColour ? card.Text : string.Empty;
+
+        EditHost.Visibility = body == WorkbenchBody.Editing ? Visibility.Visible : Visibility.Collapsed;
+        TextHost.Visibility = isText ? Visibility.Collapsed : TextHost.Visibility;
+        EditHost.Text = body == WorkbenchBody.Editing ? card.Text : string.Empty;
+        _savedDraft = EditHost.Text;
+        DraftState.Visibility = Visibility.Collapsed;
+
+        // 当编辑器用时留白要少（用户需求 2026-10-28）：外框的 12/10 加编辑框自己的内边距，字四周空出二十多 DIP。
+        Root.Padding = isText ? EditingPadding : ReadingPadding;
+        return body;
+    }
+
     /// <summary>
     /// 钉住那一刻把窗变成工作台：文本类正文换编辑框、颜色给色块、动作行按
     /// 形态出芯片；图片初始化缩放变换。取消钉（TeardownWorkbench）全部还原。
@@ -592,24 +647,8 @@ internal partial class PreviewWindow : Window
         }
 
         var isText = card.Kind != EntryKind.Image && card.Kind != EntryKind.Files;
-        SubtypeColor colour = default;
-        var isColour = card.Subtype == EntrySubtype.Color
-            && SubtypeColor.TryParse(card.Text, out colour);
-        if (isColour)
-        {
-            SwatchHost.Background = new SolidColorBrush(
-                System.Windows.Media.Color.FromArgb(colour.A, colour.R, colour.G, colour.B));
-        }
-        SwatchHost.Visibility = isColour ? Visibility.Visible : Visibility.Collapsed;
-
-        EditHost.Visibility = isText ? Visibility.Visible : Visibility.Collapsed;
-        TextHost.Visibility = isText ? Visibility.Collapsed : TextHost.Visibility;
-        EditHost.Text = isText ? card.Text : string.Empty;
-        _savedDraft = EditHost.Text;
-        DraftState.Visibility = Visibility.Collapsed;
-
-        // 当编辑器用时留白要少（用户需求 2026-10-28）：外框的 12/10 加编辑框自己的内边距，字四周空出二十多 DIP。
-        Root.Padding = isText ? EditingPadding : ReadingPadding;
+        var body = ApplyWorkbenchBody(card);
+        var isColour = body == WorkbenchBody.Colour;
 
         ActionRow.Items.Clear();
 
@@ -652,8 +691,10 @@ internal partial class PreviewWindow : Window
         {
             // 关掉悬停教学时，初次测量没有给底部动作留位置。钉住不能挤掉正文。
             var extra = ShowsTeaching(card) ? 0 : TeachRowHeight;
+            // 色值卡的色块和色值文本分行，给色块留出它自己的高度（appa04-F004）。
+            var swatchRoom = isColour ? SwatchHeight + SwatchGap : 0;
             var width = isText ? Math.Max(Width, 320) : Width;
-            var height = Math.Min(Height + extra, _monitor.HeightDip);
+            var height = Math.Min(Height + extra + swatchRoom, _monitor.HeightDip);
             if (width != Width || height != Height)
             {
                 ResizeAround(width, height, 0, 0);
@@ -673,6 +714,8 @@ internal partial class PreviewWindow : Window
         ActionRow.Items.Clear();
         ActionRow.Visibility = Visibility.Collapsed;
         EditHost.Visibility = Visibility.Collapsed;
+        SwatchValueHost.Visibility = Visibility.Collapsed;
+        SwatchText.Text = string.Empty;
         SwatchHost.Visibility = Visibility.Collapsed;
         _imageDragging = false;
         _zoomSettle?.Stop();
@@ -695,7 +738,8 @@ internal partial class PreviewWindow : Window
 
     /// <summary>动作行此刻的文本：编辑框里改过的算数，没编辑就是原文。</summary>
     private string WorkbenchText()
-        => _shown?.Kind == EntryKind.Text ? EditHost.Text : (_shown?.Text ?? string.Empty);
+        => BodyFor(_shown) == WorkbenchBody.Editing
+            ? EditHost.Text : (_shown?.Text ?? string.Empty);
 
     private void ApplyImageTransform()
     {
@@ -1209,9 +1253,7 @@ internal partial class PreviewWindow : Window
             return;
         }
 
-        if (e.OriginalSource is System.Windows.Controls.TextBox
-            or System.Windows.Controls.Primitives.ButtonBase
-            or System.Windows.Controls.Primitives.ScrollBar)
+        if (!WorkbenchDragStarts(e.OriginalSource))
         {
             return;
         }
@@ -1221,6 +1263,10 @@ internal partial class PreviewWindow : Window
             e.Handled = true;
         }
     }
+
+    /// <summary>按下处是否该开始拖窗：色块与色值文本区不做拖窗把手（appa04-F004）。</summary>
+    internal bool WorkbenchDragStarts(object? source)
+        => DragGrip.IsGrip(source, this, SwatchHost, SwatchValueHost);
 
     private void OnMouseEnter(object sender, MouseEventArgs e) => PointerRestingOnPanel?.Invoke();
 

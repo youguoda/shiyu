@@ -69,9 +69,10 @@ foreach ($line in $raw) {
     }
 }
 
+# A missing step returns $null (never an empty table), so absence is explicit.
 function Get-Step([string]$Name) {
     if ($steps.ContainsKey($Name)) { return $steps[$Name] }
-    return @{}
+    return $null
 }
 
 function Field($Step, [string]$Key, [string]$Fallback) {
@@ -84,6 +85,43 @@ function ConvertTo-InvariantDouble([string]$Text) {
     if ([double]::TryParse($Text, [System.Globalization.NumberStyles]::Float,
         [System.Globalization.CultureInfo]::InvariantCulture, [ref]$value)) { return $value }
     return -1.0
+}
+
+# Strict boolean for evidence fields: only the exact log tokens True/False are
+# valid; anything else yields $null and its check fails closed.
+function ConvertTo-ProbeBool($Step, [string]$Key) {
+    $text = Field $Step $Key ''
+    if ($text -ceq 'True') { return $true }
+    if ($text -ceq 'False') { return $false }
+    return $null
+}
+
+# Evidence gate for negative assertions: every listed Step.field must exist
+# and parse as expected. Missing evidence is an explicit FAIL, never a vacuous
+# PASS (audit probes02-F003).
+function Add-EvidenceCheck([string]$Name, [string[]]$Required, [scriptblock]$Test) {
+    $missing = @()
+    foreach ($item in $Required) {
+        $split = $item.Split('.', 2)
+        $stepName = $split[0]
+        $key = $split[1]
+        if (-not $steps.ContainsKey($stepName)) {
+            $label = "step:$stepName"
+            if ($missing -notcontains $label) { $missing += $label }
+            continue
+        }
+        if (-not $steps[$stepName].ContainsKey($key)) {
+            $missing += "$stepName.$key"
+        }
+    }
+    if ($missing.Count -gt 0) {
+        Add-Check $Name 'FAIL' ("missing evidence, cannot judge: " + ($missing -join ', '))
+        return
+    }
+    $verdict = & $Test
+    $detail = if ($verdict -and $verdict.Detail) { [string]$verdict.Detail } else { 'check produced no detail' }
+    $ok = [bool]($verdict -and $verdict.Ok)
+    Add-Check $Name $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 }
 
 $a = Get-Step 'A-text-text'
@@ -162,73 +200,106 @@ Add-Check 'flow:workbench-log-complete' $(if ($ok) { 'PASS' } else { 'FAIL' }) "
 
 # --- defect repros (FAIL = the defect reproduces) ------------------------------
 
-$editVisible = (Field $a 'editVisible' '?') -eq 'True'
-$textBodyVisible = (Field $a 'textBodyVisible' '?') -eq 'True'
-$ok = -not ($editVisible -and $textBodyVisible)
-Add-Check 'defect:preview-stale-edit-overprint' $(if ($ok) { 'PASS' } else { 'FAIL' }) "entry B: readonly body + edit box both visible: $textBodyVisible/$editVisible"
+# Each check names the Step.field evidence it needs. Missing evidence is FAIL;
+# a negative assertion is never satisfied by an absent or malformed field.
 
-$draftIsA = (Field $a 'draftIsA' '?') -eq 'True'
-$ok = -not $draftIsA
-Add-Check 'defect:preview-draft-bleed' $(if ($ok) { 'PASS' } else { 'FAIL' }) "entry B still carries A's draft: draftIsA=$draftIsA len=$(Field $a 'draftLen' '?')"
+Add-EvidenceCheck 'defect:preview-stale-edit-overprint' @('A-text-text.editVisible', 'A-text-text.textBodyVisible') {
+    $editVisible = ConvertTo-ProbeBool $a 'editVisible'
+    $textBodyVisible = ConvertTo-ProbeBool $a 'textBodyVisible'
+    $ok = ($null -ne $editVisible) -and ($null -ne $textBodyVisible) -and -not ($editVisible -and $textBodyVisible)
+    [pscustomobject]@{ Ok = $ok; Detail = "entry B: readonly body + edit box both visible: $textBodyVisible/$editVisible" }
+}
 
-$chipsVisible = (Field $a 'chipsVisible' '?') -eq 'True'
-$teachVisible = (Field $a 'teachVisible' '?') -eq 'True'
-$ok = -not ($chipsVisible -and $teachVisible)
-Add-Check 'defect:preview-stale-chips-overprint' $(if ($ok) { 'PASS' } else { 'FAIL' }) "entry B: leftover chips over the teach row: chips=$chipsVisible teach=$teachVisible ($(Field $a 'chips' '?'))"
+Add-EvidenceCheck 'defect:preview-draft-bleed' @('A-text-text.draftIsA', 'A-text-text.draftLen') {
+    $draftIsA = ConvertTo-ProbeBool $a 'draftIsA'
+    $ok = $draftIsA -eq $false
+    [pscustomobject]@{ Ok = $ok; Detail = "entry B still carries A's draft: draftIsA=$draftIsA len=$(Field $a 'draftLen' '?')" }
+}
 
-$fired = ConvertTo-InvariantDouble (Field $b 'fired' '0')
-$ok = $fired -eq 0
-Add-Check 'defect:preview-chip-fires-unpinned' $(if ($ok) { 'PASS' } else { 'FAIL' }) "leftover chip fired while unpinned: fired=$fired"
+Add-EvidenceCheck 'defect:preview-stale-chips-overprint' @('A-text-text.chipsVisible', 'A-text-text.teachVisible', 'A-text-text.chips') {
+    $chipsVisible = ConvertTo-ProbeBool $a 'chipsVisible'
+    $teachVisible = ConvertTo-ProbeBool $a 'teachVisible'
+    $ok = ($null -ne $chipsVisible) -and ($null -ne $teachVisible) -and -not ($chipsVisible -and $teachVisible)
+    [pscustomobject]@{ Ok = $ok; Detail = "entry B: leftover chips over the teach row: chips=$chipsVisible teach=$teachVisible ($(Field $a 'chips' '?'))" }
+}
 
-$ok = (Field $b 'store' '?') -eq '0' -and (Field $c 'saved' '?') -eq 'True'
-Add-Check 'defect:preview-saveasnew-wrong-text' $(if ($ok) { 'PASS' } else { 'FAIL' }) "save as new: unpinned writes=$(Field $b 'store' '?'), current draft and saved state=$(Field $c 'saved' '?')"
+Add-EvidenceCheck 'defect:preview-chip-fires-unpinned' @('B-chip-unpinned.fired') {
+    $fired = ConvertTo-InvariantDouble (Field $b 'fired' '')
+    $ok = $fired -eq 0
+    [pscustomobject]@{ Ok = $ok; Detail = "leftover chip fired while unpinned: fired=$fired" }
+}
 
-$clicks = ConvertTo-InvariantDouble (Field $c 'clicksFired' '0')
-$ok = $clicks -eq 1
-Add-Check 'defect:preview-handler-accumulation' $(if ($ok) { 'PASS' } else { 'FAIL' }) "one chip click after 5 pins fired: $clicks handlers (store delta $(Field $c 'store' '?'))"
+Add-EvidenceCheck 'defect:preview-saveasnew-wrong-text' @('B-chip-unpinned.store', 'C-accumulate.saved') {
+    $ok = (Field $b 'store' '?') -eq '0' -and (Field $c 'saved' '?') -eq 'True'
+    [pscustomobject]@{ Ok = $ok; Detail = "save as new: unpinned writes=$(Field $b 'store' '?'), current draft and saved state=$(Field $c 'saved' '?')" }
+}
 
-$clickedC = (Field $c 'clicked' '?') -eq 'True'
-$ok = $clickedC -and ($clicks -gt 0)
-Add-Check 'defect:preview-chip-clicks-dead' $(if ($ok) { 'PASS' } else { 'FAIL' }) "pinned chip click raised but WorkbenchAction never fired (sender is the row, not the button): clicked=$clickedC fired=$clicks"
+Add-EvidenceCheck 'defect:preview-handler-accumulation' @('C-accumulate.clicksFired', 'C-accumulate.store') {
+    $clicks = ConvertTo-InvariantDouble (Field $c 'clicksFired' '')
+    $ok = $clicks -eq 1
+    [pscustomobject]@{ Ok = $ok; Detail = "one chip click after 5 pins fired: $clicks handlers (store delta $(Field $c 'store' '?'))" }
+}
 
-$crossFired = ConvertTo-InvariantDouble (Field $d 'fired' '0')
-$linkChips = Field $d 'linkChips' ''
-$ok = -not (($crossFired -ge 1) -and ($linkChips -eq 'copy-image'))
-Add-Check 'defect:preview-chip-cross-kind' $(if ($ok) { 'PASS' } else { 'FAIL' }) "link preview keeps the image chip and it fires: chips=$linkChips fired=$crossFired"
+Add-EvidenceCheck 'defect:preview-chip-clicks-dead' @('C-accumulate.clicked', 'C-accumulate.clicksFired') {
+    $clickedC = ConvertTo-ProbeBool $c 'clicked'
+    $clicks = ConvertTo-InvariantDouble (Field $c 'clicksFired' '')
+    $ok = ($clickedC -eq $true) -and ($clicks -gt 0)
+    [pscustomobject]@{ Ok = $ok; Detail = "pinned chip click raised but WorkbenchAction never fired (sender is the row, not the button): clicked=$clickedC fired=$clicks" }
+}
+
+Add-EvidenceCheck 'defect:preview-chip-cross-kind' @('D-text-image-link.fired', 'D-text-image-link.linkChips') {
+    $crossFired = ConvertTo-InvariantDouble (Field $d 'fired' '')
+    $linkChips = Field $d 'linkChips' ''
+    $ok = ($crossFired -ge 0) -and ($linkChips.Length -gt 0) -and -not (($crossFired -ge 1) -and ($linkChips -eq 'copy-image'))
+    [pscustomobject]@{ Ok = $ok; Detail = "link preview keeps the image chip and it fires: chips=$linkChips fired=$crossFired" }
+}
 
 $burst = Get-Step 'burst'
 $scale = ConvertTo-InvariantDouble (Field $burst 'scale' '-1')
 $ok = (Field $burst 'n' '-1') -eq '1' -and [math]::Abs($scale - 2.44140625) -lt 0.0001
 Add-Check 'flow:preview-wheel-burst' $(if ($ok) { 'PASS' } else { 'FAIL' }) "4 ticks in one frame: scale=$scale, layouts=$(Field $burst 'n' '?')"
 
-$eScale = ConvertTo-InvariantDouble (Field $e 'scale' '-1')
-$eOrigin = Field $e 'origin' '?'
-$ok = ([math]::Abs($eScale - 1) -le 0.001) -and ($eOrigin -eq '0.000;0.000')
-Add-Check 'defect:preview-stale-zoom' $(if ($ok) { 'PASS' } else { 'FAIL' }) "next image preview opens with the last zoom/pan: scale=$eScale origin=$eOrigin (pan left $(Field $e 'originAfterPan' '?'))"
+Add-EvidenceCheck 'defect:preview-stale-zoom' @('E-image-image.scale', 'E-image-image.origin', 'E-image-image.originAfterPan') {
+    $eScale = ConvertTo-InvariantDouble (Field $e 'scale' '')
+    $eOrigin = Field $e 'origin' ''
+    $ok = ([math]::Abs($eScale - 1) -le 0.001) -and ($eOrigin -eq '0.000;0.000')
+    [pscustomobject]@{ Ok = $ok; Detail = "next image preview opens with the last zoom/pan: scale=$eScale origin=$eOrigin (pan left $(Field $e 'originAfterPan' '?'))" }
+}
 
-$fPinned = (Field $f 'pinnedAfterRemove' '?') -eq 'True'
-$fGlyph = Field $f 'glyph' '?'
-$ok = $fPinned -or ($fGlyph -ne 'full')
-Add-Check 'defect:preview-pin-glyph-stale' $(if ($ok) { 'PASS' } else { 'FAIL' }) "after forced takedown the glyph still reads full: pinned=$fPinned glyph=$fGlyph"
+Add-EvidenceCheck 'defect:preview-pin-glyph-stale' @('F-forced.pinnedAfterRemove', 'F-forced.glyph') {
+    $fPinned = ConvertTo-ProbeBool $f 'pinnedAfterRemove'
+    $fGlyph = Field $f 'glyph' ''
+    $ok = ($null -ne $fPinned) -and ($fGlyph.Length -gt 0) -and ($fPinned -or ($fGlyph -ne 'full'))
+    [pscustomobject]@{ Ok = $ok; Detail = "after forced takedown the glyph still reads full: pinned=$fPinned glyph=$fGlyph" }
+}
 
-$whenVisible = (Field $f 'whenVisible' '?') -eq 'True'
-$kindVisible = (Field $f 'kindVisible' '?') -eq 'True'
-$ok = $whenVisible -and $kindVisible
-Add-Check 'defect:preview-meta-missing' $(if ($ok) { 'PASS' } else { 'FAIL' }) "unpinned preview after a forced takedown lost its meta row: when=$whenVisible kind=$kindVisible"
+Add-EvidenceCheck 'defect:preview-meta-missing' @('F-forced.whenVisible', 'F-forced.kindVisible') {
+    $whenVisible = ConvertTo-ProbeBool $f 'whenVisible'
+    $kindVisible = ConvertTo-ProbeBool $f 'kindVisible'
+    $ok = ($whenVisible -eq $true) -and ($kindVisible -eq $true)
+    [pscustomobject]@{ Ok = $ok; Detail = "unpinned preview after a forced takedown lost its meta row: when=$whenVisible kind=$kindVisible" }
+}
 
-$pinnedBefore = (Field $f 'pinnedBefore' '?') -eq 'True'
-$pinnedAfter = (Field $f 'pinnedAfterClick' '?') -eq 'True'
-$glyphBefore = Field $f 'glyphBeforeClick' '?'
-$ok = $pinnedBefore -or ($glyphBefore -ne 'full') -or (-not $pinnedAfter)
-Add-Check 'defect:preview-pin-click-inverted' $(if ($ok) { 'PASS' } else { 'FAIL' }) "glyph said pinned but the first click pins (inverted): before=$pinnedBefore glyph=$glyphBefore after=$pinnedAfter"
+Add-EvidenceCheck 'defect:preview-pin-click-inverted' @('F-forced.pinnedBefore', 'F-forced.glyphBeforeClick', 'F-forced.pinnedAfterClick') {
+    $pinnedBefore = ConvertTo-ProbeBool $f 'pinnedBefore'
+    $pinnedAfter = ConvertTo-ProbeBool $f 'pinnedAfterClick'
+    $glyphBefore = Field $f 'glyphBeforeClick' ''
+    $ok = ($null -ne $pinnedBefore) -and ($null -ne $pinnedAfter) -and ($glyphBefore.Length -gt 0) -and
+        ($pinnedBefore -or ($glyphBefore -ne 'full') -or (-not $pinnedAfter))
+    [pscustomobject]@{ Ok = $ok; Detail = "glyph said pinned but the first click pins (inverted): before=$pinnedBefore glyph=$glyphBefore after=$pinnedAfter" }
+}
 
-$editStill = (Field $g 'editStillVisible' '?') -eq 'True'
-$ok = -not $editStill
-Add-Check 'defect:preview-esc-no-exit' $(if ($ok) { 'PASS' } else { 'FAIL' }) "Esc in the edit box left it editing: editStillVisible=$editStill"
+Add-EvidenceCheck 'defect:preview-esc-no-exit' @('G-esc-dblclick.editStillVisible') {
+    $editStill = ConvertTo-ProbeBool $g 'editStillVisible'
+    $ok = $editStill -eq $false
+    [pscustomobject]@{ Ok = $ok; Detail = "Esc in the edit box left it editing: editStillVisible=$editStill" }
+}
 
-$gScale = ConvertTo-InvariantDouble (Field $g 'scaleAfterDblClick' '-1')
-$ok = (Field $g 'square' '?') -eq 'True' -and (Field $g 'size' '?') -eq '112.0x112.0'
-Add-Check 'defect:preview-dblclick-no-reset' $(if ($ok) { 'PASS' } else { 'FAIL' }) "double-click square: $(Field $g 'size' '?'), scale $gScale"
+Add-EvidenceCheck 'defect:preview-dblclick-no-reset' @('G-esc-dblclick.square', 'G-esc-dblclick.size', 'G-esc-dblclick.scaleAfterDblClick') {
+    $gScale = ConvertTo-InvariantDouble (Field $g 'scaleAfterDblClick' '')
+    $ok = (Field $g 'square' '?') -eq 'True' -and (Field $g 'size' '?') -eq '112.0x112.0'
+    [pscustomobject]@{ Ok = $ok; Detail = "double-click square: $(Field $g 'size' '?'), scale $gScale" }
+}
 
 # --- feature: the pinned preview drags by its body, and keeps its place -------
 $h = if ($LocalInput) { Get-Step 'H-local-move' } else { Get-Step 'H-window-drag' }

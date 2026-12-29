@@ -20,6 +20,19 @@ internal static class SurfaceLayoutProbes
     internal static Rect Bounds(FrameworkElement child, UIElement root)
         => new(child.TranslatePoint(default, root), child.RenderSize);
 
+    internal static IEnumerable<DependencyObject> Descendants(DependencyObject root)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            yield return child;
+            foreach (var deeper in Descendants(child))
+            {
+                yield return deeper;
+            }
+        }
+    }
+
     internal static void Note(StringBuilder log, FrameworkElement host, params FrameworkElement[] controls)
     {
         foreach (var control in controls)

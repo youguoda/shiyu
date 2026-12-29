@@ -142,13 +142,6 @@ public class DesignTokenTests
     }
 
     [Fact]
-    public void The_spacing_scale_is_strictly_ascending_and_distinct()
-    {
-        Assert.Equal(DesignTokens.SpacingScale.Distinct(), DesignTokens.SpacingScale);
-        Assert.Equal(DesignTokens.SpacingScale.OrderBy(v => v), DesignTokens.SpacingScale);
-    }
-
-    [Fact]
     public void A_fresh_install_follows_whatever_the_system_prefers()
     {
         Assert.Equal(AppTheme.System, new AppSettings().Theme);

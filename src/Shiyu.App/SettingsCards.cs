@@ -45,12 +45,6 @@ internal sealed class SettingsCardView
 
     public FrameworkElement Root => _root;
 
-    public double MinHeight
-    {
-        get => _root.MinHeight;
-        set => _root.MinHeight = value;
-    }
-
     public Thickness Margin
     {
         get => _root.Margin;

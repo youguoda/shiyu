@@ -127,6 +127,9 @@ jobs:
       - name: 静默 catch 检查
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/checks/no-silent-catch.ps1
 
+      - name: 静默 catch 门禁自身的字符串词法回归
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/checks/test-no-silent-catch.ps1
+
       # 票 19：Themes/ 外禁字面量字号/圆角/文字透明度——字面量会绕过令牌与对比度测试。
       # 豁免须带 token-ok: 注释写明理由。
       - name: 硬编码令牌检查
@@ -146,6 +149,12 @@ jobs:
 
       - name: 探针汇总和退出码（无桌面）
         run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-run-all.ps1
+
+      - name: 探针安全与参数透传回归（合成替身，无桌面/真实输入）
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-probe-safety.ps1
+
+      - name: 探针信号门禁回归（合成日志，无桌面/真实输入）
+        run: powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tools/probes/test-probe-signal.ps1
 
       # Only the offline checker and synthetic evidence. Never sign a manual path in CI.
       - name: v7 候选记录、实机矩阵与连续版本判定（仅合成数据）
@@ -189,6 +198,35 @@ jobs:
 
       - name: 发布 self-contained win-x64
         run: dotnet publish src/Shiyu.App/Shiyu.App.csproj -c Release -r win-x64 --self-contained true -p:Version=0.0.0-ci -o publish
+
+      - name: 打 zip 与校验和并演练更新包路径
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $drill = Join-Path $env:RUNNER_TEMP ('shiyu-drill-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $drill | Out-Null
+          $zip = Join-Path $drill 'shiyu-win-x64.zip'
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            (Join-Path $PWD 'publish'), $zip,
+            [System.IO.Compression.CompressionLevel]::Optimal, $false)
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  shiyu-win-x64.zip" | Set-Content -NoNewline (Join-Path $drill 'shiyu-win-x64.zip.sha256')
+          $openssl = (Get-Command openssl -ErrorAction SilentlyContinue).Source
+          if (-not $openssl) { $openssl = 'C:\Program Files\Git\usr\bin\openssl.exe' }
+          $key = Join-Path $drill 'drill-key.pem'
+          $pub = Join-Path $drill 'drill-pub.pem'
+          & $openssl ecparam -name prime256v1 -genkey -noout -out $key
+          if ($LASTEXITCODE -ne 0) { throw 'drill key generation failed' }
+          & $openssl ec -in $key -pubout -out $pub
+          if ($LASTEXITCODE -ne 0) { throw 'drill public key export failed' }
+          & $openssl dgst -sha256 -sign $key -out (Join-Path $drill 'shiyu-win-x64.zip.sig') $zip
+          if ($LASTEXITCODE -ne 0) { throw 'drill signature failed' }
+          $env:SHIYU_DRILL_DIR = $drill
+          $env:SHIYU_DRILL_PUB = $pub
+          $env:SHIYU_DRILL_VERSION = '0.0.0-ci'
+          $env:SHIYU_DRILL_REQUIRED = '1'
+          dotnet test tests/Shiyu.Core.Tests/Shiyu.Core.Tests.csproj -c Release --filter 'FullyQualifiedName~ReleasePackagingDrillTests'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: 打安装包
         shell: pwsh

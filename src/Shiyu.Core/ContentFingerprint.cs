@@ -23,9 +23,6 @@ public static class ContentFingerprint
         return Convert.ToHexString(digest);
     }
 
-    internal static bool SameContent(Entry left, Entry right)
-        => left.Kind == right.Kind && Of(left) == Of(right);
-
     private static byte[] PayloadOf(Entry entry) => entry.Kind switch
     {
         // A pair is neither a plain copy nor a different original sharing

@@ -47,10 +47,10 @@ public class KeyMapTests
     }
 
     [Fact]
-    public void The_reference_names_every_surface_that_honors_a_shared_key()
+    public void The_reference_resolves_shared_keys_on_the_library_surface()
     {
-        Assert.Contains("历史", KeyMap.CheatSheetLine(KeyMap.Find("pin")!));
-        Assert.Contains("历史", KeyMap.CheatSheetLine(KeyMap.Find("search")!));
+        Assert.Equal("P", KeyMap.EffectiveKey(KeyMap.Find("pin")!, KeySurface.Library));
+        Assert.Equal("Ctrl+F", KeyMap.EffectiveKey(KeyMap.Find("search")!, KeySurface.Library));
         Assert.Equal($"Ctrl+1–{SettingsSchema.Tree.Count}", KeyMap.Find("nav")!.Settings);
     }
 
@@ -165,34 +165,37 @@ public class KeyMapTests
     }
 
     [Fact]
-    public void Tray_menu_lines_carry_the_live_combination_in_the_accelerator_column()
+    public void Tray_menu_labels_and_combinations_come_from_the_live_settings()
     {
-        // Win32 菜单惯例：\t 之后的文本右对齐成加速键列（§5.2）。
-        Assert.Equal("快速粘贴\tWin+Alt+V", KeyMap.TrayMenuLine(HotkeyAction.QuickBar, new AppSettings()));
-        Assert.Equal("翻译剪贴板\tWin+Alt+X",
-            KeyMap.TrayMenuLine(HotkeyAction.ClipboardTranslate, new AppSettings()));
+        // 菜单行文与组合键分开取自键位表与实时设置（§5.2）。
+        var settings = new AppSettings();
+        Assert.Equal("快速粘贴", KeyMap.TrayLabel(HotkeyAction.QuickBar));
+        Assert.Equal("Win+Alt+V", KeyMap.Combination(HotkeyAction.QuickBar, settings));
+        Assert.Equal("翻译剪贴板", KeyMap.TrayLabel(HotkeyAction.ClipboardTranslate));
+        Assert.Equal("Win+Alt+X", KeyMap.Combination(HotkeyAction.ClipboardTranslate, settings));
     }
 
     [Fact]
-    public void A_menu_row_without_a_hotkey_has_no_accelerator_column()
+    public void A_menu_action_without_a_hotkey_has_only_its_label()
     {
-        // 打开管理窗默认不设：行文里连 \t 都不出现，空列比没列诚实。
-        Assert.Equal("历史…", KeyMap.TrayMenuLine(HotkeyAction.Library, new AppSettings()));
+        // 打开管理窗默认不设：只有行文，没有组合键可放进加速键列。
+        Assert.Equal("历史…", KeyMap.TrayLabel(HotkeyAction.Library));
+        Assert.Null(KeyMap.Combination(HotkeyAction.Library, new AppSettings()));
     }
 
     [Fact]
     public void The_reverse_input_preview_is_named_and_carries_its_configured_combination()
     {
         // 配置预览只读设置。实际托盘是否显示此键另由 shortcuts 对照注册结果检查。
+        var defaults = new AppSettings();
         Assert.Equal("反向输入", KeyMap.TrayLabel(HotkeyAction.ReverseInput));
-        Assert.Equal("反向输入\tWin+Alt+Q", KeyMap.TrayMenuLine(HotkeyAction.ReverseInput, new AppSettings()));
+        Assert.Equal("Win+Alt+Q", KeyMap.Combination(HotkeyAction.ReverseInput, defaults));
         Assert.Equal(
-            "反向输入\tCtrl+Alt+R",
-            KeyMap.TrayMenuLine(
+            "Ctrl+Alt+R",
+            KeyMap.Combination(
                 HotkeyAction.ReverseInput, new AppSettings { ReverseInputHotkey = "Ctrl+Alt+R" }));
-        Assert.Equal(
-            "反向输入",
-            KeyMap.TrayMenuLine(HotkeyAction.ReverseInput, new AppSettings { ReverseInputHotkey = " " }));
+        Assert.Null(
+            KeyMap.Combination(HotkeyAction.ReverseInput, new AppSettings { ReverseInputHotkey = " " }));
     }
 
     [Fact]
@@ -200,10 +203,8 @@ public class KeyMapTests
     {
         foreach (var action in Enum.GetValues<HotkeyAction>())
         {
-            var line = KeyMap.TrayMenuLine(action, new AppSettings());
-            var label = line.Split('\t')[0];
+            var label = KeyMap.TrayLabel(action);
             Assert.False(string.IsNullOrWhiteSpace(label));
-            Assert.Contains(label, line);
         }
     }
 
@@ -219,55 +220,6 @@ public class KeyMapTests
     {
         Assert.Empty(KeyMap.Chips(null));
         Assert.Empty(KeyMap.Chips("  "));
-    }
-
-    [Fact]
-    public void Cheat_sheet_lines_snapshot_the_rendered_table()
-    {
-        // 共享的键也应标明适用窗口。实际控件与按键另由 shortcuts 检查。
-        Assert.Equal(
-        [
-            "搜索：窄条 Ctrl+F · 设置 Ctrl+F · 历史 Ctrl+F · 翻译记录 Ctrl+F",
-            "粘贴（主动作）：窄条 Enter（对选中的卡片）",
-            "纯文本粘贴：窄条 Ctrl+Enter（选中文字卡片时，不带 HTML 和 RTF 格式）",
-            "打开搜索结果（主动作）：设置 Enter（搜索有结果时）",
-            "复制：窄条 C · 历史 C / Enter",
-            "打开：窄条 O（仅适用于可打开的条目）",
-            "置顶：窄条 P · 历史 P",
-            "收藏：窄条 S · 历史 S",
-            "备注：窄条 N · 历史 N",
-            "归组：窄条 G · 历史 G",
-            "删除：窄条 D · 历史 D / Delete · 翻译记录 D / Delete",
-            "撤销：窄条 Z · 历史 Z / Ctrl+Z · 翻译记录 Z / Ctrl+Z（删除后的片刻内）",
-            "预览全文：窄条 按住 Space · 历史 按住 Space",
-            "钉住预览：窄条 Ctrl+T（开着的预览直接钉；没开就把选中的卡片钉成一扇，可同时钉多扇）",
-            "编号直达：窄条 1–9、0（呼出或挑选时直贴；点击搜索框或 Ctrl+F 后输入数字，Ctrl+数字直贴）",
-            "切换类型：窄条 ←→",
-            "只看收藏：窄条 Alt+S",
-            "标签：窄条 Tab · 历史 T",
-            "切换操作区：窄条 F6（操作区内 Tab 选按钮，F6 返回搜索）",
-            "移动选择：窄条 ↑ ↓ · 历史 ↑ ↓ · 翻译记录 ↑ ↓",
-            "连选：历史 Shift+↑ / Shift+↓ · 翻译记录 Shift+↑ / Shift+↓",
-            "全选：历史 Ctrl+A · 翻译记录 Ctrl+A",
-            "区域循环：历史 F6",
-            "关闭窗口：历史 Ctrl+W · 翻译记录 Ctrl+W",
-            "切换页签：历史 Ctrl+Tab · 翻译记录 Ctrl+Tab（剪贴板历史 / 翻译记录）",
-            "复制译文：翻译记录 C / Enter",
-            "复制原文：翻译记录 O",
-            "翻译或贴回：反向输入 Enter（改写先生成，再按一次贴回；查找表达时只复制）",
-            "换行：反向输入 Shift+Enter",
-            "切换方向：反向输入 Tab（在输入框中使用；改写时切换输出语言）",
-            "切换操作区：反向输入 F6（操作区用 Tab 或 Shift+Tab 选按钮，F6 返回输入）",
-            "查找表达：反向输入 Ctrl+F（在本地查找已保存的表达和术语）",
-            "切换提示词模板：反向输入 Ctrl+E（仅自备密钥模式）",
-            "分层退出：反向输入 Esc（先退出查找或菜单；钉住时先取消钉住，同时取消待贴回）",
-            "显示键帽：窄条 按住 Ctrl · 设置 按住 Ctrl · 历史 按住 Ctrl",
-            "键位速查：设置 F1 / ? · 历史 F1 / ? · 翻译记录 F1（输入文字时请用 F1）",
-            "切换设置页：设置 Ctrl+1–6",
-            "选择搜索结果：设置 ↑ ↓",
-            "分层退出：窄条 Esc · 历史 Esc · 翻译记录 Esc",
-        ],
-            KeyMap.CheatSheetLines());
     }
 
     [Fact]

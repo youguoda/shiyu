@@ -69,6 +69,15 @@ public partial class App
         crash.Start();
     }
 
+    // 探针命令等一扇窗出现：最多 50 × 100 ms，超时保持安静，由调用方自己的 missing 分支报告。
+    private static async Task WaitForWindow<TWindow>(Func<TWindow, bool> ready)
+    {
+        for (var waited = 0; waited < 50 && Current.Windows.OfType<TWindow>().All(window => !ready(window)); waited++)
+        {
+            await Task.Delay(100);
+        }
+    }
+
     /// <summary>
     /// 探针便利（同 SHIYU_DATA_DIR 一族）：启动即打开设置窗/更新窗，自动化
     /// 检查不必找托盘图标、可以端到端驱动手工流程。
@@ -373,10 +382,7 @@ public partial class App
             var second = shell.Store.Append("probe paste two", "notepad-probe", now.AddSeconds(2));
 
             _modules!.Library.ShowFor(target);
-            for (var waited = 0; waited < 50 && Windows.OfType<LibraryWindow>().All(window => !window.IsLoaded); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<LibraryWindow>(window => window.IsLoaded);
 
             await Task.Delay(800);
             if (Windows.OfType<LibraryWindow>().FirstOrDefault() is not { } library)
@@ -438,10 +444,7 @@ public partial class App
         {
             // 面板：假后端出一句译文 → 钉上 → Esc 第一击（取消钉，面板留下）→ 第二击（关）。
             _modules!.Translation.ShowPanel("probe overlay pin");
-            for (var waited = 0; waited < 50 && Windows.OfType<PanelWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<PanelWindow>(window => window.IsVisible);
 
             if (Windows.OfType<PanelWindow>().FirstOrDefault() is { } panel)
             {
@@ -456,13 +459,9 @@ public partial class App
                 await Task.Delay(300);
                 log.AppendLine(FormattableString.Invariant(
                     $"panel|pinnedVisible={pinnedVisible}|surviveEsc1={surviveEsc1}|closedAfterEsc2={!panel.IsVisible}"));
-
-                // 自动收起（用户需求 2026-10-20）：取消钉后，辅助窗夺走前台 → 前台哨收起。
-                elsewhere.Show();
-                elsewhere.Activate();
-                await Task.Delay(900);
-                var autoHidden = !panel.IsVisible;
-                log.AppendLine(FormattableString.Invariant($"autohide|autoHidden={autoHidden}"));
+                // 「未钉面板点别处即收」由 panel-templates 探针在活着的面板上单独验证。
+                // 这里面板已按 Esc #2 关掉，再读一次 !IsVisible 只会恒真，不是自动收起的证据，
+                // 所以不再写 autohide| 行（审计 appp01-F001）。
             }
             else
             {
@@ -474,10 +473,7 @@ public partial class App
             elsewhere.Activate();
             await Task.Delay(300);
             _shell!.ShowReverseInput?.Invoke();
-            for (var waited = 0; waited < 50 && Windows.OfType<ReverseInputWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<ReverseInputWindow>(window => window.IsVisible);
 
             if (Windows.OfType<ReverseInputWindow>().FirstOrDefault() is { } reverse)
             {
@@ -532,10 +528,7 @@ public partial class App
                 LightweightWhenHidden = false,
             });
             _modules!.Bar.ShowQuickPaste();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             if (Windows.OfType<BarWindow>().FirstOrDefault() is not { IsVisible: true } bar)
@@ -790,10 +783,7 @@ public partial class App
         {
             _shell!.TryUpdateSettings(s => s with { BarPinned = true, BarEdgeDock = false, LightweightWhenHidden = false });
             _modules!.Bar.ShowQuickPaste();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             if (Windows.OfType<BarWindow>().FirstOrDefault() is not { IsVisible: true } bar)
@@ -825,10 +815,7 @@ public partial class App
         {
             _shell!.TryUpdateSettings(s => s with { BarPinned = true, BarEdgeDock = true, LightweightWhenHidden = false });
             _modules!.Bar.ShowQuickPaste();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             if (Windows.OfType<BarWindow>().FirstOrDefault() is not { IsVisible: true } bar)
@@ -927,10 +914,7 @@ public partial class App
         try
         {
             _modules!.Bar.ShowQuickPaste();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             log.Append(await _modules.Bar.ProbePreviewPin());
@@ -948,16 +932,19 @@ public partial class App
     }
 
     /// <summary>探针命令 retention-seed（测试调研 P0-1：保留期边界联动清扫）：种下跨越
-    /// 保留期边界的数据——31 天前的普通/收藏/置顶文本各一、3 天前的一条、31 天前的图片
-    /// （含原图）与其收藏版、31 天前的翻译记录——并把三类保留期设为 7 天（保护开关开）。
-    /// 下一次应用启动的清扫（RetentionModule.Start）即按此判定。翻译记录经 store 层
-    /// 回填时间戳（UI 入口 TranslationLogger.Log 无时间注入点，见 qa-findings F-01）。</summary>
+    /// 保留期边界的数据——31 天前的普通/收藏/置顶文本各一、3 天前的一条、10 天前的图片
+    /// （含原图）与其收藏版、31 天前的翻译记录——历史保留 30 天、图片保留 7 天、翻译记录
+    /// 保留 7 天（保护开关开）。图片故意只过期于 7 天档、未过期于 30 天档：历史清扫删不到
+    /// 它们，原图的去留只由图片清扫决定（审计 appp01-F005 的隔离）。下一次应用启动的清扫
+    /// （RetentionModule.Start）即按此判定。翻译记录经 store 层回填时间戳（UI 入口
+    /// TranslationLogger.Log 无时间注入点，见 qa-findings F-01）。</summary>
     private void RetentionSeed()
     {
         var shell = _shell!;
         var now = DateTimeOffset.UtcNow;
         var old = now.AddDays(-31);
         var fresh = now.AddDays(-3);
+        var imageAge = now.AddDays(-10);
         var e31 = shell.Store.Append("retention-old-plain-31d", "probe", old);
         var e31f = shell.Store.Append("retention-old-favorite-31d", "probe", old);
         var e31p = shell.Store.Append("retention-old-pinned-31d", "probe", old);
@@ -965,10 +952,14 @@ public partial class App
         shell.Store.SetFavorite(e31f.Id, true);
         shell.Store.SetPinned(e31p.Id, true);
 
+        var plainImageId = 0L;
+        var favoriteImageId = 0L;
+        var plainImageOriginal = string.Empty;
+        var favoriteImageOriginal = string.Empty;
         foreach (var (favorite, label) in new[]
                  {
-                     (false, "retention-old-image-31d"),
-                     (true, "retention-old-image-favorite-31d"),
+                     (false, RetentionProbe.PlainImageLabel),
+                     (true, RetentionProbe.FavoriteImageLabel),
                  })
         {
             var visual = new System.Windows.Media.DrawingVisual();
@@ -986,11 +977,18 @@ public partial class App
             encoder.Save(pngStream);
             var png = pngStream.ToArray();
 
-            var path = shell.Images.Save(png, old);
-            var entry = shell.Store.AppendImage(label, png, path, "probe", old, 64, 48);
+            var path = shell.Images.Save(png, imageAge);
+            var entry = shell.Store.AppendImage(label, png, path, "probe", imageAge, 64, 48);
             if (favorite)
             {
                 shell.Store.SetFavorite(entry.Id, true);
+                favoriteImageId = entry.Id;
+                favoriteImageOriginal = path;
+            }
+            else
+            {
+                plainImageId = entry.Id;
+                plainImageOriginal = path;
             }
         }
 
@@ -999,7 +997,9 @@ public partial class App
 
         shell.TryUpdateSettings(s => s with
         {
-            HistoryRetentionDays = 7,
+            // 30 天：31 天前的文本/翻译记录仍到期，10 天前的图片不在历史清扫范围内。
+            // 图片多久删原图只由 ImageRetentionDays 决定（保留 7 天档）。
+            HistoryRetentionDays = 30,
             TranslationLogRetentionDays = 7,
             ImageRetentionDays = 7,
             ProtectEntries = true,
@@ -1007,38 +1007,64 @@ public partial class App
         });
 
         var directory = DebugOverrides.ProbeDirectory!;
+        var seedLog = new StringBuilder();
+        seedLog.AppendLine(FormattableString.Invariant(
+            $"seed|e31={e31.Id}|e31f={e31f.Id}|e31p={e31p.Id}"));
+        seedLog.AppendLine(FormattableString.Invariant(
+            $"image|id={plainImageId}|original={plainImageOriginal}"));
+        seedLog.AppendLine(FormattableString.Invariant(
+            $"imageFav|id={favoriteImageId}|original={favoriteImageOriginal}"));
         File.WriteAllText(
             Path.Combine(directory, "retention-seed.log"),
-            FormattableString.Invariant($"seed|e31={e31.Id}|e31f={e31f.Id}|e31p={e31p.Id}"),
+            seedLog.ToString(),
             System.Text.Encoding.UTF8);
     }
 
-    /// <summary>探针命令 retention-check：启动清扫已跑，读取并记录现状（P0-1 的断言读数）。</summary>
+    /// <summary>探针命令 retention-check：启动清扫已跑，读取并记录现状（P0-1 的断言读数）。
+    /// 图片的证据只认「行还在 + OriginalPath 已清 + 种下的原图文件确实不在」；行被历史清扫
+    /// 删掉不算通过（<see cref="RetentionProbe.Images"/>）。启动清扫是后台任务，这里最多
+    /// 等 8 秒让它落定，再照实记录最终读数。</summary>
     private void RetentionCheck()
     {
         var shell = _shell!;
-        var log = new StringBuilder();
-
         bool Gone(string text) => shell.Store.Search(text, limit: 10).Count == 0;
-        var oldPlainGone = Gone("retention-old-plain-31d");
-        var oldFavKept = !Gone("retention-old-favorite-31d");
-        var oldPinKept = !Gone("retention-old-pinned-31d");
-        var freshKept = !Gone("retention-fresh-3d");
+        Shiyu.Core.Entry? ExactImage(string label)
+            => shell.Store.Search(label, limit: 10).FirstOrDefault(entry => entry.Text == label);
+        var directory = DebugOverrides.ProbeDirectory!;
+        var seed = RetentionProbe.ReadSeed(Path.Combine(directory, "retention-seed.log"));
 
-        var imageEntry = shell.Store.Search("retention-old-image-31d", limit: 10).FirstOrDefault();
-        var imageFavEntry = shell.Store.Search("retention-old-image-favorite-31d", limit: 10).FirstOrDefault();
-        var imageFileGone = imageEntry is null
-            || (imageEntry.OriginalPath is { Length: > 0 } path && !File.Exists(path));
-        var imageFavFileKept = imageFavEntry is null
-            || imageFavEntry.OriginalPath is not { Length: > 0 } path2
-            || File.Exists(path2);
+        (string Line, bool Settled) Observe()
+        {
+            var oldPlainGone = Gone("retention-old-plain-31d");
+            var oldFavKept = !Gone("retention-old-favorite-31d");
+            var oldPinKept = !Gone("retention-old-pinned-31d");
+            var freshKept = !Gone("retention-fresh-3d");
 
-        var retentionRows = shell.Store.TranslationLog().Count(row =>
-            row.Original.StartsWith("retention-", StringComparison.Ordinal));
+            var imageEntry = ExactImage(RetentionProbe.PlainImageLabel);
+            var imageFavEntry = ExactImage(RetentionProbe.FavoriteImageLabel);
+            var images = RetentionProbe.Images(imageEntry, imageFavEntry, seed);
 
-        log.AppendLine(FormattableString.Invariant(
-            $"check|oldPlainGone={oldPlainGone}|oldFavKept={oldFavKept}|oldPinKept={oldPinKept}|freshKept={freshKept}|imageGone={imageEntry is null}|imageFileGone={imageFileGone}|imageFavKept={imageFavEntry is not null}|imageFavFileKept={imageFavFileKept}|tlogRows={retentionRows}"));
-        File.WriteAllText(Path.Combine(DebugOverrides.ProbeDirectory!, "retention-check.log"), log.ToString());
+            var retentionRows = shell.Store.TranslationLog().Count(row =>
+                row.Original.StartsWith("retention-", StringComparison.Ordinal));
+
+            var line = FormattableString.Invariant(
+                $"check|oldPlainGone={oldPlainGone}|oldFavKept={oldFavKept}|oldPinKept={oldPinKept}|freshKept={freshKept}|imageGone={images.ImageGone}|imageOriginalCleared={images.OriginalCleared}|imageFileGone={images.FileGone}|imageFavKept={images.FavoriteKept}|imageFavFileKept={images.FavoriteFileKept}|tlogRows={retentionRows}");
+            var settled = oldPlainGone && oldFavKept && oldPinKept && freshKept
+                && !images.ImageGone && images.OriginalCleared && images.FileGone
+                && images.FavoriteKept && images.FavoriteFileKept && retentionRows == 0;
+            return (line, settled);
+        }
+
+        var observed = Observe();
+        for (var deadline = Environment.TickCount64 + 8000;
+             !observed.Settled && Environment.TickCount64 < deadline;)
+        {
+            Thread.Sleep(100);
+            observed = Observe();
+        }
+
+        File.WriteAllText(Path.Combine(directory, "retention-check.log"),
+            observed.Line + Environment.NewLine);
     }
 
     /// <summary>探针命令 backup-nonempty（测试调研 P0-2：备份还原到非空库）：导出当前库，
@@ -1191,10 +1217,7 @@ public partial class App
         {
             _shell!.TryUpdateSettings(s => s with { BarPinned = true, BarEdgeDock = false, LightweightWhenHidden = false });
             _modules!.Bar.ShowQuickPaste();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             if (Windows.OfType<BarWindow>().FirstOrDefault() is not { IsVisible: true } bar)
@@ -1329,10 +1352,6 @@ public partial class App
         File.WriteAllText(Path.Combine(DebugOverrides.ProbeDirectory!, "settings-verify.log"), log.ToString());
     }
 
-    /// <summary>探针命令 settings-cycle 的私有记录函数。</summary>
-    private void LogSetting(StringBuilder log, string name, object value)
-        => log.AppendLine(FormattableString.Invariant($"set|{name}={value}"));
-
     /// <summary>探针命令 preview-workbench 的入口（见 BarWindow.ProbeWorkbenchMatrixAsync）。</summary>
     private async void ProbePreviewWorkbench()
     {
@@ -1342,10 +1361,7 @@ public partial class App
         try
         {
             _modules!.Bar.ProbeShowPinned();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             log.Append(await _modules.Bar.ProbeWorkbenchMatrix());
@@ -1372,10 +1388,7 @@ public partial class App
         try
         {
             _modules!.Bar.ProbeShowPinned();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             log.Append(await _modules.Bar.ProbeAnchor());
@@ -1430,10 +1443,7 @@ public partial class App
             shell.TryUpdateSettings(s => s with { BarPinned = true, BarEdgeDock = false });
 
             _modules!.Translation.ShowPanel("probe resize");
-            for (var waited = 0; waited < 50 && Windows.OfType<PanelWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<PanelWindow>(window => window.IsVisible);
 
             if (Windows.OfType<PanelWindow>().FirstOrDefault() is { IsVisible: true } panel)
             {
@@ -1467,10 +1477,7 @@ public partial class App
             }
 
             _modules.Bar.ShowQuickPaste();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             if (Windows.OfType<BarWindow>().FirstOrDefault() is { IsVisible: true } bar)
             {
@@ -1504,10 +1511,7 @@ public partial class App
         try
         {
             _modules!.Bar.ProbeShowPinned();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             log.Append(await _modules.Bar.ProbeMultiPin());
@@ -1535,30 +1539,10 @@ public partial class App
         log.AppendLine($"mode={command}|render={System.Windows.Media.RenderOptions.ProcessRenderMode}");
         try
         {
-            var shell = _shell!;
-            var visual = new System.Windows.Media.DrawingVisual();
-            using (var context = visual.RenderOpen())
-            {
-                context.DrawRectangle(System.Windows.Media.Brushes.White, null, new System.Windows.Rect(0, 0, 3840, 2160));
-                context.DrawRectangle(System.Windows.Media.Brushes.SteelBlue, null, new System.Windows.Rect(120, 120, 3600, 1920));
-            }
-
-            var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(3840, 2160, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
-            bitmap.Render(visual);
-            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
-            using var pngStream = new MemoryStream();
-            encoder.Save(pngStream);
-            var png = pngStream.ToArray();
-            var now = DateTimeOffset.UtcNow;
-            var path = shell.Images.Save(png, now);
-            shell.Store.AppendImage("probe 3840x2160", png, path, "probe", now, 3840, 2160);
+            AppendSyntheticImage(_shell!);
 
             _modules!.Bar.ProbeShowPinned();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             log.Append(await _modules.Bar.ProbeZoomPerf(localInput));
@@ -1584,30 +1568,10 @@ public partial class App
         var log = new StringBuilder();
         try
         {
-            var shell = _shell!;
-            var visual = new System.Windows.Media.DrawingVisual();
-            using (var context = visual.RenderOpen())
-            {
-                context.DrawRectangle(System.Windows.Media.Brushes.White, null, new System.Windows.Rect(0, 0, 3840, 2160));
-                context.DrawRectangle(System.Windows.Media.Brushes.SteelBlue, null, new System.Windows.Rect(120, 120, 3600, 1920));
-            }
-
-            var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(3840, 2160, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
-            bitmap.Render(visual);
-            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
-            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
-            using var pngStream = new MemoryStream();
-            encoder.Save(pngStream);
-            var png = pngStream.ToArray();
-            var now = DateTimeOffset.UtcNow;
-            var path = shell.Images.Save(png, now);
-            shell.Store.AppendImage("probe 3840x2160", png, path, "probe", now, 3840, 2160);
+            AppendSyntheticImage(_shell!);
 
             _modules!.Bar.ProbeShowPinned();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             log.Append(await _modules.Bar.ProbeDecodeCost());
@@ -1624,6 +1588,28 @@ public partial class App
         }
     }
 
+    /// <summary>照 image-paste 的配方造一条 3840×2160 的图片条目（缩略图 + 原图）。</summary>
+    private static void AppendSyntheticImage(AppShell shell)
+    {
+        var visual = new System.Windows.Media.DrawingVisual();
+        using (var context = visual.RenderOpen())
+        {
+            context.DrawRectangle(System.Windows.Media.Brushes.White, null, new System.Windows.Rect(0, 0, 3840, 2160));
+            context.DrawRectangle(System.Windows.Media.Brushes.SteelBlue, null, new System.Windows.Rect(120, 120, 3600, 1920));
+        }
+
+        var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap(3840, 2160, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+        bitmap.Render(visual);
+        var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+        encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+        using var pngStream = new MemoryStream();
+        encoder.Save(pngStream);
+        var png = pngStream.ToArray();
+        var now = DateTimeOffset.UtcNow;
+        var path = shell.Images.Save(png, now);
+        shell.Store.AppendImage("probe 3840x2160", png, path, "probe", now, 3840, 2160);
+    }
+
     /// <summary>探针命令 preview-churn 的入口（见 BarWindow.ProbeChurnAsync）。</summary>
     private async void ProbePreviewChurn()
     {
@@ -1632,10 +1618,7 @@ public partial class App
         try
         {
             _modules!.Bar.ProbeShowPinned();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsVisible); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsVisible);
 
             await Task.Delay(600);
             log.Append(await _modules.Bar.ProbeChurn());
@@ -1669,10 +1652,7 @@ public partial class App
             var entry = shell.Store.AppendFiles([folder], "probe", DateTimeOffset.UtcNow);
 
             _modules!.Bar.ShowQuickPaste();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsLoaded); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsLoaded);
 
             await Task.Delay(800);
             if (Windows.OfType<BarWindow>().FirstOrDefault() is not { } bar)
@@ -1728,10 +1708,7 @@ public partial class App
             var entry = shell.Store.AppendImage($"图片 {800}×{500}", png, path, "probe", now, 800, 500);
 
             _modules!.Bar.ShowQuickPaste();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsLoaded); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsLoaded);
 
             await Task.Delay(800);
             if (Windows.OfType<BarWindow>().FirstOrDefault() is not { } bar)
@@ -1766,10 +1743,7 @@ public partial class App
         try
         {
             _modules!.Bar.ShowQuickPaste();
-            for (var waited = 0; waited < 50 && Windows.OfType<BarWindow>().All(window => !window.IsLoaded); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<BarWindow>(window => window.IsLoaded);
 
             if (Windows.OfType<BarWindow>().FirstOrDefault() is not { } bar)
             {
@@ -1831,10 +1805,7 @@ public partial class App
                 $"filter|count={words.Count}|headwords={string.Join(",", words.Select(record => record.Word?.Headword))}"));
 
             shell.ShowTranslationLog?.Invoke();
-            for (var waited = 0; waited < 50 && Windows.OfType<LibraryWindow>().All(window => !window.IsLoaded); waited++)
-            {
-                await Task.Delay(100);
-            }
+            await WaitForWindow<LibraryWindow>(window => window.IsLoaded);
 
             if (Windows.OfType<LibraryWindow>().FirstOrDefault() is not { } library)
             {
@@ -2052,12 +2023,6 @@ public partial class App
     }
 
     /// <summary>
-    /// 探针命令 content-size（ADR-0012 排版 2–3，用户需求 2026-10-09）：被阅读的文字跟着
-    /// 内容字号变，控件文字不变。打开窄条与反向输入框，标准档量一次，切到「特大」再量一次：
-    /// 窄条卡片正文与行高、反向输入框（紧凑档）随设置变，窄条搜索框（控件）始终是 14。
-    /// 特大档各渲一张 PNG 进数据目录，供人眼看有没有挤坏。
-    /// </summary>
-    /// <summary>
     /// 探针命令 source-icons（用户需求 2026-10-14：来源图标可以关；关掉或取不到图标时那一格什么
     /// 都不放）。种子数据里谁都没有图标：先给 probe-browser 存一枚，窄条与管理窗里就有"有图标"和
     /// "取不到"两种行。开着看一遍，经 store 关掉再看一遍；关着时按住 Ctrl 的数字键帽仍浮在行首。
@@ -2142,6 +2107,12 @@ public partial class App
         File.WriteAllText(Path.Combine(directory, "badge.log"), log.ToString());
     }
 
+    /// <summary>
+    /// 探针命令 content-size（ADR-0012 排版 2–3，用户需求 2026-10-09）：被阅读的文字跟着
+    /// 内容字号变，控件文字不变。打开窄条与反向输入框，标准档量一次，切到「特大」再量一次：
+    /// 窄条卡片正文与行高、反向输入框（紧凑档）随设置变，窄条搜索框（控件）始终是 14。
+    /// 特大档各渲一张 PNG 进数据目录，供人眼看有没有挤坏。
+    /// </summary>
     private async void ProbeContentSize(AppShell shell)
     {
         _modules!.Bar.ProbeShowPinned();
@@ -2974,5 +2945,93 @@ public partial class App
                 break;
         }
     }
+}
+
+/// <summary>
+/// retention 探针的纯判定部分（审计 appp01-F005）：把「图片保留期只清原图」与「历史保留整条
+/// 删」分开取证。原先 imageFileGone 在行不存在时短路成 true——历史清扫把整条图删掉也照样
+/// 报通过；而按约定只清原图、OriginalPath 被置空时反而算成 false。这里改成：行必须还在，
+/// OriginalPath 必须已清，并且种下的原图文件确实不存在。
+/// </summary>
+internal static class RetentionProbe
+{
+    internal const string PlainImageLabel = "retention-expired-image-10d";
+    internal const string FavoriteImageLabel = "retention-expired-image-favorite-10d";
+
+    internal readonly record struct SeedPaths(string? PlainOriginal, string? FavoriteOriginal);
+
+    internal readonly record struct ImageSignals(
+        bool ImageGone,
+        bool OriginalCleared,
+        bool FileGone,
+        bool FavoriteKept,
+        bool FavoriteFileKept);
+
+    /// <summary>读 retention-seed.log：取两条 image 行记下的原图路径（<c>image|id=..|original=..</c>）。</summary>
+    internal static SeedPaths ReadSeed(string seedLogPath)
+    {
+        var plain = default(string);
+        var favorite = default(string);
+        if (!File.Exists(seedLogPath))
+        {
+            return new SeedPaths(null, null);
+        }
+
+        foreach (var line in File.ReadLines(seedLogPath))
+        {
+            var bar = line.IndexOf('|');
+            if (bar < 0)
+            {
+                continue;
+            }
+
+            var kind = line[..bar];
+            if (kind is not ("image" or "imageFav"))
+            {
+                continue;
+            }
+
+            var original = default(string);
+            foreach (var pair in line[(bar + 1)..].Split('|'))
+            {
+                var eq = pair.IndexOf('=');
+                if (eq > 0 && pair[..eq] == "original" && pair[(eq + 1)..].Length > 0)
+                {
+                    original = pair[(eq + 1)..];
+                }
+            }
+
+            if (kind == "image")
+            {
+                plain = original;
+            }
+            else
+            {
+                favorite = original;
+            }
+        }
+
+        return new SeedPaths(plain, favorite);
+    }
+
+    /// <summary>
+    /// 无短路、不真空通过的图片保留期信号。
+    /// 未受保护图：行必须仍在、OriginalPath 必须已被清空、且（若有种子路径）原图文件不存在；
+    /// 收藏图：行必须仍在、仍指向种下的原图、且该文件存在。
+    /// </summary>
+    internal static ImageSignals Images(Shiyu.Core.Entry? plain, Shiyu.Core.Entry? favorite, SeedPaths seed)
+        => new(
+            ImageGone: plain is null,
+            OriginalCleared: plain is not null && string.IsNullOrEmpty(plain.OriginalPath),
+            FileGone: plain is not null
+                && string.IsNullOrEmpty(plain.OriginalPath)
+                && seed.PlainOriginal is { Length: > 0 } plainPath
+                && !File.Exists(plainPath),
+            FavoriteKept: favorite is not null,
+            FavoriteFileKept: favorite is not null
+                && favorite.OriginalPath is { Length: > 0 } keptPath
+                && seed.FavoriteOriginal is { Length: > 0 } favoritePath
+                && keptPath == favoritePath
+                && File.Exists(keptPath));
 }
 #endif

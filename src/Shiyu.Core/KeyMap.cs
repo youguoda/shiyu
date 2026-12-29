@@ -177,15 +177,6 @@ public static class KeyMap
         => string.IsNullOrWhiteSpace(text) ? null : text.Trim();
 
     /// <summary>
-    /// 静态配置预览，未设键的行只有标签。此处无法得知注册是否成功；
-    /// 实际托盘菜单的加速键必须读取 SettingsStore.RegisteredHotkeys()。
-    /// </summary>
-    public static string TrayMenuLine(HotkeyAction action, AppSettings settings)
-        => Combination(action, settings) is { Length: > 0 } key
-            ? $"{TrayLabel(action)}\t{key}"
-            : TrayLabel(action);
-
-    /// <summary>
     /// 悬停按钮的小键帽只显示单个字母。粘贴和纯文本粘贴保留图标，
     /// 菜单与工具提示另用 HintKey 展示 Enter 和 Ctrl+Enter。
     /// </summary>
@@ -205,23 +196,6 @@ public static class KeyMap
         => string.IsNullOrWhiteSpace(combination)
             ? []
             : combination.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-    /// <summary>速查区一行的文本：动作 · 各窗按键 ·（条件）。渲染与单测共用一个格式。</summary>
-    public static string CheatSheetLine(KeyMapRow row)
-    {
-        var surfaces = new List<string>();
-        foreach (var surface in Enum.GetValues<KeySurface>())
-        {
-            if (EffectiveKey(row, surface) is { } key) surfaces.Add($"{SurfaceName(surface)} {key}");
-        }
-
-        var line = $"{row.Name}：{string.Join(" · ", surfaces)}";
-        return row.Condition is { Length: > 0 } ? $"{line}（{row.Condition}）" : line;
-    }
-
-    /// <summary>The whole cheatsheet as lines, in table order.</summary>
-    public static IReadOnlyList<string> CheatSheetLines()
-        => Rows.Select(CheatSheetLine).ToList();
 
     /// <summary>One row by action id, or null for an unknown id.</summary>
     public static KeyMapRow? Find(string id)

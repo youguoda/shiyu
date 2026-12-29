@@ -5,10 +5,7 @@ namespace Shiyu.App;
 /// <summary>更新模块（O-40 拆自 App.xaml.cs）：更新窗单例与启动后的一次安静检查。</summary>
 internal sealed class UpdateModule
 {
-    private AppShell? _shell;
     private UpdateWindow? _window;
-
-    public void Attach(AppShell shell) => _shell = shell;
 
     /// <summary>
     /// The manual entrance to the updater: one window at a time, from the tray
@@ -37,8 +34,6 @@ internal sealed class UpdateModule
     /// </summary>
     public void StartWatch(AppShell shell)
     {
-        _shell = shell;
-
         if (!shell.Settings.UpdateAutoCheck)
         {
             return;

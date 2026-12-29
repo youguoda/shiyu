@@ -198,11 +198,4 @@ public class PreviewSizingTests
     [Fact]
     public void A_small_image_is_still_shown_one_to_one_in_the_wider_box()
         => Assert.Equal((300.0, 200.0), PreviewSizing.ImageDisplay(600, 400, deviceScale: 2.0, PreviewSizing.ImageBounds(1920, 1050)));
-
-    [Theory]
-    [InlineData(3840, 934.0, 1.0, 4.111)]   // 缩着显示：放大到一比一要 4 倍多
-    [InlineData(800, 533.333, 1.5, 1.0)]    // 本来就一比一
-    [InlineData(0, 300.0, 1.0, 1.0)]        // 没有尺寸的旧行
-    public void Actual_size_is_one_image_pixel_per_screen_pixel(int pixelWidth, double displayWidth, double scale, double expected)
-        => Assert.Equal(expected, PreviewSizing.ActualSizeScale(pixelWidth, displayWidth, scale), precision: 3);
 }
