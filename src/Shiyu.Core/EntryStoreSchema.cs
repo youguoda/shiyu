@@ -257,6 +257,30 @@ public sealed partial class EntryStore
                 """);
         }
 
+        // MostRecent() orders by created_at DESC, id DESC alone — pinned is not
+        // part of the duplicate check. No index starts with created_at and
+        // carries id: idx_entries_created_at is single-column and
+        // idx_entries_order leads with pinned, so SQLite walked the whole table
+        // and sorted it to return one row (51 ms on 100k entries, 259 ms on
+        // 500k — synchronously on every clipboard copy, because
+        // ClipboardPipeline asks MostRecent() before deciding repeat vs append).
+        // This composite index serves the ordering directly and stops at the
+        // first row. Created regardless of the stamped version, like
+        // idx_entries_translated_from: a library a 0.18.6 build already
+        // stamped 18 still gets it on the next open, and IF NOT EXISTS keeps
+        // that one-time.
+        Execute("CREATE INDEX IF NOT EXISTS idx_entries_recent ON entries (created_at DESC, id DESC);");
+
+        // The same ordering for the translation log: LogTranslation() first
+        // asks for the newest row (created_at DESC, id DESC LIMIT 1) to
+        // collapse an identical repeat, and translation_log only carried the
+        // single-column created_at index — a full scan plus sort on every
+        // translation (about 20–28 ms at 100k rows). The unfiltered list page
+        // reads in the same order and shares the index too. The table is
+        // created above when arriving from before version 15; for any
+        // readable library it exists by this point.
+        Execute("CREATE INDEX IF NOT EXISTS idx_translation_log_recent ON translation_log (created_at DESC, id DESC);");
+
         if (from != SchemaVersion)
         {
             Execute($"PRAGMA user_version = {SchemaVersion};");
