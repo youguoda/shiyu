@@ -129,7 +129,7 @@ public sealed partial class EntryStore
                 read.Transaction = tx;
                 read.CommandText = """
                     SELECT id, source_app FROM entries
-                    WHERE kind = 0 AND translated_from IS NULL AND expression_original IS NULL
+                    WHERE +kind = 0 AND translated_from IS NULL AND expression_original IS NULL
                         AND text = $original AND ($app IS NULL OR source_app = $app)
                     ORDER BY created_at DESC, id DESC LIMIT 1;
                     """;
@@ -178,7 +178,7 @@ public sealed partial class EntryStore
                 command.CommandText = """
                     UPDATE entries SET expression_original = $original, expression_app = $app,
                         expression_term = $term, favorite = 1
-                    WHERE id = (SELECT id FROM entries WHERE kind = 0 AND source_app = 'Shiyu'
+                    WHERE id = (SELECT id FROM entries WHERE +kind = 0 AND source_app = 'Shiyu'
                         AND translated_from = $from AND text = $text AND expression_original IS NULL
                         ORDER BY created_at DESC, id DESC LIMIT 1);
                     """;
