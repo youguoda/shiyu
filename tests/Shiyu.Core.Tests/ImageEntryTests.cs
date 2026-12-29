@@ -275,6 +275,83 @@ public class ImageEntryTests
         Assert.Equal(2, store.Count());
     }
 
+    /// <summary>Counts encodes and fails if one is asked for after the pipeline already decided to drop the copy.</summary>
+    private sealed class PreparedRepeat(long fingerprint) : IClipboardImage
+    {
+        public int PrepareCalls;
+        public int EncodeCalls;
+
+        public Task<RenderedImage> RenderAsync(CancellationToken cancellation = default)
+            => throw new InvalidOperationException("the pipeline should use PrepareAsync");
+
+        public Task<IPreparedImage> PrepareAsync(CancellationToken cancellation = default)
+        {
+            System.Threading.Interlocked.Increment(ref PrepareCalls);
+            return Task.FromResult<IPreparedImage>(new Prepared(fingerprint, this));
+        }
+
+        private sealed class Prepared(long fingerprint, PreparedRepeat owner) : IPreparedImage
+        {
+            public long Fingerprint => fingerprint;
+
+            public Task<RenderedImage> EncodeAsync(CancellationToken cancellation = default)
+            {
+                System.Threading.Interlocked.Increment(ref owner.EncodeCalls);
+                return Task.FromResult(new RenderedImage([1], [2], 800, 600, fingerprint));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task A_repeated_publication_is_dropped_before_its_stored_forms_are_encoded()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        var clipboard = new FakeClipboardMonitor();
+        using var store = EntryStore.Open(database.FilePath);
+        using var pipeline = new ClipboardPipeline(
+            clipboard, store, new TestClock(Noon), new ExclusionPolicy(), new ImageArchive(folder.Path_));
+
+        var recorded = new List<long>();
+        pipeline.ImageRecorded += (id, _) => recorded.Add(id);
+        var first = new PreparedRepeat(0xABCDEF);
+        var second = new PreparedRepeat(0xABCDEF);
+        clipboard.EmitImage(first);
+        clipboard.EmitImage(second);
+        await pipeline.Idle;
+
+        Assert.Equal(1, first.PrepareCalls);
+        Assert.Equal(1, first.EncodeCalls);
+        Assert.Equal(1, second.PrepareCalls);
+        Assert.Equal(0, second.EncodeCalls);
+        Assert.Single(store.Recent(limit: 10));
+        Assert.Single(recorded);
+        Assert.Single(Directory.GetFiles(folder.Path_));
+    }
+
+    [Fact]
+    public async Task A_repeat_after_an_intervening_text_is_encoded_and_recorded_again()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        var clipboard = new FakeClipboardMonitor();
+        using var store = EntryStore.Open(database.FilePath);
+        using var pipeline = new ClipboardPipeline(
+            clipboard, store, new TestClock(Noon), new ExclusionPolicy(), new ImageArchive(folder.Path_));
+
+        var first = new PreparedRepeat(0xABCDEF);
+        var second = new PreparedRepeat(0xABCDEF);
+        clipboard.EmitImage(first);
+        clipboard.Emit("text in between");
+        clipboard.EmitImage(second);
+        await pipeline.Idle;
+
+        Assert.Equal(1, first.EncodeCalls);
+        Assert.Equal(1, second.EncodeCalls);
+        Assert.Equal(3, store.Count());
+        Assert.Equal(2, Directory.GetFiles(folder.Path_).Length);
+    }
+
     [Fact]
     public async Task An_excluded_image_is_never_written_to_disk_at_all()
     {

@@ -83,6 +83,7 @@ internal partial class PreviewWindow : Window
             CancelWheel();
             _zoomSettle?.Stop();
             CancelDetail();
+            ReleaseOriginals();
             ImageHost.Source = null;
         };
         EditHost.TextChanged += (_, _) =>
@@ -1488,6 +1489,9 @@ internal partial class PreviewWindow : Window
 
     private const int OriginalsKept = 4;
 
+    /// <summary>Bumped by <see cref="ReleaseOriginals"/> so a decode that was still in flight cannot repopulate the cache.</summary>
+    private int _originalsReleased;
+
     private BitmapSource? KeptOriginal(string path, (int Width, int Height) size)
     {
         var index = _originals.FindIndex(kept => kept.Size == size && kept.Path == path);
@@ -1513,6 +1517,23 @@ internal partial class PreviewWindow : Window
     }
 
     /// <summary>
+    /// Drops the decoded originals. Called when the host goes lightweight (bar
+    /// hidden) and when the panel closes: these are the largest objects the
+    /// preview keeps, and the lightweight promise is that hiding releases
+    /// them. Deliberately not called from <see cref="TakeDown"/> — Space let go
+    /// and pressed again (or stepping back up the list) stays sharp at once.
+    /// </summary>
+    internal void ReleaseOriginals()
+    {
+        _originals.Clear();
+        _originalsReleased++;
+        if (!IsVisible)
+        {
+            ImageHost.Source = null;
+        }
+    }
+
+    /// <summary>
     /// The original at full fidelity, decoded at the screen pixels the panel
     /// shows it with, on the thread pool (O-36) — the file read is disk
     /// latency, an offline network original is an SMB timeout, and neither
@@ -1531,6 +1552,7 @@ internal partial class PreviewWindow : Window
 
         var wanted = card.Id;
         var generation = _backfills.Epoch;
+        var released = _originalsReleased;
         var dispatcher = Dispatcher;
 
         System.Threading.Tasks.Task.Run(() =>
@@ -1564,8 +1586,12 @@ internal partial class PreviewWindow : Window
             dispatcher.BeginInvoke(() =>
             {
                 // Kept even when the panel has moved on: coming back to this
-                // card is exactly when it pays.
-                KeepOriginal(path, decode, original);
+                // card is exactly when it pays. Not kept after a release
+                // (lightweight hide / close): that would undo the memory drop.
+                if (released == _originalsReleased)
+                {
+                    KeepOriginal(path, decode, original);
+                }
 
                 // 快速滚轮时，全尺寸解码可能先于适应框解码完成。迟到的小图只入缓存，不盖掉清晰原图。
                 if (_backfills.IsCurrent(generation) && CardId == wanted
