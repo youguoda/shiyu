@@ -36,7 +36,7 @@ public static class WorkbenchChips
                 new Chip("复制", "copy"),
                 new Chip("存为新条目", "save-as-new"),
             ],
-            EntrySubtype.LocalPath =>
+            EntrySubtype.LocalPath or EntrySubtype.UncPath =>
             [
                 new Chip("打开", "open-path"),
                 new Chip("定位", "locate-path"),

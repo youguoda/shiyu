@@ -52,14 +52,27 @@ public static class ScreenGeometry
         => CaretBounds() is { } caret ? new ScreenPoint(caret.Left, caret.Bottom) : null;
 
     /// <summary>
+    /// Win32 GUI_CARETBLINKING: GUITHREADINFO.flags sets this bit while the
+    /// caret is visible. 0x0002 is GUI_INMOVESIZE, which says nothing about
+    /// the caret (slop audit win01-F001).
+    /// </summary>
+    internal const int GuiCaretBlinking = 0x0001;
+
+    /// <summary>
+    /// 这一份 GUITHREADINFO 是否指向一个可见的系统插入符。Win32 的可见位是
+    /// GUI_CARETBLINKING（0x0001）；0x0002 只是 GUI_INMOVESIZE。单拎出来是
+    /// 为了让测试不用真的抢前台窗口也能钉住这个位（win01-F001）。
+    /// </summary>
+    internal static bool HasVisibleCaret(NativeMethods.GuiThreadInfo info)
+        => (info.flags & GuiCaretBlinking) != 0 && info.hWndCaret != IntPtr.Zero;
+
+    /// <summary>
     /// The caret as its vertical line, top to bottom, zero wide（窄条用：放不下
     /// 时要知道这一行的上沿，才能翻到行的上方而不挡住正在打字的那行，用户需求
     /// 2026-10-09）. Null under the same rules as <see cref="CaretPosition"/>.
     /// </summary>
     public static ScreenRect? CaretBounds()
     {
-        const int CaretVisible = 0x0002; // GUIF_CARETVISIBLE
-
         var foreground = NativeMethods.GetForegroundWindow();
         if (foreground == IntPtr.Zero)
         {
@@ -77,9 +90,7 @@ public static class ScreenGeometry
             cbSize = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.GuiThreadInfo>(),
         };
 
-        if (!NativeMethods.GetGUIThreadInfo(thread, ref info)
-            || (info.flags & CaretVisible) == 0
-            || info.hWndCaret == IntPtr.Zero)
+        if (!NativeMethods.GetGUIThreadInfo(thread, ref info) || !HasVisibleCaret(info))
         {
             return null;
         }

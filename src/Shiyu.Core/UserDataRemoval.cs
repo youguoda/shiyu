@@ -196,7 +196,7 @@ public static partial class UserDataRemoval
     [GeneratedRegex(@"^\d{8}-\d{6}-[0-9a-f]{6}\.png$", RegexOptions.IgnoreCase)]
     private static partial Regex ArchivedImage();
 
-    /// <summary>按天滚动的日志：shiyu-yyyyMMdd.log（<see cref="FileLogSink"/>）。</summary>
-    [GeneratedRegex(@"^shiyu-\d{8}\.log$", RegexOptions.IgnoreCase)]
+    /// <summary>按天滚动的日志：shiyu-yyyyMMdd.log，以及超过大小后轮转的 .log.1（<see cref="FileLogSink"/>）。</summary>
+    [GeneratedRegex(@"^shiyu-\d{8}\.log(?:\.1)?$", RegexOptions.IgnoreCase)]
     private static partial Regex DailyLog();
 }

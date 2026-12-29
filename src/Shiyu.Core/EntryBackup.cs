@@ -29,7 +29,7 @@ public sealed partial class EntryStore
     /// can never fail because the other machine had one group more.
     /// </summary>
     public void ImportEntry(Entry entry, string? groupName)
-        => ImportMappedEntry(entry, groupName, entry.Expression is null ? null : entry.TranslatedFrom);
+        => ImportMappedEntry(entry, groupName, entry.TranslatedFrom);
 
     // Restore only a verified local ID, never an ID from a different library.
     internal long ImportMappedEntry(Entry entry, string? groupName, long? originalId)
