@@ -19,6 +19,50 @@ internal static class StreamingSlicer
     internal static readonly TimeSpan PieceInterval = TimeSpan.FromMilliseconds(35);
 
     /// <summary>
+    /// 整段译文片间等待的总预算：片数由标点密度决定，不由内容量决定——5000 字
+    /// 字幕体曾有 568 片，固定 35ms/片就是 19.4 秒纯等待，比真实网络耗时还长。
+    /// 短译文（每片 35ms 也花不完预算）行为不变；片多时把整段片间等待压进这个
+    /// 预算，按块均分、块内平分到各片间。
+    /// </summary>
+    internal static readonly TimeSpan TotalCadenceBudget = TimeSpan.FromMilliseconds(800);
+
+    /// <summary>
+    /// 低于计时器精度的片间隔不再真的等：实测 Windows 上 1ms 的 <c>Task.Delay</c>
+    /// 平均要 1.5–2.3ms 才醒来，568 个这样的定时器会把 800ms 预算拖成数秒，而
+    /// 面板按 40ms 节拍刷新，本来就分辨不出毫秒级间隔。这种块直接连续吐出，
+    /// 整段仍是逐块渐进的。
+    /// </summary>
+    internal static readonly TimeSpan MinPacedInterval = TimeSpan.FromMilliseconds(1);
+
+    /// <summary>
+    /// 当前这一块里相邻两片之间该等多久：<paramref name="pieceCount"/> 是本块切出
+    /// 的片数，<paramref name="chunkCount"/> 是整段流的总块数（免费引擎逐块产出，
+    /// 传分块计划数；公共通道一次到齐，传 1），<paramref name="cap"/> 是调用方允许
+    /// 的单片上限（生产恒为 <see cref="PieceInterval"/>；测试与注入的
+    /// <c>pieceDelay</c> 可把它压得更小，零即完全不等）。
+    ///
+    /// 预算按块均分（<see cref="TotalCadenceBudget"/> / 总块数），块内片间平分，
+    /// 且不超过 <paramref name="cap"/> 与 <see cref="PieceInterval"/> 中较小者：
+    /// 片少时照旧 35ms；片多时线性压缩，整段所有块的片间等待合计不超过预算。
+    /// 不足 <see cref="MinPacedInterval"/> 时返回零——与其让计时器把总时长拖出
+    /// 预算，不如让这一块连续到达。
+    /// </summary>
+    internal static TimeSpan Cadence(int pieceCount, int chunkCount, TimeSpan cap)
+    {
+        if (pieceCount <= 1 || cap <= TimeSpan.Zero)
+        {
+            return TimeSpan.Zero;
+        }
+
+        var ceiling = cap < PieceInterval ? cap : PieceInterval;
+        var perChunkTicks = TotalCadenceBudget.Ticks / Math.Max(1, chunkCount);
+        var intervalTicks = Math.Min(ceiling.Ticks, perChunkTicks / (pieceCount - 1));
+        return intervalTicks < MinPacedInterval.Ticks
+            ? TimeSpan.Zero
+            : TimeSpan.FromTicks(intervalTicks);
+    }
+
+    /// <summary>
     /// 句末标点（含引号收尾）与换行是天然的界，无标点的长句按
     /// <see cref="MaxPieceChars"/> 截断。
     /// </summary>

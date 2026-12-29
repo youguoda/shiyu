@@ -101,7 +101,11 @@ public sealed class RelayBackend(
             {
                 try
                 {
-                    await Task.Delay(_pieceDelay(), cancellation);
+                    // 与免费引擎共用同一节奏（StreamingSlicer.Cadence）：短译文照旧
+                    // 每片 35ms，长译文把整段片间等待压进总预算；_pieceDelay() 是单片上限。
+                    await Task.Delay(
+                        StreamingSlicer.Cadence(pieces.Count, 1, _pieceDelay()),
+                        cancellation);
                 }
                 catch (OperationCanceledException)
                 {

@@ -197,6 +197,40 @@ public class RelayBackendTests
     }
 
     [Fact]
+    public async Task A_short_answer_keeps_the_35ms_streaming_pace()
+    {
+        var handler = new ScriptedHandler(_ => Translation("第一句。第二句。第三句。"));
+        var backend = new RelayBackend(Configured(), new HttpClient(handler));
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var pieces = await Drain(backend);
+        watch.Stop();
+
+        Assert.Equal(3, pieces.Count);
+        // 两段 35ms 的片间等待；放宽上界以免 CI 计时抖动导致误报。
+        Assert.InRange(watch.Elapsed.TotalMilliseconds, 50, 600);
+    }
+
+    [Fact]
+    public async Task A_long_answer_is_paced_within_the_whole_budget()
+    {
+        // 60 句 = 59 个片间：固定 35ms 要 2.07s，预算化后约 0.8s。
+        var sentences = string.Concat(Enumerable.Range(1, 60).Select(i => $"第{i}句。"));
+        var handler = new ScriptedHandler(_ => Translation(sentences));
+        var backend = new RelayBackend(Configured(), new HttpClient(handler));
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var pieces = await Drain(backend);
+        watch.Stop();
+
+        Assert.Equal(60, pieces.Count);
+        Assert.Equal(sentences, string.Concat(pieces));
+        Assert.True(
+            watch.Elapsed < TimeSpan.FromMilliseconds(1600),
+            $"60 pieces took {watch.Elapsed.TotalMilliseconds:F0}ms");
+    }
+
+    [Fact]
     public async Task A_quota_denial_is_humanised_with_remaining_and_reset_and_not_retried()
     {
         var handler = new ScriptedHandler(_ => RelayError(429, """

@@ -270,7 +270,12 @@ public sealed class FreeEngineBackend : ITranslationBackend
             {
                 if (piece > 0)
                 {
-                    await Task.Delay(_pieceDelay(), cancellation);
+                    // 片间节奏按整段预算来（StreamingSlicer.Cadence）：短块保持 35ms
+                    // 的小步，片多的载体（短句字幕）把等待压进总预算，不再按句数线性
+                    // 叠加。_pieceDelay() 是单片上限（生产恒为 35ms；测试注入零即不等）。
+                    await Task.Delay(
+                        StreamingSlicer.Cadence(pieces.Count, plan.Chunks.Count, _pieceDelay()),
+                        cancellation);
                 }
 
                 yield return pieces[piece];
