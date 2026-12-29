@@ -42,7 +42,7 @@ public partial class LibraryWindow : Window
     private readonly ImageArchive _images;
     private readonly Func<AppSettings, IStreamingModel> _model;
     private readonly HistoryBrowser _browser;
-    private readonly ObservableCollection<EntryItem> _items = [];
+    private readonly EntryItemCollection _items = [];
     private readonly AppIconCache _icons;
     private readonly DispatcherTimer _searchDebounce;
 
@@ -771,8 +771,8 @@ public partial class LibraryWindow : Window
 
         if (delivery.Copied)
         {
-            foreach (var id in batch.IncludedIds)
-                SelfWrite(() => _store.BumpUse(id));
+            var used = batch.IncludedIds;
+            SelfWrite(() => _store.BumpUseMany(used));
         }
 
         ShowLightFeedback(delivery.Outcome == PasteOutcome.Pasted
@@ -844,11 +844,10 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        foreach (var chosen in selected)
-        {
-            // The entry came back into the world; that is what a use is.
-            SelfWrite(() => _store.BumpUse(chosen.Id));
-        }
+        // The entry came back into the world; that is what a use is. One
+        // batched write for the whole selection: one fsync and one broadcast.
+        var usedIds = selected.Select(item => item.Id).ToList();
+        SelfWrite(() => _store.BumpUseMany(usedIds));
 
         if (selected.Count > 1)
         {
@@ -910,10 +909,8 @@ public partial class LibraryWindow : Window
         // A mixed selection reads as "make them all pinned" — 置顶是对一群的
         // 整理动作，不是开关翻转。
         var pin = !MarkState.For(selected, item => item.IsPinned).All;
-        foreach (var item in selected)
-        {
-            SelfWrite(() => _store.SetPinned(item.Id, pin));
-        }
+        var ids = selected.Select(item => item.Id).ToList();
+        SelfWrite(() => _store.SetPinnedMany(ids, pin));
 
         // Reloaded rather than patched in place: pinning changes where the
         // entry belongs in the list, not just how it looks.
@@ -930,10 +927,8 @@ public partial class LibraryWindow : Window
         }
 
         var favorite = !MarkState.For(selected, item => item.Favorite).All;
-        foreach (var item in selected)
-        {
-            SelfWrite(() => _store.SetFavorite(item.Id, favorite));
-        }
+        var ids = selected.Select(item => item.Id).ToList();
+        SelfWrite(() => _store.SetFavoriteMany(ids, favorite));
 
         Reload();
         ShowLightFeedback(favorite ? $"已收藏 {selected.Count} 条" : $"已取消收藏 {selected.Count} 条");
@@ -958,10 +953,8 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        foreach (var item in selected)
-        {
-            SelfWrite(() => _store.AddTag(item.Id, tag.Trim()));
-        }
+        var ids = selected.Select(item => item.Id).ToList();
+        SelfWrite(() => _store.AddTagMany(ids, tag));
 
         RefreshTagChoices();
         Reload();
@@ -976,10 +969,8 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        foreach (var item in selected)
-        {
-            SelfWrite(() => _store.RemoveTag(item.Id, tag));
-        }
+        var ids = selected.Select(item => item.Id).ToList();
+        SelfWrite(() => _store.RemoveTagMany(ids, tag));
 
         RefreshTagChoices();
         Reload();
@@ -993,6 +984,11 @@ public partial class LibraryWindow : Window
     /// <summary>
     /// 删除所选：可撤销级（§6.5）不弹框，直接删 + 撤销条。快照先留，原图在
     /// 撤销窗口关闭后才真走——undo 拿不回图片就不是 undo。
+    ///
+    /// 10WH：快照只在删前读一遍，整批删除走一次 <see cref="EntryStore.DeleteMany"/>
+    /// 事务（与逐条 <see cref="EntryStore.Delete(long)"/> 同语义：历史窗口的显式删除
+    /// 不受收藏/置顶保护拦截）；节点列表用一次 Reset 换掉被删行，不再逐条 Remove
+    /// 触发分组排序视图的 O(n²) 重排，也不再把 `_browser` 的 Forget 做成 O(n²)。
     /// </summary>
     private void DeleteSelection()
     {
@@ -1008,15 +1004,20 @@ public partial class LibraryWindow : Window
         foreach (var item in selected)
         {
             var snapshot = _store.Get(item.Id);
-            var groupName = snapshot is null ? null : _store.GroupOf(snapshot)?.Name;
-            SelfWrite(() => _store.Delete(item.Id));
-            _browser.Forget(item.Id);
-            _items.Remove(item);
             if (snapshot is not null)
             {
-                snapshots.Add((snapshot, groupName));
+                snapshots.Add((snapshot, _store.GroupOf(snapshot)?.Name));
             }
         }
+
+        var ids = selected.Select(item => item.Id).ToList();
+        SelfWrite(() => _store.DeleteMany(ids));
+
+        // The list and the browser keep the same rows in the same order: drop the
+        // deleted ones from both, the loaded pages stay where they were.
+        _browser.ForgetMany(ids);
+        var doomed = ids.ToHashSet();
+        _items.ReplaceAll(_items.Where(item => !doomed.Contains(item.Id)).ToList());
 
         // Keep the user where they were rather than sending them to the top.
         EntryList.SelectedIndex = Math.Min(Math.Max(index, 0), _items.Count - 1);
@@ -1078,10 +1079,7 @@ public partial class LibraryWindow : Window
         }
 
         _undoItems = null;
-        foreach (var (entry, group) in items)
-        {
-            SelfWrite(() => _store.ImportEntry(entry, group));
-        }
+        SelfWrite(() => _store.ImportMany(items));
 
         Reload();
         RefreshTagChoices();

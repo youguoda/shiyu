@@ -478,22 +478,21 @@ public partial class LibraryWindow
         }
 
         var index = LogList.SelectedIndex;
-        var removed = new List<TranslationRecord>();
+        var ids = selected.Select(item => item.Id).ToList();
+        IReadOnlyList<long> deleted;
         _logSelfWrites++;
         try
         {
-            foreach (var item in selected)
-            {
-                if (_store.DeleteTranslationRecord(item.Id))
-                {
-                    removed.Add(item.Record);
-                }
-            }
+            deleted = _store.DeleteTranslationLogMany(ids);
         }
         finally
         {
             _logSelfWrites--;
         }
+
+        // Only records actually removed make the undo snapshot, in list order.
+        var gone = deleted.ToHashSet();
+        var removed = selected.Where(item => gone.Contains(item.Id)).Select(item => item.Record).ToList();
 
         ReloadLog(keepIndex: index);
         if (removed.Count == 0)

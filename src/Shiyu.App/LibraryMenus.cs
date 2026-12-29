@@ -574,9 +574,10 @@ public partial class LibraryWindow
     private void AssignGroup(long? groupId)
     {
         var selected = SelectedItems();
-        foreach (var item in selected)
+        if (selected.Count > 0)
         {
-            SelfWrite(() => _store.SetEntryGroup(item.Id, groupId));
+            var ids = selected.Select(item => item.Id).ToList();
+            SelfWrite(() => _store.SetEntryGroupMany(ids, groupId));
         }
 
         Reload();
@@ -740,11 +741,9 @@ public partial class LibraryWindow
 
         save.Click += (_, _) =>
         {
-            foreach (var item in selected)
-            {
-                var text = box.Text;
-                SelfWrite(() => _store.SetNote(item.Id, text));
-            }
+            var text = box.Text;
+            var ids = selected.Select(item => item.Id).ToList();
+            SelfWrite(() => _store.SetNoteMany(ids, text));
 
             editor.Close();
             Reload();
@@ -753,10 +752,8 @@ public partial class LibraryWindow
 
         remove.Click += (_, _) =>
         {
-            foreach (var item in selected)
-            {
-                SelfWrite(() => _store.SetNote(item.Id, null));
-            }
+            var ids = selected.Select(item => item.Id).ToList();
+            SelfWrite(() => _store.SetNoteMany(ids, null));
 
             editor.Close();
             Reload();
