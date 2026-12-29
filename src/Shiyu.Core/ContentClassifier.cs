@@ -55,9 +55,28 @@ public static partial class ContentClassifier
         RegexOptions.IgnoreCase)]
     private static partial Regex PathLike { get; }
 
-    /// <summary>Operators that essentially never occur in prose.</summary>
-    [GeneratedRegex(@"=>|->|::|==|!=|&&|\|\||\+=|\breturn\b|\bfunction\b|\bconst\b|\bdef\b|\bclass\b|\bimport\b|\bpublic\b|\bvoid\b|</\w+>|\w+\(\)")]
-    private static partial Regex CodeSignal { get; }
+    /// <summary>
+    /// The <see cref="CodeSignal"/> pattern, named so tests can pin that the
+    /// non-backtracking matcher accepts exactly the same strings as the
+    /// backtracking engine did.
+    /// </summary>
+    internal const string CodeSignalPattern =
+        @"=>|->|::|==|!=|&&|\|\||\+=|\breturn\b|\bfunction\b|\bconst\b|\bdef\b|\bclass\b|\bimport\b|\bpublic\b|\bvoid\b|</\w+>|\w+\(\)";
+
+    /// <summary>
+    /// Operators that essentially never occur in prose.
+    ///
+    /// NonBacktracking is load-bearing, not a micro-optimisation: this runs on
+    /// the UI thread for every copied text when the translation badge is on.
+    /// The backtracking engine is quadratic on a long run of word characters
+    /// with no whitespace (a 128 KB run takes ~4 s in Release, 64 KB ~1 s),
+    /// which is what a wordless script (Thai, Lao…) or one huge token looks
+    /// like; the DFA is linear. It supports everything this pattern uses
+    /// (<c>\b</c>, <c>\w</c>, classes, alternation); no lookaround or
+    /// backreference is involved. Tests pin equivalence with the old engine.
+    /// </summary>
+    [GeneratedRegex(CodeSignalPattern, RegexOptions.NonBacktracking)]
+    internal static partial Regex CodeSignal { get; }
 
     /// <summary>
     /// The path shape on its own, so other filters (划词的过滤链, 票 37) can
