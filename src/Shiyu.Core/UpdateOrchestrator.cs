@@ -61,15 +61,29 @@ public sealed class UpdateOrchestrator(
         return await _http.SendAsync(request, completion, cancel);
     }
 
-    /// <summary>检查只取一个 KB 级清单：一条路十几秒没回应就换下一条，别让窗口转一分多钟。</summary>
-    private static readonly TimeSpan CheckBudget = TimeSpan.FromSeconds(15);
+    /// <summary>
+    /// 检查只取一个 KB 级清单：API 与清单候选（直连 + 镜像）同时出发、共用一个
+    /// 总预算，先到先得。一条路十几秒没回应不再挡住早已可用的镜像，最坏也只等
+    /// 这一个预算，别让窗口转一分多钟。
+    /// </summary>
+    internal static readonly TimeSpan DefaultCheckBudget = TimeSpan.FromSeconds(15);
+
+    /// <summary>检查的总预算；测试注入毫秒级，生产沿用默认 15 秒。</summary>
+    internal TimeSpan CheckBudget { get; init; } = DefaultCheckBudget;
+
+    private readonly record struct ManifestAttempt(
+        ReleaseManifest? Release, int Status, DateTimeOffset? LimitedUntil);
 
     /// <summary>
-    /// 最新发布：先问 API，问不到（限流、坏了、断网）再取发布附带的 latest.json——直连打头、
-    /// 镜像垫后。清单不签名也无妨：信任只认安装包字节的验签，清单错了顶多装不上。
+    /// 最新发布：API 与发布附带的 latest.json 各候选（直连打头、镜像垫后）同时竞速，
+    /// 第一个有效清单胜出并取消其余请求；全部失败时仍按 API 状态 + 最后一路清单状态
+    /// 汇总，与串行尝试时的字段语义一致。清单不签名也无妨：信任只认安装包字节的验签，
+    /// 清单错了顶多装不上。
     /// </summary>
     public async Task<UpdateCheck> CheckAsync(CancellationToken cancel = default)
     {
+        cancel.ThrowIfCancellationRequested();
+
         var apiUrl = _channel.LatestUrl;
         IReadOnlyList<string> manifestUrls = CandidateUrls(_channel.LatestManifestUrl);
 #if DEBUG
@@ -86,52 +100,148 @@ public sealed class UpdateOrchestrator(
         }
 #endif
 
-        var (release, apiStatus, limitedUntil) = await FetchManifestAsync(apiUrl, cancel);
-        if (release is not null)
-        {
-            return new UpdateCheck(release, apiStatus, 0, null);
-        }
+        // 候选是固定清单（API + 直连 + 3 个镜像，最多 5 路），全部同时出发即为有界
+        // 并发；只发这一轮，不重试、不轮询。所有请求共用同一个总预算，一个有效结果
+        // 胜出即取消其余。
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        budget.CancelAfter(CheckBudget);
+        var token = budget.Token;
 
-        var manifestStatus = 0;
-        foreach (var url in manifestUrls)
+        var api = FetchManifestAsync(apiUrl, token);
+        var manifests = manifestUrls.Select(url => FetchManifestAsync(url, token)).ToArray();
+        // 兜底死线：即使某个自定义 handler 不理会取消令牌，总预算一到也必须收场。
+        var expiry = Task.Delay(Timeout.InfiniteTimeSpan, token);
+        Task[] all = [api, .. manifests, expiry];
+        var racing = new List<Task>(all);
+
+        ManifestAttempt? apiOutcome = null;
+        var manifestOutcomes = new ManifestAttempt[manifests.Length];
+        try
         {
-            (release, manifestStatus, _) = await FetchManifestAsync(url, cancel);
-            if (release is not null)
+            while (racing.Count > 1)
             {
-                return new UpdateCheck(release, apiStatus, manifestStatus, null);
+                var finished = await Task.WhenAny(racing);
+                if (ReferenceEquals(finished, expiry))
+                {
+                    break;
+                }
+
+                racing.Remove(finished);
+                var attempt = await (Task<ManifestAttempt>)finished;
+                cancel.ThrowIfCancellationRequested();
+
+                var manifestIndex = Array.FindIndex(manifests, candidate => ReferenceEquals(candidate, finished));
+                if (manifestIndex < 0)
+                {
+                    apiOutcome = attempt;
+                }
+                else
+                {
+                    manifestOutcomes[manifestIndex] = attempt;
+                }
+
+                if (attempt.Release is not { } release)
+                {
+                    continue;
+                }
+
+                // API 胜出：与串行时一致，清单一路不计入（manifest=0）。
+                if (manifestIndex < 0)
+                {
+                    return new UpdateCheck(release, attempt.Status, 0, null);
+                }
+
+                // 清单胜出：API 若已带着有效发布跑完，仍以首选的 API 为准（不让
+                // WhenAny 的调度随机性改变结果来源）；API 若已跑完但没有发布（如
+                // 403 限流），照实记它的状态；还在路上则记 0（没有回应）。
+                if (api.IsCompletedSuccessfully && api.Result.Release is { } apiRelease)
+                {
+                    return new UpdateCheck(apiRelease, api.Result.Status, 0, null);
+                }
+
+                var apiStatus = api.IsCompletedSuccessfully ? api.Result.Status : 0;
+                return new UpdateCheck(release, apiStatus, attempt.Status, null);
+            }
+
+            // 全部候选都没拿出有效清单（都跑完但都失败，或总预算/死线到点）：已经跑完
+            // 的候选照常计入；没跑完的一律按「没有回应」（状态 0）处理——与旧实现里
+            // 那一路超时的结果一致。
+            cancel.ThrowIfCancellationRequested();
+            if (apiOutcome is null && api.IsCompletedSuccessfully)
+            {
+                apiOutcome = api.Result;
+            }
+
+            for (var i = 0; i < manifests.Length; ++i)
+            {
+                if (manifestOutcomes[i] == default && manifests[i].IsCompletedSuccessfully)
+                {
+                    manifestOutcomes[i] = manifests[i].Result;
+                }
+            }
+
+            if (apiOutcome is { Release: { } apiReleaseAtDeadline })
+            {
+                return new UpdateCheck(apiReleaseAtDeadline, apiOutcome.Value.Status, 0, null);
+            }
+
+            var winnerIndex = Array.FindIndex(manifestOutcomes, outcome => outcome.Release is not null);
+            if (winnerIndex >= 0)
+            {
+                return new UpdateCheck(
+                    manifestOutcomes[winnerIndex].Release,
+                    apiOutcome?.Status ?? 0,
+                    manifestOutcomes[winnerIndex].Status,
+                    null);
+            }
+        }
+        finally
+        {
+            // 赢家返回或异常退出都要取消其余候选，并确认它们的异常被观察过。
+            budget.Cancel();
+            foreach (var task in all)
+            {
+                ObserveFault(task);
             }
         }
 
-        return new UpdateCheck(null, apiStatus, manifestStatus, limitedUntil);
+        cancel.ThrowIfCancellationRequested();
+        var manifestStatus = manifestOutcomes.Length > 0 ? manifestOutcomes[^1].Status : 0;
+        return new UpdateCheck(null, apiOutcome?.Status ?? 0, manifestStatus, apiOutcome?.LimitedUntil);
     }
 
-    private async Task<(ReleaseManifest? Release, int Status, DateTimeOffset? LimitedUntil)> FetchManifestAsync(
-        string url, CancellationToken cancel)
+    private async Task<ManifestAttempt> FetchManifestAsync(string url, CancellationToken token)
     {
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
-        budget.CancelAfter(CheckBudget);
-
         try
         {
-            using var response = await GetAsync(url, HttpCompletionOption.ResponseContentRead, budget.Token);
+            using var response = await GetAsync(url, HttpCompletionOption.ResponseContentRead, token);
             var status = (int)response.StatusCode;
             if (!response.IsSuccessStatusCode)
             {
-                return (null, status, RateLimitReset(response));
+                return new ManifestAttempt(null, status, RateLimitReset(response));
             }
 
-            return (ReleaseManifest.Parse(await response.Content.ReadAsStringAsync(budget.Token)), status, null);
-        }
-        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
-        {
-            throw;
+            return new ManifestAttempt(
+                ReleaseManifest.Parse(await response.Content.ReadAsStringAsync(token)), status, null);
         }
         catch (Exception failure) when (failure is HttpRequestException or OperationCanceledException)
         {
-            // expected: 断网、被墙、单路超时——记成「没有回应」，换下一条路；结局由调用方写日志。
-            return (null, 0, null);
+            // expected: 断网、被墙、总预算到期或调用方取消——这一路记成「没有回应」；
+            // 调用方取消由 CheckAsync 在汇总时统一抛出，结局由调用方写日志。
+            return new ManifestAttempt(null, 0, null);
         }
     }
+
+    /// <summary>
+    /// 竞速赢家返回后其余请求被取消、不再 await：给它们挂一个只观察异常的续体，
+    /// 免得某个忽略取消令牌的处理器抛出意外异常时漂成 UnobservedTask（O-05）。
+    /// </summary>
+    private static void ObserveFault(Task task)
+        => _ = task.ContinueWith(
+            static finished => _ = finished.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
 
     /// <summary>GitHub 的限流回执：403/429 且剩余额度为 0，X-RateLimit-Reset 是解除时刻（Unix 秒）。</summary>
     private static DateTimeOffset? RateLimitReset(HttpResponseMessage response)
