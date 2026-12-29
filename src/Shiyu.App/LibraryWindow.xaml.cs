@@ -696,12 +696,9 @@ public partial class LibraryWindow : Window
     {
         var multi = EntryList.SelectedItems.Count >= 2;
         EntryList.MultiCheckMode = multi;
-        foreach (var item in EntryList.Items)
+        foreach (var row in EntryList.RealizedRows())
         {
-            if (EntryList.ItemContainerGenerator.ContainerFromItem(item) is ListBoxItem row)
-            {
-                RowProps.SetShowCheck(row, multi);
-            }
+            RowProps.SetShowCheck(row, multi);
         }
     }
 
