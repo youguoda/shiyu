@@ -91,15 +91,6 @@ public static class PreviewSizing
     }
 
     /// <summary>
-    /// 放大到「一个图像像素占一个屏幕像素」要的倍数（相对适应框的显示宽度）；本来就一比一的给 1。
-    /// 钉住后双击在适应与一比一之间切换（用户需求 2026-10-22）。
-    /// </summary>
-    public static double ActualSizeScale(int pixelWidth, double displayWidth, double deviceScale)
-        => pixelWidth > 0 && displayWidth > 0
-            ? Math.Max(1.0, pixelWidth / Math.Max(1.0, deviceScale) / displayWidth)
-            : 1.0;
-
-    /// <summary>
     /// 一张图在一个框里显示多大（DIP）：等比塞进框，而且一个图像像素至多占一个屏幕像素。
     /// "Never magnify" once read as one image pixel per DIP — on a 150% screen
     /// that is still a 1.5× blow-up, and the preview looked low-resolution

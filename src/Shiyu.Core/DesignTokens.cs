@@ -370,9 +370,6 @@ public static class DesignTokens
     /// <summary>Chinese body line height. A floor, not a suggestion — see DesignTokenTests.</summary>
     public const double BodyLineRatio = 1.7;
 
-    public static double LineHeightFor(double fontSize)
-        => Math.Round(fontSize * BodyLineRatio);
-
     // --- shape ----------------------------------------------------------------
     //
     //（Radius 挪到控件尺寸常量之后：Pill 由 ControlHeight 推导，而静态
@@ -414,7 +411,7 @@ public static class DesignTokens
         ["Pill"] = ControlHeight / 2,
     };
 
-    // --- 语义间距（4px 网格，UI 报告 §4.2；SpacingScale 迁移后退役）------------
+    // --- 语义间距（4px 网格，UI 报告 §4.2）------------
     /// <summary>图标↔文字、键帽内边距、设置卡之间。</summary>
     public const double Space1 = 4;
     /// <summary>相关控件之间、按钮组间距、浮层外壳内边距（列表型）。</summary>
@@ -438,12 +435,6 @@ public static class DesignTokens
     public static readonly (double Blur, double Depth, double Opacity) ShadowFloating = (26, 5, 0.2);
     public static readonly (double Blur, double Depth, double Opacity) ShadowBadge = (14, 3, 0.3);
 
-    /// <summary>
-    /// The spacing scale. Anything not on it is layout, not spacing — values
-    /// tied to a control's width (a label's indent) stay where they are used.
-    /// </summary>
-    public static readonly double[] SpacingScale = [2, 4, 6, 8, 10, 12, 14, 16, 18, 24];
-
     // --- motion -----------------------------------------------------------------
 
     /// <summary>State changes. Fast enough to read as response, not as movement.</summary>
@@ -454,26 +445,6 @@ public static class DesignTokens
 
     public static TimeSpan MotionFast => TimeSpan.FromMilliseconds(MotionFastMs);
     public static TimeSpan MotionSlow => TimeSpan.FromMilliseconds(MotionSlowMs);
-
-    /// <summary>
-    /// Content-layer entrance for transient surfaces: the window's own opacity
-    /// stays at 1 (a layered window fading from transparent never composites —
-    /// ticket 04's badge finding), so the entrance moves the content instead.
-    /// </summary>
-    public const double EntranceShift = 8;
-}
-
-/// <summary>
-/// The two motion curves. A new effect that fits neither curve is a new
-/// effect that should not exist.
-/// </summary>
-public enum MotionCurve
-{
-    /// <summary>Ordinary state changes: calm, quick, out of the way.</summary>
-    Standard,
-
-    /// <summary>The two or three "watch this" moments: a little more personality, same family.</summary>
-    Feature,
 }
 
 /// <summary>

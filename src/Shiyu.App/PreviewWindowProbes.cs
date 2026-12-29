@@ -60,8 +60,6 @@ internal partial class PreviewWindow
         return visible && blocked && !ProbeDiscardVisible && EditHost.IsVisible && EditHost.Text == text;
     }
 
-    internal int ProbeChipCount => ActionRow.Items.Count;
-
     /// <summary>动作行的动作名串（如 copy,save-as-new——每形态芯片表与残留的读数）。</summary>
     internal string ProbeChipActions
         => string.Join(",", ActionRow.Items.OfType<WorkbenchChip>().Select(chip => chip.Action));

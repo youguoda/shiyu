@@ -38,17 +38,7 @@ if (-not (Test-Path $log)) {
     return $script:Checks
 }
 
-$lines = @{}
-foreach ($line in Get-Content $log -Encoding UTF8) {
-    if ($line -match '^(\w+)\|(.*)$') {
-        $fields = @{}
-        foreach ($pair in $Matches[2].Split('|')) {
-            $kv = $pair.Split('=', 2)
-            if ($kv.Count -eq 2) { $fields[$kv[0]] = $kv[1] }
-        }
-        $lines[$Matches[1]] = $fields
-    }
-}
+$lines = Read-ProbeLog $log
 
 if ($lines['error']) {
     Add-Check 'flow:ocr-reads-the-image' 'FAIL' ("the command threw {0}" -f $lines['error']['type'])

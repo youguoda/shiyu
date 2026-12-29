@@ -46,17 +46,7 @@ if (-not (Test-Path $log)) {
     return $script:Checks
 }
 
-$lines = @{}
-foreach ($line in Get-Content $log -Encoding UTF8) {
-    if ($line -match '^(\w+)\|(.*)$') {
-        $fields = @{}
-        foreach ($pair in $Matches[2].Split('|')) {
-            $kv = $pair.Split('=', 2)
-            if ($kv.Count -eq 2) { $fields[$kv[0]] = $kv[1] }
-        }
-        $lines[$Matches[1]] = $fields
-    }
-}
+$lines = Read-ProbeLog $log
 
 if ($lines['error'] -or ($lines['multipin'])) {
     $why = if ($lines['error']) { "the command threw {0}: {1}" -f $lines['error']['type'], $lines['error']['message'] } else { "not enough cards: {0}" -f $lines['multipin']['cards'] }

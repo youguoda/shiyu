@@ -50,23 +50,6 @@ if (-not (Test-Path $cycleLog) -or -not (Test-Path $verifyLog)) {
     return $script:Checks
 }
 
-function Get-SetLines([string]$Path) {
-    $result = @{}
-    if (Test-Path $Path) {
-        foreach ($line in Get-Content $Path -Encoding UTF8) {
-            if ($line -match '^set\|(\w+)=(.*)$') { $result[$Matches[1]] = $Matches[2] }
-        }
-    }
-    return $result
-}
-
-$flipped = Get-SetLines $cycleLog
-$verified = Get-SetLines $verifyLog
-
-function FieldIs([hashtable]$Table, [string]$Key, [string]$Expected) {
-    return ($Table.ContainsKey($Key)) -and ($Table[$Key] -eq $Expected)
-}
-
 function Get-Line([string]$Path, [string]$Key) {
     $hit = Select-String -Path $Path -Pattern ('set\|' + $Key + '=(.*)') -ErrorAction SilentlyContinue | Select-Object -Last 1
     if ($null -ne $hit -and $hit.Matches.Count -gt 0) { return $hit.Matches[0].Groups[1].Value }

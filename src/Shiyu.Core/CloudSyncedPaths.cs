@@ -68,6 +68,4 @@ public static class CloudSyncedPaths
 
         return null;
     }
-
-    public static bool LooksSynced(string path) => DetectSyncFolder(path) is not null;
 }

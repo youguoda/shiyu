@@ -45,22 +45,6 @@ public static class TransientWindow
         NativeMethods.SetWindowLongPtr(handle, NativeMethods.GwlExStyle, new IntPtr(withBand));
     }
 
-    /// <summary>该窗口是否带着「永不激活」位（探针核对用）。</summary>
-    public static bool IsNonActivating(IntPtr handle)
-        => (NativeMethods.GetWindowLongPtr(handle, NativeMethods.GwlExStyle).ToInt64()
-            & (long)NativeMethods.WsExNoActivate) != 0;
-
-    /// <summary>
-    /// Places a window at an explicit size and position, directly below
-    /// another handle in the z-order, without activating it — visible first,
-    /// pressed under second (O-31).
-    /// </summary>
-    public static void PlaceBelow(
-        IntPtr handle, IntPtr insertAfter, int x, int y, int width, int height)
-        => NativeMethods.SetWindowPos(
-            handle, insertAfter, x, y, width, height,
-            NativeMethods.SwpNoActivate | NativeMethods.SwpShowWindow);
-
     /// <summary>
     /// Moves a window in physical screen pixels, sidestepping the scaled
     /// coordinate system entirely — which is what makes it behave on a desk

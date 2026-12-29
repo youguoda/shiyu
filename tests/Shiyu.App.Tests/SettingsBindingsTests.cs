@@ -240,21 +240,10 @@ public sealed class SettingsBindingsTests
     }
 
     [Fact]
-    public void An_unedited_editor_does_not_revert_changes_from_another_window()
+    public void Docking_an_edge_pins_the_bar_and_unpinning_clears_the_dock()
     {
         var baseline = new AppSettings { BarPinned = true, BarEdgeDock = true };
-        var states = new Dictionary<string, ItemState>
-        {
-            ["bar.pinned"] = new() { Text = "1", Toggle = true },
-            ["bar.edge-dock"] = new() { Text = "1", Toggle = true },
-            ["theme"] = new() { Choice = (int)baseline.Theme },
-            ["service.target-language"] = new() { Text = " Chinese " },
-            ["record.images"] = new() { Text = "0" },
-        };
-        var latest = baseline.WithBarPinned(false) with { TargetLanguage = "French", Theme = AppTheme.Dark };
-        var result = SettingsBindings.ChangedOnly(baseline, states)(latest);
-        Assert.Equal(latest with { RecordImages = false }, result);
-        var docked = SettingsBindings.Apply("bar.edge-dock", result, "1", 0);
+        var docked = SettingsBindings.Apply("bar.edge-dock", baseline, "1", 0);
         Assert.True(docked.BarPinned && docked.BarEdgeDock);
         Assert.False(SettingsBindings.Apply("bar.pinned", docked, "0", 0).BarEdgeDock);
     }

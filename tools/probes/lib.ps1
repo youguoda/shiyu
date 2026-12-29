@@ -49,7 +49,6 @@ namespace Shiyu.Probe
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
         [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextLength(IntPtr h);
-        [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
         [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint vk, uint type);
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
@@ -99,12 +98,6 @@ namespace Shiyu.Probe
         }
 
         public static int TitleLenOf(IntPtr h) { return GetWindowTextLength(h); }
-
-        public static int DpiOf(IntPtr h)
-        {
-            uint dpi = GetDpiForWindow(h);
-            return dpi == 0 ? 96 : (int)dpi;
-        }
 
         // One posted key event. Extended flag matters for arrows/Enter; the
         // previous-state and transition bits make it a well-formed pair.
@@ -666,15 +659,6 @@ function Get-ContrastRatio([int[]]$A, [int[]]$B) {
     return ($hi + 0.05) / ($lo + 0.05)
 }
 
-function Get-MedianColor($Colors) {
-    if (-not $Colors -or $Colors.Count -eq 0) { return $null }
-    $rs = @($Colors | ForEach-Object { $_[0] } | Sort-Object)
-    $gs = @($Colors | ForEach-Object { $_[1] } | Sort-Object)
-    $bs = @($Colors | ForEach-Object { $_[2] } | Sort-Object)
-    $mid = [int][Math]::Floor($Colors.Count / 2)
-    return , @([int]$rs[$mid], [int]$gs[$mid], [int]$bs[$mid])
-}
-
 # --- user presence -----------------------------------------------------------
 
 # True when the cursor moved between two samples ~2s apart: someone is at the
@@ -699,6 +683,27 @@ function New-Zh([int[]]$Codes) {
 # non-ASCII literal: action codes + full-width ( + ASCII key + full-width ).
 function New-ZhKeyName([int[]]$ActionCodes, [string]$Key) {
     return (New-Zh $ActionCodes) + [string][char]0xFF08 + $Key + [string][char]0xFF09
+}
+
+# --- probe log parsing -------------------------------------------------------
+
+# Reads the app's token|k=v|k=v log lines into a hashtable keyed by token;
+# each value is a hashtable of the line's fields. A repeated token keeps the
+# last line's fields. A missing log file yields an empty table.
+function Read-ProbeLog([string]$Path) {
+    $lines = @{}
+    if (-not (Test-Path $Path)) { return $lines }
+    foreach ($line in Get-Content $Path -Encoding UTF8) {
+        if ($line -match '^(\w+)\|(.*)$') {
+            $fields = @{}
+            foreach ($pair in $Matches[2].Split('|')) {
+                $kv = $pair.Split('=', 2)
+                if ($kv.Count -eq 2) { $fields[$kv[0]] = $kv[1] }
+            }
+            $lines[$Matches[1]] = $fields
+        }
+    }
+    return $lines
 }
 
 # --- check bookkeeping -------------------------------------------------------

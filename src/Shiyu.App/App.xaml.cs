@@ -260,9 +260,6 @@ public partial class App : Application
     /// <summary>子窗口经 App 拿到的一句话通道（转发 shell）。</summary>
     internal void TellUser(string message) => _shell?.TellUser(message);
 
-    /// <summary>设置深链的对外入口（转发设置模块）。</summary>
-    internal void OpenSettingsAt(string itemId) => _modules?.Settings.ShowAt(itemId);
-
     /// <summary>结果独立打开，原窗口收起、切换条目或重新生成都不改动已打开的副本。</summary>
     internal static ResultEditorWindow? EditResult(string text, params string?[] sourceApps)
     {

@@ -241,19 +241,6 @@
             </Setter>
         </Style>
 
-        <!-- The resize grip is a hit area, not a face: the default Thumb
-             template paints a raised lump that has nothing to do with the
-             sheet it sits on. -->
-        <Style x:Key="InvisibleGrip" TargetType="Thumb">
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Thumb">
-                        <Border Background="Transparent"/>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-
         <!--
           Rows are plain; the card visuals live in the item template.
           栅格对称（§6.1）：主列表右侧有 6 DIP 滚动槽，行右距 2，视觉两侧

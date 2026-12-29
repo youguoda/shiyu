@@ -42,17 +42,7 @@ if (-not (Test-Path $log)) {
     return $script:Checks
 }
 
-$lines = @{}
-foreach ($line in Get-Content $log -Encoding UTF8) {
-    if ($line -match '^(\w+)\|(.*)$') {
-        $fields = @{}
-        foreach ($pair in $Matches[2].Split('|')) {
-            $kv = $pair.Split('=', 2)
-            if ($kv.Count -eq 2) { $fields[$kv[0]] = $kv[1] }
-        }
-        $lines[$Matches[1]] = $fields
-    }
-}
+$lines = Read-ProbeLog $log
 
 $lookup = $lines['lookup']
 $ok = $lookup -and $lookup['cold'] -eq 'True' -and $lookup['warm'] -eq 'True' -and [double]$lookup['warmMs'] -lt 50

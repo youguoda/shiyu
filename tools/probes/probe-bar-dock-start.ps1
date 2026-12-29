@@ -49,18 +49,7 @@ function Invoke-DockStart([string]$Name, [double]$BarTop) {
 
     if (-not (Test-Path $log)) { return $null }
 
-    $lines = @{}
-    foreach ($line in Get-Content $log -Encoding UTF8) {
-        if ($line -match '^(\w+)\|(.*)$') {
-            $fields = @{}
-            foreach ($pair in $Matches[2].Split('|')) {
-                $kv = $pair.Split('=', 2)
-                if ($kv.Count -eq 2) { $fields[$kv[0]] = $kv[1] }
-            }
-            $lines[$Matches[1]] = $fields
-        }
-    }
-    return $lines
+    return (Read-ProbeLog $log)
 }
 
 $lines = Invoke-DockStart 'bar-dock-start' 0

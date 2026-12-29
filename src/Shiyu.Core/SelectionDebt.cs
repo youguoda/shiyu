@@ -38,9 +38,6 @@ public sealed class SelectionDebt
     /// <summary>已点击、正在等面板上屏的债，先进先出。</summary>
     private readonly Queue<DeferredCapture> _heldByPanel = [];
 
-    /// <summary>当前徽标挂着的债；复制徽标路径为 null。</summary>
-    public DeferredCapture? HeldByBadge => _heldByBadge;
-
     /// <summary>
     /// 新徽标带来了新借的一笔（划词路径）。旧徽标若还有挂着的债，先还——
     /// 徽标换主，旧账要清；已转手给面板的旧债不动，它听面板的。

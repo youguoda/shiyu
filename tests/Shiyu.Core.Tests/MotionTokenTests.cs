@@ -3,17 +3,13 @@ using Shiyu.Core;
 namespace Shiyu.Core.Tests;
 
 /// <summary>
-/// Motion is a budget, not a buffet: two duration tiers, two curves, and one
+/// Motion is a budget, not a buffet: two duration tiers and one
 /// switch that turns every effect off together. These tests keep that true as
 /// animations accrete — the reference implementation's lesson was that "reduce
 /// motion" done per-call gets missed, and the users it harms do not report it.
 /// </summary>
 public class MotionTokenTests
 {
-    [Fact]
-    public void There_are_exactly_two_curves()
-        => Assert.Equal(2, Enum.GetValues<MotionCurve>().Length);
-
     [Fact]
     public void The_fast_tier_fits_inside_a_blink()
     {

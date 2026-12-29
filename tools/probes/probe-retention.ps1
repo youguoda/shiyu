@@ -37,7 +37,6 @@ try {
     $deadline = (Get-Date).AddSeconds(60)
     while (-not (Test-Path $seedLog) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
 } finally {
-    if ($p) { Stop-ProbeApp $p }
     if ($p1) { Stop-ProbeApp $p1 }
 }
 

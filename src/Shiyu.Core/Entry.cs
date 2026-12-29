@@ -46,9 +46,6 @@ public sealed record Entry(
     /// <summary>The paths of a file copy, capped at <see cref="FileEntries.Cap"/>. Empty for other kinds.</summary>
     public IReadOnlyList<string> Files { get; init; } = [];
 
-    /// <summary>The file paths that still exist, checked lazily for display.</summary>
-    public IReadOnlyList<string> AliveFiles => Files.Where(FileEntries.Alive).ToList();
-
     /// <summary>
     /// The image's thumbnail PNG — see the record's param doc for what it is
     /// for. A payload column in the entry_blobs side table: list queries
