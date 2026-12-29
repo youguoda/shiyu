@@ -251,13 +251,16 @@ public sealed class UpdateOrchestrator(
                     return new UpdateCheck(apiRelease, apiDone.Status, 0, null);
                 }
 
-                if (outcomes[0] is null && slots[0] is { IsCompletedSuccessfully: true } apiAnswer
-                    && apiAnswer.Result.Release is { } apiReleaseAtTheSameTime)
+                // API 若与赢家同一瞬跑完（WhenAny 先挑了清单），把它的结果也收进来：
+                // 带有效发布则仍以 API 为准；只有状态（如 403）则照实记，不丢成 0。
+                var apiAnswer = outcomes[0]
+                    ?? (slots[0] is { IsCompletedSuccessfully: true } apiFinished ? apiFinished.Result : null);
+                if (apiAnswer is { Release: { } apiReleaseAtTheSameTime })
                 {
-                    return new UpdateCheck(apiReleaseAtTheSameTime, apiAnswer.Result.Status, 0, null);
+                    return new UpdateCheck(apiReleaseAtTheSameTime, apiAnswer.Value.Status, 0, null);
                 }
 
-                return new UpdateCheck(release, outcomes[0]?.Status ?? 0, attempt.Status, null);
+                return new UpdateCheck(release, apiAnswer?.Status ?? 0, attempt.Status, null);
             }
 
             // 总预算到点（或所有候选都失败）：先收下与死线同时完成的候选；没跑完的
