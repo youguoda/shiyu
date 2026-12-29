@@ -435,6 +435,36 @@ public sealed partial class EntryStore : IDisposable
         });
 
     /// <summary>
+    /// Forgets where many originals used to be, in one statement and one
+    /// transaction — same effect as calling <see cref="ClearOriginal"/> for
+    /// each id, but one commit and one <see cref="Changed"/> for the whole
+    /// set instead of one per row. Ids that do not exist are simply not
+    /// touched. An empty collection is a no-op and reports nothing.
+    /// </summary>
+    public void ClearOriginals(IReadOnlyCollection<long> ids)
+    {
+        if (ids.Count == 0)
+        {
+            return;
+        }
+
+        Write(() =>
+        {
+            lock (_gate)
+            {
+                using var command = _connection.CreateCommand();
+                command.CommandText = """
+                    UPDATE entries
+                    SET original_path = NULL
+                    WHERE id IN (SELECT value FROM json_each($ids));
+                    """;
+                command.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(ids));
+                command.ExecuteNonQuery();
+            }
+        });
+    }
+
+    /// <summary>
     /// 记下图里认出来的字（评审 2026-10-16 F-07；空串 = 认过、没有字）。**不发 Changed**：后台一张张认图时，
     /// 每认完一张就让窄条和历史窗口整个重读一遍不值当；全文索引由触发器当场更新，下次打开列表自然看得到。
     /// </summary>
