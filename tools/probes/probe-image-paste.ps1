@@ -1,15 +1,17 @@
-# probe-image-paste.ps1 - reproduction for a user report (2026-10-19): pressing Enter on an
-# IMAGE card in the quick-paste bar pastes the label text ("图片 W×H") instead of the image.
-# NOT part of run-all: it writes the REAL clipboard (saves/restores clipboard text; images
-# are not saved).
+# probe-image-paste.ps1 - regression check for a fixed user report (2026-10-19):
+# pressing Enter on an IMAGE card in the quick paste bar used to paste the label
+# text (the generated "image WxH" label) instead of the image. The probe
+# asserts the FIXED behavior:
+# the clipboard holds the image and NOT the label text. NOT part of run-all: it
+# writes the REAL clipboard (saves/restores clipboard text; images are not saved).
 #
 # The DEBUG command "image-paste" creates a real image entry (thumbnail + original + size)
 # in the probe's own data dir, opens the quick paste, selects the image card, and runs the
 # paste path - then reads the clipboard back.
 #
 # Checks:
-#   - flow:image-paste-pastes-the-image   the clipboard holds the label TEXT and no image - the
-#                                   reported defect, reproduced
+#   - flow:image-paste-pastes-the-image   PASS when the clipboard holds the image and its
+#                                   text is not the label (defect absent / fixed)
 #
 # ASCII only (see lib.ps1 header).
 
@@ -54,7 +56,7 @@ foreach ($line in Get-Content $log -Encoding UTF8) {
 }
 
 $ok = $repro -and $repro['kind'] -eq 'Image' -and $repro['containsImage'] -eq 'True' -and $repro['label'] -eq 'False'
-$detail = if ($repro) { "kind {0}: clipboard holds image {1}, label text {2} - {3}" -f $repro['kind'], $repro['containsImage'], $repro['label'], $(if ($ok) { 'REPRODUCED' } else { 'NOT reproduced' }) } else { 'no repro line' }
+$detail = if ($repro) { "kind {0}: clipboard holds image {1}, label text {2} - {3}" -f $repro['kind'], $repro['containsImage'], $repro['label'], $(if ($ok) { 'FIXED: image pasted, not the label text' } else { 'DEFECT PRESENT: image was not pasted as expected' }) } else { 'no result line from the probe command (card not found or command did not log)' }
 Add-Check 'flow:image-paste-pastes-the-image' $(if ($ok) { 'PASS' } else { 'FAIL' }) $detail
 
 return $script:Checks

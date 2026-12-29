@@ -28,8 +28,13 @@
 #
 # Side effects worth knowing: a running REAL Shiyu instance sees these clipboard
 # writes too (they are ordinary copies to it) and will record up to two probe
-# strings into the real history - delete them by hand. A Windows 11 Notepad may
-# keep the pasted, unsaved text as a restored tab; close that tab without saving.
+# strings into the real history - delete them by hand. Cleanup closes ONLY the
+# Notepad window this probe launched (tracked by snapshot baseline, launched
+# PID and window handle - see lib.ps1's Stop-ProbeNotepad), never Notepad by
+# name. Windows 11 Notepad shares one process across tabs, so a tab the user
+# opens inside the probe's own Notepad process during the run closes with it;
+# no other Notepad process is touched. A Windows 11 Notepad may keep the
+# pasted, unsaved text as a restored tab; close that tab without saving.
 #
 # ASCII only (see lib.ps1 header): the Chinese text is built from code points.
 
@@ -138,7 +143,7 @@ function Get-ReverseTree([int]$ProcessId) {
 # --- the run ------------------------------------------------------------------
 
 $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\reverse'
-$seedOutput = & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir | Out-String
+$seedOutput = & (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-String
 $seeded = if ($seedOutput -match 'total=(\d+)') { [int]$Matches[1] } else { -1 }
 
 $savedClipboard = $null
@@ -149,6 +154,9 @@ New-Item -ItemType Directory -Force -Path (Split-Path $targetFile) | Out-Null
 Set-Content -Path $targetFile -Value '' -Encoding ASCII
 
 $notepad = $null
+$notepadWindow = $null
+$baselineWindows = @()
+$baselinePids = @()
 $p = $null
 try {
     # The known clipboard text goes up BEFORE the probe app starts: its monitor
@@ -156,22 +164,21 @@ try {
     # and the history count stays comparable with the seeded one.
     Set-Clipboard -Value $KnownClip
 
+    $baselineWindows = @([Shiyu.Probe.Native]::ListWindows())
+    $baselinePids = @(Get-ProbeNotepadPids)
     $notepad = Start-Process -FilePath 'notepad.exe' -ArgumentList ('"' + $targetFile + '"') -PassThru
-    $npWindow = $null
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Date) -lt $deadline -and -not $npWindow) {
-        Start-Sleep -Milliseconds 500
-        $npWindow = @(Get-Process -Name 'notepad' -ErrorAction SilentlyContinue |
-            Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })[0]
-    }
-    if (-not $npWindow) {
+    $notepadWindow = Find-ProbeNotepadWindow -BaselineWindows $baselineWindows `
+        -BaselinePids $baselinePids -LaunchedPid $notepad.Id -TimeoutSec 15
+    if (-not $notepadWindow) {
         Skip-All 'Notepad did not open a window'
         return $script:Checks
     }
+    $npHandle = [IntPtr]$notepadWindow.Handle
+    $npPid = [int]$notepadWindow.ProcessId
     Start-Sleep -Milliseconds 800
-    [void][ReverseProbeWin]::SetForegroundWindow($npWindow.MainWindowHandle)
+    [void][ReverseProbeWin]::SetForegroundWindow($npHandle)
     Start-Sleep -Milliseconds 500
-    if ([ReverseProbeWin]::GetForegroundWindow() -ne $npWindow.MainWindowHandle) {
+    if ([ReverseProbeWin]::GetForegroundWindow() -ne $npHandle) {
         Skip-All 'could not bring Notepad to the foreground (focus lock); nothing was sent'
         return $script:Checks
     }
@@ -245,7 +252,7 @@ try {
 
     # Paste lands at once; the restore waits 400ms. Give both room.
     Start-Sleep -Milliseconds 2000
-    $npText = [string](Get-NotepadText @($npWindow.Id))
+    $npText = [string](Get-NotepadText @($npPid))
     # Contains, not -like: the expected text starts with "[EN]", which -like
     # would read as a wildcard character class.
     if ($npText.Contains($Expected)) {
@@ -265,12 +272,10 @@ try {
     }
 } finally {
     if ($p) { Stop-ProbeApp $p }
-    # Only the Notepad this run started; never anything that was already there
-    # (a running Notepad is a SKIP above).
-    if ($notepad) {
-        Get-Process -Name 'notepad' -ErrorAction SilentlyContinue |
-            ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
-    }
+    # Only the Notepad window/process this run started - identified by the
+    # pre-launch snapshot, the launched PID and the tracked window handle
+    # (Windows 11 launcher/child handoff included). Never kill by name.
+    Stop-ProbeNotepad -Tracked $notepadWindow -Launcher $notepad -BaselinePids $baselinePids
     if ($null -ne $savedClipboard) {
         try { Set-Clipboard -Value $savedClipboard } catch { }
     } else {

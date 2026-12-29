@@ -5,7 +5,7 @@
 #   - starting and stopping the probe app instance (isolated data dir only,
 #     only ever the pid we started ourselves)
 #   - finding a window of that instance by its DIP width (windows of this
-#     app are size-fixed: bar 384 / panel 420 / quickbar 460 / settings 880 /
+#     app are size-fixed: bar / quickbar 384 / panel 420 / settings 880 /
 #     library 1100 (ticket 24, was 1150) / reverse input 440 (ticket 43, 520 until 2026-10-09; its
 #     height grows with the content); the app's WPF class names are
 #     per-instance GUIDs, so a width match plus pid match is the structural
@@ -514,12 +514,146 @@ function Stop-ProbeApp([System.Diagnostics.Process]$Process) {
     }
 }
 
+# --- probe-owned Notepad windows --------------------------------------------
+# Never clean up Notepad by process name: a user may open one while a probe
+# runs. Before launching, snapshot the visible top-level windows and the
+# existing notepad PIDs. The window this probe opened is the new notepad
+# window whose owning PID is either the PID Start-Process returned or (for
+# the Windows 11 Notepad launcher/child handoff) the single remaining new
+# notepad window. An ambiguous set is refused, never guessed. Cleanup closes
+# only that window and, if it does not exit, kills only its owning process
+# (plus the launcher Start-Process returned, while it is still alive). No
+# other notepad process is ever touched. Remaining limitation: Windows 11
+# Notepad shares one process across tabs, so a tab the user opens inside the
+# probe's own Notepad process during the run closes with it.
+
+function Get-ProbeNotepadPids {
+    return @(Get-Process -Name 'notepad' -ErrorAction SilentlyContinue |
+        ForEach-Object { [int]$_.Id })
+}
+
+function Get-ProbeProcess([int]$Id) {
+    return (Get-Process -Id $Id -ErrorAction SilentlyContinue)
+}
+
+function Get-ProbeVisibleTopLevelWindows {
+    return @([Shiyu.Probe.Native]::ListWindows())
+}
+
+function Get-ProbeWindowOwnerPid([IntPtr]$Hwnd) {
+    return [int][Shiyu.Probe.Native]::PidOf($Hwnd)
+}
+
+# Picks the probe's Notepad window from the new notepad windows seen so far.
+# A direct PID match wins; a handoff is accepted only when exactly one new
+# notepad window exists. Returns $null when attribution is ambiguous.
+function Select-ProbeNotepadWindow {
+    param(
+        [AllowEmptyCollection()][object[]]$Candidates = @(),
+        [int]$LaunchedPid = 0
+    )
+    $all = @($Candidates)
+    if ($all.Count -eq 0) { return $null }
+    if ($LaunchedPid -gt 0) {
+        $direct = @($all | Where-Object { [int]$_.ProcessId -eq $LaunchedPid })
+        if ($direct.Count -gt 0) { return $direct[0] }
+    }
+    if ($all.Count -eq 1) { return $all[0] }
+    return $null
+}
+
+# Waits up to TimeoutSec for a notepad window this probe can attribute to its
+# own launch. Returns @{ Handle; ProcessId } or $null. See the ownership note
+# above.
+function Find-ProbeNotepadWindow {
+    param(
+        [IntPtr[]]$BaselineWindows = @(),
+        [int[]]$BaselinePids = @(),
+        [int]$LaunchedPid = 0,
+        [int]$TimeoutSec = 15
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    do {
+        $candidates = @()
+        foreach ($h in @(Get-ProbeVisibleTopLevelWindows)) {
+            if ($BaselineWindows -contains $h) { continue }
+            $ownerPid = Get-ProbeWindowOwnerPid $h
+            if ($ownerPid -le 0 -or ($BaselinePids -contains $ownerPid)) { continue }
+            $proc = Get-ProbeProcess $ownerPid
+            if (-not $proc -or $proc.ProcessName -ine 'notepad') { continue }
+            $candidates += [pscustomobject]@{ Handle = [IntPtr]$h; ProcessId = [int]$ownerPid }
+        }
+        $picked = Select-ProbeNotepadWindow -Candidates $candidates -LaunchedPid $LaunchedPid
+        if ($picked) { return $picked }
+        if ((Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 250 }
+    } while ((Get-Date) -lt $deadline)
+    return $null
+}
+
+# Small, mockable wrappers around the Win32 calls, so the ownership logic in
+# Stop-ProbeNotepad can be unit-tested without touching real processes.
+function Test-ProbeWindowCloseable([IntPtr]$Hwnd, [int]$ProcessId) {
+    try {
+        # The launcher/child handoff can reuse a handle value; only close it
+        # while it is still this process's non-empty window.
+        return ((Get-ProbeWindowOwnerPid $Hwnd) -eq $ProcessId -and
+            ([Shiyu.Probe.Native]::RectOf($Hwnd)[2] -gt 0))
+    } catch { return $false }
+}
+
+function Send-ProbeWindowClose([IntPtr]$Hwnd) {
+    try {
+        [void][Shiyu.Probe.Native]::PostMessage($Hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    } catch { }
+}
+
+# Closes only the tracked window/process and (if still alive) the launcher
+# process this probe started. Never enumerates notepad by name.
+function Stop-ProbeNotepad {
+    param(
+        $Tracked = $null,
+        $Launcher = $null,
+        [int[]]$BaselinePids = @()
+    )
+    if ($Tracked) {
+        $trackedPid = [int]$Tracked.ProcessId
+        if ($trackedPid -gt 0 -and ($BaselinePids -notcontains $trackedPid)) {
+            $proc = Get-ProbeProcess $trackedPid
+            if ($proc -and $proc.ProcessName -ieq 'notepad') {
+                $handle = [IntPtr]$Tracked.Handle
+                if ($handle -ne [IntPtr]::Zero -and (Test-ProbeWindowCloseable $handle $trackedPid)) {
+                    Send-ProbeWindowClose $handle
+                    [void]$proc.WaitForExit(1200)
+                }
+                if (-not $proc.HasExited) {
+                    try {
+                        $proc.Kill()
+                        [void]$proc.WaitForExit(1200)
+                    } catch { }
+                }
+            }
+        }
+    }
+    if ($Launcher) {
+        try {
+            $Launcher.Refresh()
+            if (-not $Launcher.HasExited -and (-not $Tracked -or [int]$Launcher.Id -ne [int]$Tracked.ProcessId)) {
+                $Launcher.Kill()
+            }
+        } catch { }
+    }
+}
+
 # Finds the probe instance's window by DIP width (see header note).
 # The match is made against every common monitor scale rather than
 # GetDpiForWindow, which reports an unusable value for another process's
 # DPI-virtualized window (observed: 96 for a window rendering 384 DIP at
 # 150%). The found window's real scale is then derived from its own width,
 # which is exact because these windows are size-fixed.
+# The caller must pass the window's CURRENT DIP width: the retired 460-DIP
+# quickbar was a false match for the current 384-DIP bar at 150% (460 * 1.25
+# = 575 px, within tolerance of 384 * 1.5 = 576 px), and that inflated the
+# derived scale. Every caller passes the current bar width (384).
 function Wait-ProbeWindow([int]$ProcessId, [double]$DipWidth, [int]$TimeoutSec = 25) {
     $scales = @(1.0, 1.25, 1.5, 1.75, 2.0)
     $candidates = @($scales | ForEach-Object { [int][Math]::Round($DipWidth * $_) })

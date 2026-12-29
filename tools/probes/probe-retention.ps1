@@ -1,11 +1,15 @@
 # probe-retention.ps1 - retention boundary cleanup end-to-end (research report P0-1).
 #
 # Launch 1 seeds data across the retention boundary: entries 31 days old (a plain
-# one, a favorite, a pinned one), one 3 days old, two 31-day-old images with
+# one, a favorite, a pinned one), one 3 days old, two 10-day-old images with
 # originals (one plain, one favorite), one 31-day-old translation row - then sets
-# all retention periods to 7 days with deletion protection on.
+# history retention to 30 days, image and translation-log retention to 7 days,
+# with deletion protection on. Images are only expired for the image sweep, not
+# for the history sweep, so the plain image's row must survive while only its
+# original file is deleted (audit appp01-F005).
 # Launch 2's startup sweep (RetentionModule.Start) must then:
-#   - delete the plain old entry and the unprotected old image's ORIGINAL FILE
+#   - delete the plain old entry and the unprotected expired image's ORIGINAL FILE,
+#     keeping that image's row with OriginalPath cleared
 #   - keep the favorite, the pinned and the fresh entries, keep the favorite
 #     image's original file
 #   - sweep the backdated translation row
@@ -13,7 +17,8 @@
 # Checks:
 #   - flow:retention-history     plain old gone, fresh kept
 #   - flow:retention-favorites   favorite/pinned entries and the favorite image kept
-#   - flow:retention-images      the unprotected old image's original file deleted
+#   - flow:retention-images      the unprotected expired image's row kept, its OriginalPath
+#                                cleared, and its original file deleted
 #   - flow:retention-translation the backdated translation row swept
 #
 # ASCII only (see lib.ps1 header).
@@ -80,8 +85,8 @@ Add-Check 'flow:retention-history' $(if ($ok) { 'PASS' } else { 'FAIL' }) "old e
 $ok = (CheckValue 'oldFavKept') -eq 'True' -and (CheckValue 'oldPinKept') -eq 'True' -and (CheckValue 'imageFavKept') -eq 'True' -and (CheckValue 'imageFavFileKept') -eq 'True'
 Add-Check 'flow:retention-favorites' $(if ($ok) { 'PASS' } else { 'FAIL' }) "protected entries and the favorite image's file kept: $(CheckValue 'oldFavKept')/$(CheckValue 'oldPinKept')/$(CheckValue 'imageFavKept')/$(CheckValue 'imageFavFileKept')"
 
-$ok = (CheckValue 'imageFileGone') -eq 'True'
-Add-Check 'flow:retention-images' $(if ($ok) { 'PASS' } else { 'FAIL' }) "unprotected old image's original file deleted: $(CheckValue 'imageFileGone')"
+$ok = (CheckValue 'imageGone') -eq 'False' -and (CheckValue 'imageOriginalCleared') -eq 'True' -and (CheckValue 'imageFileGone') -eq 'True'
+Add-Check 'flow:retention-images' $(if ($ok) { 'PASS' } else { 'FAIL' }) "unprotected expired image: row gone=$(CheckValue 'imageGone'), original path cleared=$(CheckValue 'imageOriginalCleared'), original file deleted=$(CheckValue 'imageFileGone')"
 
 $ok = (CheckValue 'tlogRows') -eq '0'
 Add-Check 'flow:retention-translation' $(if ($ok) { 'PASS' } else { 'FAIL' }) "backdated translation row swept: rows=$(CheckValue 'tlogRows')"

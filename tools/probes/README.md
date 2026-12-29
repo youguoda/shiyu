@@ -287,8 +287,8 @@ PowerShell 5 对无 BOM 的非 ASCII `.ps1` 会按系统 ANSI 读出乱码，中
 | `defect:panel-double-radius` | 面板外壳双圆角（§3.6 P0） | 红 |
 | `defect:settings-segment-contrast` | 选中分段文字对比 <4.5:1（§3.9 P0，R1） | 红（2.98:1，字色恰为 #1F2328） |
 | `defect:library-bottom-overlap` | 底部按钮组相撞（§3.8 P0） | 绿（当前构建默认宽度下未复现，作为回归护栏保留） |
-| `defect:quickbar-tiny-main-text` | 主文本回落 12 DIP、小于自己的元信息行（§3.7 P0） | 红（行盒 16 vs 18.7 DIP） |
-| `defect:quickbar-invisible-selection` | Enter 目标几乎看不见（§3.7 P0，Aero2 焦点样式） | 红（选中行 0 个令牌 accent 像素） |
+| `defect:quickbar-tiny-main-text` | 主文本回落 12 DIP、小于自己的元信息行（§3.7 P0；快速条并入窄条后按 384 DIP 窄条重测） | 需真机按当前 384 DIP 窄条重标定（16 DIP 为合并前旧读数） |
+| `defect:quickbar-invisible-selection` | Enter 目标几乎看不见（§3.7 P0，Aero2 焦点样式；现按窄条行选中态检查） | 需真机按当前 384 DIP 窄条复核 |
 
 ## 怎么加新断言
 
@@ -306,7 +306,7 @@ PowerShell 5 对无 BOM 的非 ASCII `.ps1` 会按系统 ANSI 读出乱码，中
 
 - 探针宿主进程会先请求 Per-Monitor-V2 DPI 感知——没有它，跨显示器的窗口矩形/光标/UIA 坐标会被系统
   虚拟化，和 PrintWindow 的像素对不上（本机踩过：截出 2x2 的「窗口」）。
-- 找窗口靠 pid + DIP 宽度（384/420/460/560/1150）匹配，因为 WPF 窗口类名是每实例随机 GUID；
+- 找窗口靠 pid + DIP 宽度（窄条/快速条当前 384，另有面板/预览等 420/560/880/1100）匹配，因为 WPF 窗口类名是每实例随机 GUID；快速条已并入 384 DIP 窄条，460 为退役宽度，切勿再用（150% 缩放下 460×1.25 会与 384×1.5 的 576px 巧合）；
   窗口的实际缩放由「测得宽度 / DIP 宽度」推导，不信 `GetDpiForWindow`（跨进程会报错值）。
 - 窗口出现后会被挪到主屏固定位置再测量：窄条/面板类浮层默认开在光标旁，多屏机器上光标可能在任何一块屏。
 - 输入法会跟着激活的搜索框在探针进程名下挂一个状态窗口（`FyPY_Status`），与探针窗口无关，宽度过滤天然排除。

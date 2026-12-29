@@ -32,7 +32,7 @@ if ($Exe -eq '') { $Exe = Get-DefaultProbeExe }
 Reset-Checks
 
 $dataDir = Join-Path $env:TEMP 'shiyu-probe-run\bar-pin'
-& (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir | Out-Null
+& (Join-Path $PSScriptRoot 'seed.ps1') -DataDir $dataDir -AppBin (Split-Path -Parent $Exe) | Out-Null
 $log = Join-Path $dataDir 'bar-pin.log'
 Remove-Item $log -ErrorAction SilentlyContinue
 
