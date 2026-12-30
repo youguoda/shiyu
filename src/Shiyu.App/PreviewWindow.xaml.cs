@@ -378,7 +378,7 @@ internal partial class PreviewWindow : Window
             if (IsVisible) return;
             _shown = null;
             CardId = 0;
-            TextBody.Text = string.Empty;
+            ReleaseTextBody();
             FilesBody.Children.Clear();
             _fileRows.Clear();
             ImageHost.Source = null;
@@ -1193,7 +1193,8 @@ internal partial class PreviewWindow : Window
             return;
         }
 
-        TextBody.Text = EditHost.Text;
+        // 钉住编辑后按 Esc 回到只读正文：大文本仍走分块视图，TextBody 保留全文。
+        ShowTextBody(EditHost.Text, chunk: true);
         EditHost.Visibility = Visibility.Collapsed;
         TextHost.Visibility = Visibility.Visible;
         ResumeEdit.Visibility = Visibility.Visible;
@@ -1307,17 +1308,41 @@ internal partial class PreviewWindow : Window
         return width;
     }
 
-    private (double Width, double Height) TextSize(BarCard card, double lineHeight)
+    internal (double Width, double Height) TextSize(BarCard card, double lineHeight)
     {
         var box = PreviewSizing.MaxWidth - PreviewSizing.ChromeHorizontal;
+        var size = ThemeManager.Content.Content;
+
+        // 面板高度在 MaxHeight 封顶（约 17 行），超出的行算出来也会被 previewSizing
+        // 截掉：把行数封顶到「刚过封顶高度」的那一行，超长文本的测量从秒级降到
+        // 亚毫秒，最终尺寸与整篇测量一致（短文本行数未到上限，不受影响）。
+        // 只对走分块视图的大文本封顶：≤ ThresholdChars 的短/中文本仍整篇测量，
+        // 宽度（由最宽行决定）与原来逐像素一致。
+        var maxLines = TextChunks.NeedsChunking(card.Text)
+            ? MeasuredLineCap(size, box, lineHeight)
+            : (int?)null;
         var formatted = Formatted(
             card.Text,
-            ThemeManager.Content.Content,
-            constrain: box);
+            size,
+            constrain: box,
+            maxLines: maxLines);
         var lineCount = (int)Math.Ceiling(formatted.Height / lineHeight);
         var textWidth = Math.Min(formatted.Width, box);
 
         return PreviewSizing.ForText(lineCount, textWidth, lineHeight);
+    }
+
+    /// <summary>
+    /// 测量用的行数上限：够到面板高度封顶再多一行。FormattedText 的行高是字体的
+    /// 自然行高（BlockLineHeight 排版时是 Line.Content，比自然行高大约 30%），
+    /// 因此按自然行高换算——否则封顶行数偏少，超长文本会算成不到封顶高度。
+    /// 中文、拉丁与 emoji 的自然行高一致，用「中\n中」两行探针即可。
+    /// </summary>
+    private static int MeasuredLineCap(double size, double box, double lineHeight)
+    {
+        var natural = Formatted("中\n中", size, constrain: box).Height / 2;
+        var line = natural > 0 ? natural : lineHeight;
+        return Math.Max(1, (int)Math.Ceiling((PreviewSizing.MaxHeight - PreviewSizing.ChromeVertical) / line) + 1);
     }
 
     /// <summary>One file row: a line and its breathing room, in the mono-content size of the 内容字号 in force.</summary>
@@ -1328,9 +1353,9 @@ internal partial class PreviewWindow : Window
     /// laid out" half of the size rule: no control is created, nothing is
     /// shown, the arithmetic just runs.
     /// </summary>
-    private static FormattedText Formatted(string text, double size, double constrain)
+    private static FormattedText Formatted(string text, double size, double constrain, int? maxLines = null)
     {
-        var typeface = new Typeface(DesignTokens.FamilyUi);
+        var typeface = UiTypeface;
 
         var formatted = new FormattedText(
             text,
@@ -1343,13 +1368,19 @@ internal partial class PreviewWindow : Window
         {
             MaxTextWidth = constrain,
         };
+        if (maxLines is { } lines)
+        {
+            formatted.MaxLineCount = lines;
+        }
 
         return formatted;
     }
 
+    private static readonly Typeface UiTypeface = new(DesignTokens.FamilyUi);
+
     // --- content -------------------------------------------------------------------
 
-    private void Fill(BarCard card, double deviceScale)
+    internal void Fill(BarCard card, double deviceScale)
     {
         // 悬停切换可以直接重用同一扇窗，未必先走 TakeDown。小方块和大图都不能留给下一条。
         CancelWheel();
@@ -1374,7 +1405,7 @@ internal partial class PreviewWindow : Window
         ImageHost.Visibility = card.Kind == EntryKind.Image ? Visibility.Visible : Visibility.Collapsed;
         FilesHost.Visibility = card.Kind == EntryKind.Files ? Visibility.Visible : Visibility.Collapsed;
 
-        TextBody.Text = card.Text;
+        ShowTextBody(card.Text, chunk: card.Kind == EntryKind.Text);
         FilesBody.Children.Clear();
         _fileRows.Clear();
 
@@ -1478,6 +1509,40 @@ internal partial class PreviewWindow : Window
             dead ? "Brush.TextTertiary" : "Brush.Text");
         name.TextDecorations = dead ? System.Windows.TextDecorations.Strikethrough : null;
         name.ToolTip = dead ? "路径不存在" : null;
+    }
+
+    /// <summary>
+    /// 把文本放进只读正文：短文本仍走原来的整篇 <see cref="TextBody"/>；
+    /// 大文本（<see cref="TextChunks.NeedsChunking"/>）改走 <see cref="ChunkedBody"/>
+    /// 分块虚拟化，<see cref="TextBody"/> 文本仍是全文但折叠（不参与布局），
+    /// 以保住探针断言（TextBody.Text == card.Text）与复制/编辑语义。
+    /// </summary>
+    internal void ShowTextBody(string text, bool chunk)
+    {
+        TextBody.Text = text;
+        if (chunk && TextChunks.NeedsChunking(text))
+        {
+            TextBody.Visibility = Visibility.Collapsed;
+            TextScroller.Visibility = Visibility.Collapsed;
+            ChunkedBody.Show(TextChunks.Display(text));
+            ChunkedBody.Visibility = Visibility.Visible;
+            return;
+        }
+
+        ChunkedBody.Clear();
+        ChunkedBody.Visibility = Visibility.Collapsed;
+        TextScroller.Visibility = Visibility.Visible;
+        TextBody.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>隐藏/换卡时释放正文：清空分块并让 TextBody 回到可见的空闲态（ProbeBodyReleased 要求 TextBody.Text 为空）。</summary>
+    internal void ReleaseTextBody()
+    {
+        TextBody.Text = string.Empty;
+        ChunkedBody.Clear();
+        ChunkedBody.Visibility = Visibility.Collapsed;
+        TextScroller.Visibility = Visibility.Visible;
+        TextBody.Visibility = Visibility.Visible;
     }
 
     /// <summary>Header label for the shown card, including the missing-original note.</summary>
