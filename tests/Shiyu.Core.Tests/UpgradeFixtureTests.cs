@@ -85,9 +85,10 @@ public sealed class UpgradeFixtureTests : IDisposable
         Assert.Equal(EntryStore.SchemaVersion, Scalar(store.Connection, "PRAGMA user_version;"));
         Assert.Equal(0, Scalar(store.Connection, "SELECT COUNT(*) FROM pragma_foreign_key_check;"));
         Assert.Equal(1, Scalar(store.Connection, "SELECT COUNT(*) FROM pragma_integrity_check WHERE integrity_check='ok';"));
-        Assert.Equal(2, Scalar(store.Connection, """
+        Assert.Equal(4, Scalar(store.Connection, """
             SELECT COUNT(*) FROM sqlite_schema WHERE type='index'
-              AND name IN ('idx_entries_translated_from','idx_entries_expression');
+              AND name IN ('idx_entries_translated_from','idx_entries_expression',
+                           'idx_entries_recent','idx_translation_log_recent');
             """));
         int count = 2 + (version >= 2 ? 1 : 0) + (version >= 7 ? 1 : 0) + (version >= 10 ? 1 : 0);
         Assert.Equal(count, store.Count());
