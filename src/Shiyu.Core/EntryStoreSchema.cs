@@ -428,7 +428,8 @@ public sealed partial class EntryStore
             """);
         Exec("""
             CREATE TRIGGER IF NOT EXISTS entry_source_names_insert AFTER INSERT ON entries
-            WHEN new.source_app IS NOT NULL BEGIN
+            WHEN new.source_app IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM entry_source_names WHERE name = new.source_app) BEGIN
                 INSERT OR IGNORE INTO entry_source_names (name) VALUES (new.source_app);
             END;
             """);
