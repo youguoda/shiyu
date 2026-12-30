@@ -60,18 +60,90 @@ internal static class AutoBackupRow
         // 「立即备份一次」的结果留在状态行前面，直到换了文件夹或口令；后台备份跑完的刷新不会把它冲掉。
         var running = false;
         string? outcome = null;
+        // 文件夹统计是后台枚举后回填的：summary 是当前文件夹的 Describe 结果，null 表示还在查。
+        // 每次 Refresh 换一个版本号并取消旧的枚举任务，旧结果不覆盖新状态；下屏后不再回写。
+        string? summary = null;
+        var describing = 0;
+        CancellationTokenSource? describeRequest = null;
+        var attached = false;
+
+        void ShowStatus()
+        {
+            var hasFolder = store.Current.AutoBackupFolder.Trim().Length > 0;
+            statusText.Text = running
+                ? "正在备份…"
+                : (outcome is { Length: > 0 } said ? said + " " : string.Empty)
+                    + (summary ?? (hasFolder ? "正在查看文件夹…" : "还没选文件夹。"));
+            runNow.IsEnabled = hasFolder && !running;
+        }
+
         void Refresh()
         {
+            if (!attached)
+            {
+                return;
+            }
+
             var settings = store.Current;
             var folder = settings.AutoBackupFolder.Trim();
             folderText.Text = folder.Length > 0 ? folder : "还没选文件夹。";
             lockText.Text = settings.AutoBackupPassword.Length > 0
                 ? "已加密：口令保存在这台电脑上，换电脑恢复时要用它。"
                 : "不加密：拿到备份文件的人都能打开。";
-            statusText.Text = running
-                ? "正在备份…"
-                : (outcome is { Length: > 0 } said ? said + " " : string.Empty) + AutoBackupModule.Describe(settings);
-            runNow.IsEnabled = folder.Length > 0 && !running;
+
+            describeRequest?.Cancel();
+            describeRequest = null;
+            var version = ++describing;
+            summary = folder.Length == 0 ? "还没选文件夹。" : null;
+            ShowStatus();
+            if (folder.Length == 0)
+            {
+                return;
+            }
+
+            var request = new CancellationTokenSource();
+            describeRequest = request;
+            _ = DescribeInBackground(settings, version, request);
+        }
+
+        async Task DescribeInBackground(AppSettings settings, int version, CancellationTokenSource request)
+        {
+            try
+            {
+                var text = await AutoBackupModule.DescribeAsync(settings, request.Token);
+                if (request.IsCancellationRequested || version != describing)
+                {
+                    return;
+                }
+
+                summary = text;
+                ShowStatus();
+            }
+            catch (OperationCanceledException) when (request.IsCancellationRequested)
+            {
+                // expected: 换了文件夹/口令或这一行已下屏，旧的目录统计不再交付。
+            }
+            catch (Exception failure)
+            {
+                // 枚举的意外按“读不了”说，不让状态行一直停在“正在查看文件夹…”。
+                Log.Event(LogEvent.BackupOperationFailed, failure, ("describe", 1));
+                if (request.IsCancellationRequested || version != describing)
+                {
+                    return;
+                }
+
+                summary = "现在读不了这个文件夹（移动硬盘没插？没有权限？）。";
+                ShowStatus();
+            }
+            finally
+            {
+                if (ReferenceEquals(describeRequest, request))
+                {
+                    describeRequest = null;
+                }
+
+                request.Dispose();
+            }
         }
 
         void Save(Func<AppSettings, AppSettings> change)
@@ -170,6 +242,7 @@ internal static class AutoBackupRow
         AutoBackupModule? watched = null;
         panel.Loaded += (_, _) =>
         {
+            attached = true;
             if (watched is null && shell()?.AutoBackup is { } module)
             {
                 watched = module;
@@ -180,6 +253,11 @@ internal static class AutoBackupRow
         };
         panel.Unloaded += (_, _) =>
         {
+            attached = false;
+            describeRequest?.Cancel();
+            describeRequest = null;
+            describing++;
+            summary = null;
             if (watched is not null)
             {
                 watched.Finished -= OnFinished;
