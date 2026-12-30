@@ -148,7 +148,7 @@ public sealed class LibraryLazyThumbnailTests(StaHost ui)
         var clone = a with { };
         Assert.Equal(a, clone);
         Assert.Equal(hash, clone.GetHashCode());
-        Assert.True(baseline.Contains(a));
+        Assert.Contains(a, baseline);
 
         // Decoding and recycling change neither Equals nor the hash code — WPF
         // finds containers/selected items by Equals, set membership must not
@@ -156,13 +156,13 @@ public sealed class LibraryLazyThumbnailTests(StaHost ui)
         _ = a.Thumbnail;
         Assert.True(a.Equals(a));
         Assert.Equal(hash, a.GetHashCode());
-        Assert.True(baseline.Contains(a));
+        Assert.Contains(a, baseline);
         Assert.Equal(a, clone);
 
         a.ReleaseThumbnail();
         Assert.True(a.Equals(a));
         Assert.Equal(hash, a.GetHashCode());
-        Assert.True(baseline.Contains(a));
+        Assert.Contains(a, baseline);
         Assert.Equal(a, clone);
 
         // Different decode widths stay distinct (the DPI width is part of the row).
