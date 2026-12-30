@@ -90,17 +90,24 @@
                 <Border x:Name="SwatchHost" Height="48"
                         CornerRadius="{DynamicResource Radius.Control}"
                         Visibility="Collapsed" VerticalAlignment="Top"/>
-                <ScrollViewer x:Name="TextHost" Focusable="False"
-                              VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled">
-                    <!-- 预览正文：被阅读的内容，Type.Content 18/31（ADR-0012 排版 2）；
-                         Measure() 用同一对常量算尺寸。 -->
-                    <TextBlock x:Name="TextBody" TextWrapping="Wrap"
-                               FontSize="{DynamicResource Type.Content}"
-                               LineHeight="{DynamicResource Line.Content}"
-                               LineStackingStrategy="BlockLineHeight"
-                               Foreground="{DynamicResource Brush.Text}"/>
-                </ScrollViewer>
+                <Grid x:Name="TextHost" Focusable="False" Visibility="Collapsed">
+                    <ScrollViewer x:Name="TextScroller" Focusable="False"
+                                  VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <!-- 预览正文：被阅读的内容，Type.Content 18/31（ADR-0012 排版 2）；
+                             Measure() 用同一对常量算尺寸。短文本走这条整块路径，
+                             大文本（> TextChunks.ThresholdChars）改用 ChunkedBody 分块虚拟化，
+                             TextBody 仍承载全文（Collapsed，不参与布局）以保住探针/复制语义。 -->
+                        <TextBlock x:Name="TextBody" TextWrapping="Wrap"
+                                   FontSize="{DynamicResource Type.Content}"
+                                   LineHeight="{DynamicResource Line.Content}"
+                                   LineStackingStrategy="BlockLineHeight"
+                                   Foreground="{DynamicResource Brush.Text}"/>
+                    </ScrollViewer>
+                    <!-- 大文本分块视图（10WH preview-bigtext）：每块一个 TextBlock，只排版可见块。
+                         字体/字号/行高/前景与 TextBody 相同，块间无额外间距。 -->
+                    <local:ChunkedTextView x:Name="ChunkedBody" Visibility="Collapsed"/>
+                </Grid>
 
                 <!-- 显示框（MaxWidth/MaxHeight）由 Fill 按屏幕像素定，缩略图与原图画进同一个框。 -->
                 <local:PreviewImage x:Name="ImageHost" Stretch="Uniform"
