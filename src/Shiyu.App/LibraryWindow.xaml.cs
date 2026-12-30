@@ -369,6 +369,14 @@ public partial class LibraryWindow : Window
 
     private void Rebuild()
     {
+        // Drop any decoded row bitmaps before throwing the old rows away: a
+        // rebuild (Reload / DPI change / filter) replaces every item, and the
+        // old rows should not keep their pixels alive while containers drain.
+        foreach (var item in _items)
+        {
+            item.ReleaseThumbnail();
+        }
+
         _items.Clear();
         Append(_browser.Loaded);
         UpdateChrome();
@@ -937,7 +945,7 @@ public partial class LibraryWindow : Window
         }
 
         var item = selected[0];
-        if (item.Thumbnail is not null)
+        if (item.HasThumbnail)
         {
             // The clipboard writer handles text; putting a bitmap back would be
             // a separate piece of interop this feature does not need. Dragging
@@ -1392,7 +1400,8 @@ internal sealed record EntryItem(
     string? SourceApp,
     string Preview,
     string Meta,
-    ImageSource? Thumbnail,
+    byte[]? ThumbnailPng,
+    int ThumbnailWidth,
     ImageSource? Icon,
     string? OriginalPath,
     bool IsPinned,
@@ -1404,6 +1413,27 @@ internal sealed record EntryItem(
     /// （探针 <c>BarProbes</c> 等）与既有断言不变；管理窗列表按行框屏幕宽传入。
     /// </summary>
     internal const int DefaultThumbnailWidth = 240;
+
+    /// <summary>
+    /// 懒解码结果的槽位。之所以不直接做成 record 的私有字段：record 的合成相等性会把
+    /// 实例字段算进去，解码/释放一变，同一行的相等性就中途改变（WPF 的
+    /// <c>ContainerFromItem</c>/<c>SelectedItems</c> 都按 <see cref="object.Equals(object?)"/>
+    /// 找行）。槽位按引用比较、哈希不随解码状态变化，因此 record 相等性与改前一致
+    /// （改前每次 <see cref="From"/> 新建一张 BitmapImage，两张按引用不等；<c>with</c>
+    /// 克隆则共享同一个位图）。
+    /// </summary>
+    private sealed class ThumbnailSlot
+    {
+        public ImageSource? Image;
+        public bool Decoded;
+
+        public override bool Equals(object? obj) => ReferenceEquals(this, obj);
+
+        public override int GetHashCode() =>
+            System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(this);
+    }
+
+    private readonly ThumbnailSlot _thumbnailSlot = new();
 
     public bool Favorite { get; init; }
     public ExpressionInfo? Expression { get; init; }
@@ -1423,6 +1453,44 @@ internal sealed record EntryItem(
 
     public Visibility ThumbnailVisibility =>
         Thumbnail is null ? Visibility.Collapsed : Visibility.Visible;
+
+    /// <summary>行上有没有缩略图可显示：只看压缩 PNG 字节，不触发解码。</summary>
+    public bool HasThumbnail => ThumbnailPng is { Length: > 0 };
+
+    /// <summary>测试/基准用的只读探针：这张行图的位图缓存是否已经解过（不触发解码）。</summary>
+    internal bool IsThumbnailDecoded => _thumbnailSlot.Decoded;
+
+    /// <summary>测试/基准用的只读探针：当前缓存的位图（未解码时为 null，不触发解码）。</summary>
+    internal ImageSource? CachedThumbnail => _thumbnailSlot.Image;
+
+    /// <summary>
+    /// 行的缩略图：首次访问（行模板绑定、探针、详情/复制路径）才按 <see cref="ThumbnailWidth"/>
+    /// 解码，结果缓存在本行上；容器回收时 <see cref="ReleaseThumbnail"/> 只丢位图、保留
+    /// 压缩 PNG 字节，滚回来再解。只在 UI 线程使用（绑定与 BitmapImage 创建都在 UI 线程）。
+    /// </summary>
+    public ImageSource? Thumbnail
+    {
+        get
+        {
+            if (!_thumbnailSlot.Decoded)
+            {
+                _thumbnailSlot.Image = AppIconCache.Decode(ThumbnailPng, ThumbnailWidth);
+                _thumbnailSlot.Decoded = true;
+            }
+
+            return _thumbnailSlot.Image;
+        }
+    }
+
+    /// <summary>
+    /// 容器回收时调用：丢掉已解码的位图缓存，下次访问 <see cref="Thumbnail"/> 时按
+    /// <see cref="ThumbnailWidth"/> 重新解码；<see cref="ThumbnailPng"/> 字节保留。
+    /// </summary>
+    internal void ReleaseThumbnail()
+    {
+        _thumbnailSlot.Image = null;
+        _thumbnailSlot.Decoded = false;
+    }
 
     /// <summary>「来源图标」开着（用户需求 2026-10-14）：图标那一格在不在行上。</summary>
     public bool ShowIcon { get; init; } = true;
@@ -1465,10 +1533,13 @@ internal sealed record EntryItem(
             entry.SourceApp,
             ListPreview.History(entry.Text),
             $"{when}  ·  {source}  ·  {tail}",
-            // 解码宽默认 240 兼容其它调用点/探针（BarProbes.cs:183,186）；管理窗列表按
-            // 行框屏幕宽传入（150% 屏 96、200% 屏 128）。Thumbnail is not null 语义不变：
+            // 只存压缩 PNG 字节，不在 UI 线程整页预解码：位图改为首次访问 Thumbnail 时
+            // 按解码宽懒解码并缓存在行上（容器回收释放）。解码宽默认 240 兼容其它
+            // 调用点/探针（BarProbes.cs:183,186）；管理窗列表按行框屏幕宽传入
+            // （150% 屏 96、200% 屏 128）。Thumbnail is not null / HasThumbnail 语义不变：
             // 行高 56/72、CopySelection、ThumbnailVisibility、详情与探针仍靠它判断图片行。
-            AppIconCache.Decode(payload?.ThumbnailPng, pixelWidth: thumbnailWidth),
+            payload?.ThumbnailPng,
+            thumbnailWidth,
             showIcon ? iconOf(entry.SourceApp) : null,
             entry.OriginalPath,
             entry.IsPinned,
