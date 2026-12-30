@@ -1,4 +1,4 @@
-﻿using Microsoft.Data.Sqlite;
+using Microsoft.Data.Sqlite;
 
 namespace Shiyu.Core;
 
@@ -956,6 +956,51 @@ public sealed partial class EntryStore : IDisposable
             }
 
             return blobs;
+        }
+    }
+
+    /// <summary>
+    /// Which of these ids have a non-empty stored thumbnail, without reading the
+    /// blob bytes themselves. The bar asks once per page (a primary-key lookup per
+    /// image id) so cards can be built knowing whether a placeholder can be decoded
+    /// later, on demand, instead of reading every thumbnail at bind time (O-36).
+    /// <c>length()</c> comes from the record header, so the overflow pages holding
+    /// the PNG are not touched; an empty blob counts as no thumbnail, matching
+    /// <see cref="AppIconCache"/>'s decoder, which treats an empty array as none.
+    /// </summary>
+    public IReadOnlySet<long> ThumbnailIds(IReadOnlyCollection<long> ids)
+    {
+        lock (_gate)
+        {
+            var thumbnailIds = new HashSet<long>();
+            if (ids.Count == 0)
+            {
+                return thumbnailIds;
+            }
+
+            var names = string.Join(", ", Enumerable.Range(0, ids.Count).Select(index => $"$id{index}"));
+            using var command = _connection.CreateCommand();
+            command.CommandText = $"""
+                SELECT entry_id
+                FROM entry_blobs
+                WHERE entry_id IN ({names})
+                  AND thumbnail IS NOT NULL
+                  AND length(thumbnail) > 0;
+                """;
+
+            var index = 0;
+            foreach (var id in ids)
+            {
+                command.Parameters.AddWithValue($"$id{index++}", id);
+            }
+
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                thumbnailIds.Add(reader.GetInt64(0));
+            }
+
+            return thumbnailIds;
         }
     }
 

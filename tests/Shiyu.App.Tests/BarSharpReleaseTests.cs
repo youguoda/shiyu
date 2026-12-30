@@ -174,15 +174,21 @@ public sealed class BarSharpReleaseTests(StaHost ui)
     });
 
     [Fact]
-    public Task Releasing_a_card_with_only_its_thumbnail_keeps_the_thumbnail() => ui.Run(() =>
+    public Task Releasing_a_card_with_only_its_thumbnail_drops_the_bitmap_but_keeps_it_restorable() => ui.Run(() =>
     {
         var card = new BarCard { Text = "picture", Kind = EntryKind.Image, StoredThumbnailPng = Png(8, 8) };
         var thumbnail = FrozenBitmap();
         card.Thumbnail = thumbnail;
+        Assert.True(card.HasStoredThumbnail);
 
         card.ReleaseSharp();
 
-        Assert.Same(thumbnail, card.Thumbnail);
+        // 10WH 懒解码：有存储缩略图的卡离屏回收时连缩略图位图和压缩字节缓存一起放掉，
+        // 但「数据库里有缩略图」这个事实留着，回到视口可经 RequestSharpImage 重新取字节恢复。
+        Assert.Null(card.Thumbnail);
+        Assert.Null(card.StoredThumbnailPng);
+        Assert.True(card.HasStoredThumbnail);
+        Assert.True(card.NeedsThumbnailPlaceholder);
         Assert.False(card.IsSharp);
         Assert.False(card.SharpRequested);
     });
@@ -345,19 +351,24 @@ public sealed class BarSharpReleaseTests(StaHost ui)
     });
 
     [Fact]
-    public Task Skipping_the_sharp_request_leaves_the_card_untouched() => ui.Run(() =>
+    public Task Skipping_the_sharp_request_still_lazily_restores_the_placeholder() => ui.Run(() =>
     {
         using var harness = OpenBar(800, 500);
         var card = ImageCard(harness.Store, harness.Original, 800, 500);
-        // 原图已不在：不排队、不标记 SharpRequested。
+        // 原图已不在：不排队、不标记 SharpRequested，但懒解码的 240px 占位应已从数据库
+        // 存储的缩略图同步补上（不能空成占位色块）。
         card.HasOriginal = false;
-        harness.Bar.RequestSharpImage(card);
-        Assert.False(card.SharpRequested);
         Assert.Null(card.Thumbnail);
+        harness.Bar.RequestSharpImage(card);
+        var placeholder = Assert.IsAssignableFrom<BitmapSource>(card.Thumbnail);
+        Assert.Equal(320, placeholder.PixelWidth);
+        Assert.False(card.IsSharp);
+        Assert.False(card.SharpRequested);
         // 文本卡永远不排队。
         var text = new BarCard { Id = 77, Kind = EntryKind.Text, Text = "word" };
         harness.Bar.RequestSharpImage(text);
         Assert.False(text.SharpRequested);
+        Assert.Null(text.Thumbnail);
     });
 
     [Fact]

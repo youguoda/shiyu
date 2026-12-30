@@ -178,11 +178,10 @@ internal partial class BarWindow
         var longer = prefix + "📚" + new string('文', 198);
         var body = longer + "📚" + string.Concat(Enumerable.Repeat("\r\nrow\tvalue", 100_000));
         var entry = new Entry(-1, body, null, now);
-        var blobs = new Dictionary<long, EntryBlobs>();
         var paths = new FileStatusBatch(_fileProbe);
         _ = EntryItem.From(entry with { Text = "warm" }, null, _ => null, false, null);
         var start = GC.GetAllocatedBytesForCurrentThread();
-        var barRow = CardFor(entry, blobs, null, paths);
+        var barRow = CardFor(entry, new HashSet<long>(), null, paths);
         var historyRow = EntryItem.From(entry, null, _ => null, false, null);
         var bytes = GC.GetAllocatedBytesForCurrentThread() - start;
         var intact = barRow.Text == body && historyRow.Text == body;
@@ -297,8 +296,20 @@ internal partial class BarWindow
             await Dispatcher.Yield(DispatcherPriority.ContextIdle);
         }
 
-        // The thumbnails backfill from the thread pool; wait for the card's.
+        // 10WH 懒解码：缩略图只在卡片 realized 时补，未 realized 的图片卡永远等不到。
+        // 先找到第一张图片卡并滚进视口触发 realized（PrepareTray → RequestSharpImage 补占位），
+        // 再等它的缩略图落下。
         BarCard? card = null;
+        if (VisibleRows.FirstOrDefault(row => row.Kind == EntryKind.Image) is { } firstImage)
+        {
+            Cards.ScrollIntoView(firstImage);
+            await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            for (var round = 0; round < 3; round++)
+            {
+                await Dispatcher.Yield(DispatcherPriority.ContextIdle);
+            }
+        }
+
         for (var waited = 0; waited < 50 && card?.Thumbnail is null; waited++)
         {
             card = VisibleRows.FirstOrDefault(row => row.Kind == EntryKind.Image);

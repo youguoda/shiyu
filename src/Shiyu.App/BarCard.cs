@@ -127,15 +127,39 @@ internal sealed class BarCard : INotifyPropertyChanged
     /// <summary><see cref="Thumbnail"/> 已是按屏幕像素解码的原图：晚到的缩略图不再盖上去。</summary>
     internal bool IsSharp { get; private set; }
 
+    private byte[]? _storedThumbnailPng;
+    private bool _hasStoredThumbnail;
+
     /// <summary>
-    /// 存储的缩略图（240 像素宽的 PNG 字节）：离屏释放 sharp 位图后，卡片回到视口时用它
-    /// 先当占位（原图还在就等 sharp 顶掉；原图已不在时这就是最终画面）；也是 sharp 解码
-    /// 失败时的兜底。保留的是压缩字节（44 张真实图合计约 1 MB），不是解码后的位图。
+    /// 数据库里存着这张图的缩略图（一次轻量查询判定，不读 blob 字节）：离屏回收后凭它
+    /// 从数据库按 id 重新取字节、重解 240px 占位。由建卡时的 <c>ThumbnailIds</c> 结果设置；
+    /// 旧测试/手工卡直接把非空 <see cref="StoredThumbnailPng"/> 放上来也自动视为有存储。
     /// </summary>
-    internal byte[]? StoredThumbnailPng { get; init; }
+    internal bool HasStoredThumbnail
+    {
+        get => _hasStoredThumbnail;
+        set => _hasStoredThumbnail = value;
+    }
+
+    /// <summary>
+    /// 存储的缩略图（240 像素宽的 PNG 压缩字节），只作为卡片 realized（或打开预览）期间的
+    /// 缓存：上屏时从数据库按 id 取回解一次 240px 占位，sharp 落地或离屏回收后即置空。
+    /// 整页未上屏的卡不再常驻压缩字节，绑定页面时也不再解码缩略图位图。
+    /// </summary>
+    internal byte[]? StoredThumbnailPng
+    {
+        get => _storedThumbnailPng;
+        set
+        {
+            _storedThumbnailPng = value;
+            if (value is { Length: > 0 })
+            {
+                _hasStoredThumbnail = true;
+            }
+        }
+    }
 
     private int _sharpEpoch;
-    private bool _sharpReleased;
 
     /// <summary>
     /// 原图请求的代次：每发起一次或释放一次都会 +1。后台解码回到界面时只有代次仍对得上
@@ -148,38 +172,40 @@ internal sealed class BarCard : INotifyPropertyChanged
     internal int BeginSharp()
     {
         SharpRequested = true;
-        _sharpReleased = false;
         return System.Threading.Interlocked.Increment(ref _sharpEpoch);
     }
 
     /// <summary>
-    /// 容器回收（卡片滚出视口）时释放原图：离屏的卡不该把按屏幕像素解码的整张位图一直留在
-    /// 内存里（44 张图滚一遍 68.5 MiB 常驻）。同时作废在途请求；回到视口由
-    /// <c>PrepareTray → RequestSharpImage</c> 重新排队：先补回存储的缩略图当占位，再重解。
-    /// 没有存储缩略图可退回的卡保留 sharp 位图——宁可多占一点内存，也不让卡片再上屏时空着。
+    /// 容器回收（卡片滚出视口）时释放这张卡在屏上用的位图：有存储缩略图的卡把当前显示位图
+    /// （sharp 或 240px 缩略图占位）和压缩字节缓存一起放掉，并作废在途请求——整页 40–100 张
+    /// 图片的缩略图位图/字节不再常驻。回到视口由 <c>PrepareTray → RequestSharpImage</c> 从
+    /// 数据库按 id 重新取字节解 240px 占位，再按需重解 sharp。
+    /// 没有存储缩略图可退回的卡保持 #14 旧行为：保留 sharp 位图（宁可多占一点，也不让卡片
+    /// 再上屏空着）；非 sharp 时只复位请求与代次，不动已落下的兜底缩略图。
     /// </summary>
     internal void ReleaseSharp()
     {
-        if (IsSharp && StoredThumbnailPng is not { Length: > 0 })
+        if (!HasStoredThumbnail)
         {
+            if (IsSharp)
+            {
+                return;
+            }
+
+            System.Threading.Interlocked.Increment(ref _sharpEpoch);
+            SharpRequested = false;
             return;
         }
 
         System.Threading.Interlocked.Increment(ref _sharpEpoch);
         SharpRequested = false;
-
-        if (!IsSharp)
-        {
-            return;
-        }
-
         IsSharp = false;
         Thumbnail = null;
-        _sharpReleased = true;
+        StoredThumbnailPng = null;
     }
 
-    /// <summary>sharp 位图被离屏释放、存储缩略图还没补回来：回到视口先补缩略图。</summary>
-    internal bool NeedsThumbnailPlaceholder => _sharpReleased && Thumbnail is null;
+    /// <summary>离屏回收后既没有 sharp 也没有缩略图位图：回到视口先补存储缩略图。</summary>
+    internal bool NeedsThumbnailPlaceholder => Thumbnail is null && HasStoredThumbnail;
 
     /// <summary>把存储的缩略图放回卡上（只补空位，不顶替已到位或已清晰的图）。</summary>
     internal bool RestoreThumbnail(ImageSource thumbnail)
@@ -190,7 +216,6 @@ internal sealed class BarCard : INotifyPropertyChanged
         }
 
         Thumbnail = thumbnail;
-        _sharpReleased = false;
         return true;
     }
 
@@ -206,8 +231,9 @@ internal sealed class BarCard : INotifyPropertyChanged
         }
 
         IsSharp = true;
-        _sharpReleased = false;
         Thumbnail = sharp;
+        // sharp 落地后不再需要压缩字节缓存：离屏回收后从数据库按 id 重取。
+        StoredThumbnailPng = null;
         return true;
     }
 
@@ -222,7 +248,6 @@ internal sealed class BarCard : INotifyPropertyChanged
             return false;
         }
 
-        _sharpReleased = false;
         Thumbnail = thumbnail;
         return true;
     }
