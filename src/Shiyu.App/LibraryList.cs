@@ -78,6 +78,11 @@ internal sealed class LibraryList : ListBox
     /// 顶部，不需要吸顶。用"第一条越过吸顶线下缘的行"判定，配合分组头与
     /// 吸顶条同高，切换点正好落在分组头完全滚出之后。
     /// </summary>
+    /// <remarks>
+    /// 只走已实现的行：分组虚拟化下可视树里只有视口附近的一屏左右
+    /// <see cref="ListBoxItem"/>（分组头是 GroupItem，不在其中），顺序与
+    /// 列表一致；逐条 ContainerFromItem 找同一批容器要多花约千倍时间。
+    /// </remarks>
     public string? GroupAtViewportTop(double stickyHeight)
     {
         if (Scroller is null)
@@ -86,10 +91,9 @@ internal sealed class LibraryList : ListBox
         }
 
         string? current = null;
-        foreach (var item in Items)
+        foreach (var row in RealizedRows())
         {
-            if (ItemContainerGenerator.ContainerFromItem(item) is not ListBoxItem row
-                || !row.IsArrangeValid)
+            if (!row.IsArrangeValid)
             {
                 continue;
             }
@@ -97,19 +101,46 @@ internal sealed class LibraryList : ListBox
             var y = row.TranslatePoint(new Point(), Scroller).Y;
             if (y >= stickyHeight - 4)
             {
-                current = (item as EntryItem)?.GroupKey;
+                current = (row.DataContext as EntryItem)?.GroupKey;
                 break;
             }
 
             // 还在吸顶线上方的行：它属于"当前"组——记住最新的那个，遇到第一条
             // 越线行之前一直更新。
-            if (item is EntryItem entry)
+            if (row.DataContext is EntryItem entry)
             {
                 current = entry.GroupKey;
             }
         }
 
         return current;
+    }
+
+    /// <summary>
+    /// 已实现的行，按可视树/列表顺序；分组头是 GroupItem，不会出现在其中。
+    /// 虚拟化列表里只有视口附近约一屏的容器在树上，吸顶与复选框更新都用它。
+    /// </summary>
+    internal IEnumerable<ListBoxItem> RealizedRows() => RowsIn(this);
+
+    private static IEnumerable<ListBoxItem> RowsIn(DependencyObject parent)
+    {
+        var count = VisualTreeHelper.GetChildrenCount(parent);
+        for (var i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is ListBoxItem row)
+            {
+                yield return row;
+            }
+            else if (child is not ListBox)
+            {
+                // A row template may itself embed a list; its rows are not ours.
+                foreach (var nested in RowsIn(child))
+                {
+                    yield return nested;
+                }
+            }
+        }
     }
 
     protected override void PrepareContainerForItemOverride(DependencyObject element, object item)
