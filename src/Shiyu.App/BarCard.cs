@@ -120,12 +120,78 @@ internal sealed class BarCard : INotifyPropertyChanged
 
     /// <summary>
     /// 已经要过按屏幕像素解码的原图（用户实录 2026-10-14：窄条中的图片显示模糊）：容器回收后
-    /// 再拿到这张卡，不重复排队。
+    /// 再拿到这张卡，不重复排队。容器回收释放原图时一并复位，重上屏再重新排队。
     /// </summary>
-    internal bool SharpRequested { get; set; }
+    internal bool SharpRequested { get; private set; }
 
     /// <summary><see cref="Thumbnail"/> 已是按屏幕像素解码的原图：晚到的缩略图不再盖上去。</summary>
-    internal bool IsSharp { get; set; }
+    internal bool IsSharp { get; private set; }
+
+    private int _sharpEpoch;
+
+    /// <summary>
+    /// 原图请求的代次：每发起一次或释放一次都会 +1。后台解码回到界面时只有代次仍对得上
+    /// 才许落进 <see cref="Thumbnail"/>——卡片滚出视口、容器回收释放之后，旧请求的迟到结果
+    /// 不会把已经放掉的位图又挂回来；滚回来重新排队的请求也不会被旧结果顶掉。
+    /// </summary>
+    internal int SharpEpoch => System.Threading.Volatile.Read(ref _sharpEpoch);
+
+    /// <summary>发起一次原图解码，返回结果必须对上的代次。</summary>
+    internal int BeginSharp()
+    {
+        SharpRequested = true;
+        return System.Threading.Interlocked.Increment(ref _sharpEpoch);
+    }
+
+    /// <summary>
+    /// 容器回收（卡片滚出视口）时释放原图：离屏的卡不该把按屏幕像素解码的整张位图一直留在
+    /// 内存里（44 张图滚一遍 68.5 MiB 常驻）。同时作废在途请求；回到视口由
+    /// <c>PrepareTray → RequestSharpImage</c> 重新排队。240 像素的缩略图留着当占位。
+    /// </summary>
+    internal void ReleaseSharp()
+    {
+        System.Threading.Interlocked.Increment(ref _sharpEpoch);
+        SharpRequested = false;
+
+        if (!IsSharp)
+        {
+            return;
+        }
+
+        IsSharp = false;
+        Thumbnail = null;
+    }
+
+    /// <summary>代次与请求仍有效：结果可以落进这张卡。</summary>
+    internal bool AwaitsSharp(int epoch) => SharpRequested && SharpEpoch == epoch;
+
+    /// <summary>把按屏幕像素解码的原图落到卡上；请求已作废或已被释放时返回 false。</summary>
+    internal bool LandSharp(int epoch, ImageSource sharp)
+    {
+        if (!AwaitsSharp(epoch))
+        {
+            return false;
+        }
+
+        IsSharp = true;
+        Thumbnail = sharp;
+        return true;
+    }
+
+    /// <summary>
+    /// 原图解不出来（离屏期间过了保留期 / 文件损坏）时退回存储的缩略图，别让卡片空成一块
+    /// 占位色。请求保持「已发起」：原图不在了，重上屏也不再试。
+    /// </summary>
+    internal bool LandThumbnail(int epoch, ImageSource thumbnail)
+    {
+        if (!AwaitsSharp(epoch) || IsSharp)
+        {
+            return false;
+        }
+
+        Thumbnail = thumbnail;
+        return true;
+    }
 
     public string? OriginalPath { get; init; }
 

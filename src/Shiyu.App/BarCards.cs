@@ -226,7 +226,7 @@ internal partial class BarWindow
             return;
         }
 
-        card.SharpRequested = true;
+        var epoch = card.BeginSharp();
         var generation = _cardBackfills.Epoch;
         var (boxWidth, scale) = ImageBox();
         double boxHeight = card.ImageHeight;
@@ -234,29 +234,42 @@ internal partial class BarWindow
         _sharpening = _sharpening.ContinueWith(
             _ =>
             {
-                // 排队期间列表已经换了：这张卡不会再上屏，省下这次解码。
-                if (!_cardBackfills.IsCurrent(generation))
+                // 排队期间列表已经换了，或者卡片已经滚出视口（容器回收释放了它）：这张卡不会再上屏，省下这次解码。
+                if (!_cardBackfills.IsCurrent(generation) || card.SharpEpoch != epoch)
                 {
                     return;
                 }
 
                 var sharp = DecodeToFit(path, card.PixelWidth, card.PixelHeight, boxWidth, boxHeight, scale);
-                if (sharp is null)
-                {
-                    return;
-                }
 
                 Dispatcher.BeginInvoke(() =>
                 {
-                    if (_cardBackfills.IsCurrent(generation))
+                    if (!_cardBackfills.IsCurrent(generation))
                     {
-                        card.IsSharp = true;
-                        card.Thumbnail = sharp;
+                        return;
+                    }
+
+                    if (sharp is not null)
+                    {
+                        // 代次对不上（卡片已滚出释放 / 又被重新排队）就丢掉，已释放的位图不复活。
+                        card.LandSharp(epoch, sharp);
+                        return;
+                    }
+
+                    // 原图读不出（离屏期间过了保留期 / 文件损坏）：卡片若还等着，补回存储的
+                    // 缩略图，别让重上屏的卡空成一块占位色。只在这一次失败时读库，界面线程上解 240px。
+                    if (card.AwaitsSharp(epoch) && !card.IsSharp && DecodeStoredThumbnail(card.Id) is { } thumbnail)
+                    {
+                        card.LandThumbnail(epoch, thumbnail);
                     }
                 });
             },
             TaskScheduler.Default);
     }
+
+    /// <summary>存储的缩略图（240 像素宽），原图解不出时给重上屏的卡兜底。</summary>
+    private ImageSource? DecodeStoredThumbnail(long id)
+        => AppIconCache.Decode(_store.BlobsOf([id]).GetValueOrDefault(id)?.ThumbnailPng, 0);
 
     // A copy arriving while the bar is on screen normally prepends one row.
     // Retain only the containers for proven matching IDs, never their models:
