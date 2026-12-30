@@ -117,7 +117,8 @@
                             HorizontalAlignment="Left" Margin="0,0,0,8"/>
 
             <!-- 原文是译文的"出处"而非第一视觉位：14/24 次级色，最多两行，
-                 尾部省略、tooltip 全文（§6.2 句子态）。逐句与单词模式下整块
+                 尾部省略、tooltip 前 300 字 + 总字数（§6.2 句子态；全文仍在
+                 _original，翻译/复制/存历史照旧）。逐句与单词模式下整块
                  隐藏——逐句的原文在句对里，单词的"原文"就是词头。 -->
             <TextBlock x:Name="OriginalText" FontSize="{DynamicResource Type.Body}"
                        LineHeight="{DynamicResource Line.BodyMulti}"
