@@ -115,6 +115,7 @@ internal partial class BarWindow
             Icon = _settings.ShowSourceIcons ? _icons.For(entry.SourceApp) : null,
             ShowIcon = _settings.ShowSourceIcons,
             Thumbnail = null,
+            StoredThumbnailPng = thumbnailPng,
             OriginalPath = entry.OriginalPath,
             HasOriginal = entry.Kind == EntryKind.Image
                 && entry.OriginalPath is { Length: > 0 }
@@ -221,7 +222,19 @@ internal partial class BarWindow
     /// </summary>
     internal void RequestSharpImage(BarCard card)
     {
-        if (card.SharpRequested || card.Kind != EntryKind.Image || card.OriginalPath is not { } path || !card.HasOriginal)
+        if (card.SharpRequested || card.Kind != EntryKind.Image)
+        {
+            return;
+        }
+
+        // 滚回视口：离屏时释放过 sharp 位图的卡，先用存储的缩略图顶上（一次 240px 解码）。
+        // 原图还在就随后被 sharp 顶掉；原图已不在（保留期/被删）时这就是最终画面，不会空着。
+        if (card.NeedsThumbnailPlaceholder && DecodeStoredThumbnail(card) is { } placeholder)
+        {
+            card.RestoreThumbnail(placeholder);
+        }
+
+        if (card.OriginalPath is not { } path || !card.HasOriginal)
         {
             return;
         }
@@ -241,6 +254,8 @@ internal partial class BarWindow
                 }
 
                 var sharp = DecodeToFit(path, card.PixelWidth, card.PixelHeight, boxWidth, boxHeight, scale);
+                // 原图读不出（离屏期间过了保留期 / 文件损坏）：退回存储的缩略图，别让重上屏的卡空成占位色。
+                var fallback = sharp is null ? DecodeStoredThumbnail(card) : null;
 
                 Dispatcher.BeginInvoke(() =>
                 {
@@ -256,20 +271,18 @@ internal partial class BarWindow
                         return;
                     }
 
-                    // 原图读不出（离屏期间过了保留期 / 文件损坏）：卡片若还等着，补回存储的
-                    // 缩略图，别让重上屏的卡空成一块占位色。只在这一次失败时读库，界面线程上解 240px。
-                    if (card.AwaitsSharp(epoch) && !card.IsSharp && DecodeStoredThumbnail(card.Id) is { } thumbnail)
+                    if (fallback is not null)
                     {
-                        card.LandThumbnail(epoch, thumbnail);
+                        card.LandThumbnail(epoch, fallback);
                     }
                 });
             },
             TaskScheduler.Default);
     }
 
-    /// <summary>存储的缩略图（240 像素宽），原图解不出时给重上屏的卡兜底。</summary>
-    private ImageSource? DecodeStoredThumbnail(long id)
-        => AppIconCache.Decode(_store.BlobsOf([id]).GetValueOrDefault(id)?.ThumbnailPng, 0);
+    /// <summary>存储的缩略图（240 像素宽）：解码结果是冻结的，后台线程与界面线程都可调用。</summary>
+    private static ImageSource? DecodeStoredThumbnail(BarCard card)
+        => AppIconCache.Decode(card.StoredThumbnailPng, 0);
 
     // A copy arriving while the bar is on screen normally prepends one row.
     // Retain only the containers for proven matching IDs, never their models:

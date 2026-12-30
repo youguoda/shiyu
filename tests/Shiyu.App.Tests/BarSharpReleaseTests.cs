@@ -123,7 +123,7 @@ public sealed class BarSharpReleaseTests(StaHost ui)
         return new BarHarness(bar, store, original, Path.GetDirectoryName(original));
     }
 
-    private static BarCard ImageCard(EntryStore store, string originalPath, int width, int height)
+    private static BarCard ImageCard(EntryStore store, string originalPath, int width, int height, byte[]? storedThumbnail = null)
     {
         var entry = store.AppendImage(
             $"图片 {width}×{height}", Png(320, 200), originalPath, "probe-paint", DateTimeOffset.Now, width, height);
@@ -137,13 +137,14 @@ public sealed class BarSharpReleaseTests(StaHost ui)
             PixelHeight = height,
             OriginalPath = originalPath,
             HasOriginal = true,
+            StoredThumbnailPng = storedThumbnail ?? Png(320, 200),
         };
     }
 
     [Fact]
     public Task Releasing_a_card_drops_its_sharp_bitmap_and_a_new_request_gets_a_new_epoch() => ui.Run(() =>
     {
-        var card = new BarCard { Text = "picture", Kind = EntryKind.Image };
+        var card = new BarCard { Text = "picture", Kind = EntryKind.Image, StoredThumbnailPng = Png(8, 8) };
         Assert.False(card.IsSharp);
         Assert.False(card.SharpRequested);
 
@@ -175,7 +176,7 @@ public sealed class BarSharpReleaseTests(StaHost ui)
     [Fact]
     public Task Releasing_a_card_with_only_its_thumbnail_keeps_the_thumbnail() => ui.Run(() =>
     {
-        var card = new BarCard { Text = "picture", Kind = EntryKind.Image };
+        var card = new BarCard { Text = "picture", Kind = EntryKind.Image, StoredThumbnailPng = Png(8, 8) };
         var thumbnail = FrozenBitmap();
         card.Thumbnail = thumbnail;
 
@@ -184,6 +185,22 @@ public sealed class BarSharpReleaseTests(StaHost ui)
         Assert.Same(thumbnail, card.Thumbnail);
         Assert.False(card.IsSharp);
         Assert.False(card.SharpRequested);
+    });
+
+    [Fact]
+    public Task A_card_without_a_stored_thumbnail_keeps_its_sharp_bitmap_on_release() => ui.Run(() =>
+    {
+        var card = new BarCard { Text = "picture", Kind = EntryKind.Image };
+        var sharp = FrozenBitmap();
+        card.BeginSharp();
+        Assert.True(card.LandSharp(card.SharpEpoch, sharp));
+
+        // 没有存储缩略图可退回时（旧库/无缩略图字节），宁可不释放，也不让卡片再上屏空着。
+        card.ReleaseSharp();
+        Assert.True(card.IsSharp);
+        Assert.Same(sharp, card.Thumbnail);
+        Assert.True(card.SharpRequested);
+        Assert.False(card.NeedsThumbnailPlaceholder);
     });
 
     [Fact]
@@ -217,7 +234,11 @@ public sealed class BarSharpReleaseTests(StaHost ui)
         var cards = Enumerable.Range(1, 40)
             .Select(i =>
             {
-                var card = new BarCard { Id = i, Kind = EntryKind.Image, Text = $"picture {i}", ImageHeight = 100 };
+                var card = new BarCard
+                {
+                    Id = i, Kind = EntryKind.Image, Text = $"picture {i}", ImageHeight = 100,
+                    StoredThumbnailPng = Png(8, 8),
+                };
                 card.BeginSharp();
                 card.LandSharp(card.SharpEpoch, FrozenBitmap(16, 16));
                 return card;
@@ -268,10 +289,75 @@ public sealed class BarSharpReleaseTests(StaHost ui)
 
         // 回到视口：PrepareTray → RequestSharpImage 重新排队，重新拿到 sharp。
         harness.Bar.RequestSharpImage(card);
+        // 先同步补回存储的缩略图当占位（不空着等后台解码）。
+        var placeholder = Assert.IsAssignableFrom<BitmapSource>(card.Thumbnail);
+        Assert.Equal(320, placeholder.PixelWidth);
+        Assert.False(card.IsSharp);
         Assert.True(card.SharpRequested);
         Assert.True(PumpUntil(() => card.IsSharp), "re-requested sharp decode did not land");
         var again = Assert.IsAssignableFrom<BitmapSource>(card.Thumbnail);
         Assert.Equal(expected, again.PixelWidth);
+    });
+
+    [Fact]
+    public Task A_released_card_whose_original_expired_restores_the_thumbnail_when_it_returns_to_view() => ui.Run(() =>
+    {
+        using var harness = OpenBar(800, 500);
+        var card = ImageCard(harness.Store, harness.Original, 800, 500);
+        harness.Bar.RequestSharpImage(card);
+        Assert.True(PumpUntil(() => card.IsSharp), "sharp decode did not land");
+        card.ReleaseSharp();
+        Assert.Null(card.Thumbnail);
+
+        // 离屏期间后台探针或保留期把原图改了：HasOriginal=false（master 上可写）。
+        card.HasOriginal = false;
+        harness.Bar.RequestSharpImage(card);
+
+        // 不再排队 sharp，但立刻补回存储缩略图，回到视口不是占位色块。
+        Assert.False(card.SharpRequested);
+        var placeholder = Assert.IsAssignableFrom<BitmapSource>(card.Thumbnail);
+        Assert.Equal(320, placeholder.PixelWidth);
+        Assert.False(card.IsSharp);
+    });
+
+    [Fact]
+    public Task Requesting_a_sharp_image_for_a_card_without_a_stored_thumbnail_simply_queues() => ui.Run(() =>
+    {
+        using var harness = OpenBar(800, 500);
+        var card = new BarCard
+        {
+            Id = 1,
+            Kind = EntryKind.Image,
+            Text = "picture",
+            ImageHeight = 120,
+            PixelWidth = 800,
+            PixelHeight = 500,
+            OriginalPath = harness.Original,
+            HasOriginal = true,
+        };
+        harness.Bar.RequestSharpImage(card);
+        Assert.True(PumpUntil(() => card.IsSharp), "sharp decode did not land");
+        Assert.NotNull(card.Thumbnail);
+        // 没有可退回的占位：释放时保留 sharp 位图，不会把卡片清空。
+        card.ReleaseSharp();
+        Assert.True(card.IsSharp);
+        Assert.NotNull(card.Thumbnail);
+    });
+
+    [Fact]
+    public Task Skipping_the_sharp_request_leaves_the_card_untouched() => ui.Run(() =>
+    {
+        using var harness = OpenBar(800, 500);
+        var card = ImageCard(harness.Store, harness.Original, 800, 500);
+        // 原图已不在：不排队、不标记 SharpRequested。
+        card.HasOriginal = false;
+        harness.Bar.RequestSharpImage(card);
+        Assert.False(card.SharpRequested);
+        Assert.Null(card.Thumbnail);
+        // 文本卡永远不排队。
+        var text = new BarCard { Id = 77, Kind = EntryKind.Text, Text = "word" };
+        harness.Bar.RequestSharpImage(text);
+        Assert.False(text.SharpRequested);
     });
 
     [Fact]
