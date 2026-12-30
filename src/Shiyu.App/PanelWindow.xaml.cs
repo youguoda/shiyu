@@ -435,10 +435,12 @@ public partial class PanelWindow : Window
         // 层级，不等词典卡到岸。
         _wordMode = _dictionary is not null
             && (DictionaryWord.IsEnglishWord(text) || DictionaryWord.IsChineseWord(text));
-        CardWord.Text = text.Trim();
+        // 词头只在单词态露面；非单词态的长文本不必为它多分配一份 Trim 副本。
+        CardWord.Text = _wordMode ? text.Trim() : string.Empty;
 
-        OriginalText.Text = text;
-        OriginalText.ToolTip = text;
+        // 原文块只露两行、ToolTip 也只有 320 宽：显示截断，全文仍留在 _original。
+        OriginalText.Text = PanelTextPreview.ForOriginal(text);
+        OriginalText.ToolTip = PanelTextPreview.ForToolTip(text);
         TranslatedText.Clear();
         TranslatedText.Visibility = Visibility.Collapsed;
         SentencePairs.ItemsSource = null;
@@ -1812,4 +1814,10 @@ public partial class PanelWindow : Window
 
     /// <summary>Lets the application close it for real on shutdown.</summary>
     public void CloseForGood() => Close();
+
+    /// <summary>
+    /// 这一轮完整的原文（不是原文块里那截显示预览）：10WH 的回归测试用它确认
+    /// 截断只改显示、<c>_original</c> 仍持有全文。
+    /// </summary>
+    internal string CurrentOriginal => _original;
 }
