@@ -83,8 +83,28 @@ internal sealed partial class OcrModule
 
         try
         {
-            var bytes = await File.ReadAllBytesAsync(path);
-            return new(await RecognizeAndKeepAsync(id, bytes));
+            // 与后台认字共用 ImageText 的独占锁：如果后台正在认同一张图，等它认完；
+            // 拿到锁后先重查库里是否已经写回——有就直接用，不必再认一遍（省 CPU，点击少等一次 OCR）。
+            return await ImageText.ExclusiveAsync(async () =>
+            {
+                if (shell.Store.Get(id) is not { Kind: EntryKind.Image } current)
+                {
+                    return new OcrRead(null, "这张图片已不在历史中");
+                }
+
+                if (current.OcrText is { } cached)
+                {
+                    return new OcrRead(cached);
+                }
+
+                if (current.OriginalPath is not { Length: > 0 } currentPath)
+                {
+                    return new OcrRead(null, "原图已清理，只剩缩略图，无法识别");
+                }
+
+                var bytes = await File.ReadAllBytesAsync(currentPath);
+                return new OcrRead(await RecognizeAndKeepLockedAsync(id, bytes));
+            });
         }
         catch (Exception failure) when (failure is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -149,10 +169,29 @@ internal sealed partial class OcrModule
     /// <summary>
     /// 认一张、记下。认不了（图坏了）也记成空串：坏图不该每次启动都再认一遍。命中排除名单内容规则的字不留。
     /// </summary>
-    private async Task<string?> RecognizeAndKeepAsync(long id, byte[] png)
+    private async Task<string?> RecognizeAndKeepAsync(long id, byte[] png) =>
+        await ImageText.ExclusiveAsync(async () =>
+        {
+            // 等锁的这段时间里，用户可能已经点过「复制图中文字」并认完写回；也有可能是同一张图
+            // 的重复项。已经认过就不再花一次 OCR。
+            if (_shell!.Store.Get(id) is not { Kind: EntryKind.Image } entry)
+            {
+                return null;
+            }
+
+            if (entry.OcrText is { } known)
+            {
+                return known;
+            }
+
+            return await RecognizeAndKeepLockedAsync(id, png);
+        });
+
+    /// <summary>已持有 <see cref="ImageText.ExclusiveAsync"/> 的锁时调用：识别、排除名单、写回库。</summary>
+    private async Task<string?> RecognizeAndKeepLockedAsync(long id, byte[] png)
     {
         var shell = _shell!;
-        var text = await ImageText.RecognizeAsync(png) ?? string.Empty;
+        var text = await ImageText.RecognizeLockedAsync(png) ?? string.Empty;
         if (text.Length > 0 && shell.Exclusions.Excludes(new ClipboardSnapshot(text, null, false)))
         {
             text = string.Empty;
