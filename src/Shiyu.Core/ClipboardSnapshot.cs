@@ -10,6 +10,31 @@ public interface IClipboardImage
     /// thread only ever takes the raw bytes.
     /// </summary>
     Task<RenderedImage> RenderAsync(CancellationToken cancellation = default);
+
+    /// <summary>
+    /// Decodes and fingerprints the image without building its stored forms,
+    /// so the pipeline can recognise a repeated publication before paying for
+    /// an encode. The default wraps <see cref="RenderAsync"/>: implementations
+    /// that cannot split the two steps keep the single-step contract.
+    /// Called on the pipeline's background task chain; implementations may do
+    /// the work on the calling thread and return a completed task.
+    /// </summary>
+    async Task<IPreparedImage> PrepareAsync(CancellationToken cancellation = default)
+        => await RenderAsync(cancellation).ConfigureAwait(false);
+}
+
+/// <summary>
+/// A decoded, fingerprinted image whose stored forms are built only when
+/// asked. A duplicate publication is dropped after <see cref="Fingerprint"/>
+/// and never reaches <see cref="EncodeAsync"/>.
+/// <see cref="EncodeAsync"/> is awaited right after <see cref="IClipboardImage.PrepareAsync"/>
+/// on the same background chain, so an implementation may keep its decoded
+/// bitmap on the preparing thread and build the forms synchronously.
+/// </summary>
+public interface IPreparedImage
+{
+    long Fingerprint { get; }
+    Task<RenderedImage> EncodeAsync(CancellationToken cancellation = default);
 }
 
 /// <param name="FullPng">The original, destined for disk and for retention.</param>
@@ -26,7 +51,11 @@ public sealed record RenderedImage(
     byte[] ThumbnailPng,
     int Width,
     int Height,
-    long Fingerprint = 0);
+    long Fingerprint = 0) : IPreparedImage
+{
+    /// <summary>Already encoded: the prepared form of a rendered image is itself.</summary>
+    public Task<RenderedImage> EncodeAsync(CancellationToken cancellation = default) => Task.FromResult(this);
+}
 
 /// <summary>
 /// What the operating system reported when the clipboard changed.

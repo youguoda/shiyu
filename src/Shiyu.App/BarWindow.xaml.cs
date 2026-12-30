@@ -1004,6 +1004,7 @@ internal partial class BarWindow : Window
         // and probe still in flight; their generation ends here.
         _cardBackfills.Invalidate();
         _pendingBackfills.Clear();
+        _preview?.ReleaseOriginals();
 
         _browser.Release();
         _pinned.Clear();

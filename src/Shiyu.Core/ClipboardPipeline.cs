@@ -195,12 +195,17 @@ public sealed partial class ClipboardPipeline : IDisposable
     {
         try
         {
-            var rendered = await image.RenderAsync();
+            // Decode and fingerprint first: a repeated publication (the same
+            // copy announced in several clipboard formats in turn) is dropped
+            // here, before its stored forms are encoded.
+            var prepared = await image.PrepareAsync();
 
-            if (followsImage && rendered.Fingerprint != 0 && _lastImageFingerprint == rendered.Fingerprint)
+            if (followsImage && prepared.Fingerprint != 0 && _lastImageFingerprint == prepared.Fingerprint)
             {
                 return;
             }
+
+            var rendered = await prepared.EncodeAsync();
 
             var path = _images!.Save(rendered.FullPng, at);
 
