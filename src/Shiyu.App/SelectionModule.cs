@@ -25,6 +25,34 @@ internal sealed partial class SelectionModule
     private BadgeWindow? _badge;
 
     /// <summary>
+    /// 划词热键是否正有一回取词在后台跑（UI 线程上读写）：取词挪出 UI 线程之后，
+    /// 等待答案的这一两百毫秒到一秒多里 UI 会继续处理消息——期间再按热键或拖选都
+    /// 不该再借一次剪贴板（两次取词并发会互相借走剪贴板）。第二回直接忽略。
+    /// </summary>
+    private volatile bool _capturing;
+
+    /// <summary>
+    /// 热键取词的依赖（测试接缝）：生产环境由 <see cref="AppShell"/> 现取；组件测试
+    /// 注入假的取词平台与托盘/面板回调，不必构造整台 <see cref="AppShell"/>。
+    /// </summary>
+    internal sealed record SelectionHotkeyDependencies(
+        SelectionCapture Capture,
+        Func<ExclusionPolicy> Exclusions,
+        Func<string?> SourceApp,
+        Func<bool> Elevated,
+        Action<string, string> Notify,
+        Action<string, Action?, string?>? ShowPanel,
+        Action? WarmUp = null);
+
+    private readonly SelectionHotkeyDependencies? _hotkey;
+
+    public SelectionModule()
+    {
+    }
+
+    internal SelectionModule(SelectionHotkeyDependencies hotkey) => _hotkey = hotkey;
+
+    /// <summary>
     /// 划词"借出—还原"的账本（O-27 下沉候选 2）：取词借走用户剪贴板后，
     /// 还原被推迟到面板显示或徽标淡出（票 37）。何时还、还哪笔，由这台
     /// Core 状态机裁定并恰好结算一次；本模块只把它的裁决交给
@@ -116,6 +144,13 @@ internal sealed partial class SelectionModule
             return;
         }
 
+        // 热键取词正在后台借剪贴板时这一回不借：两次取词并发会让后一笔借走
+        // 前一笔的选中文字。取词挪出 UI 线程后 UI 会继续处理拖选消息，这扇门要关。
+        if (_capturing)
+        {
+            return;
+        }
+
         // 总开关传实时值：装钩与事件抵达之间设置若被关掉，这里也拦得住。
         // 「翻译徽标」与拖选开关两层都算（DragSelectBadge），关掉哪一层都拦。
         // 截图工具的框选蒙版（全屏置顶）里拖出的框不是选字，不发 Ctrl+C（用户日志 2026-10-14）。
@@ -178,53 +213,126 @@ internal sealed partial class SelectionModule
     }
 
     /// <summary>Captures what is selected in the foreground application and translates it.</summary>
-    public void TranslateSelection()
+    public async void TranslateSelection()
     {
-        var shell = _shell!;
-        var capture = shell.Capture;
-        if (capture is null || shell.Tray is null)
+        var hotkey = _hotkey ?? HotkeyFromShell();
+        if (hotkey is not null)
+        {
+            await RunHotkeyCapture(hotkey);
+        }
+    }
+
+    private SelectionHotkeyDependencies? HotkeyFromShell()
+    {
+        var shell = _shell;
+        if (shell?.Capture is not { } capture || shell.Tray is not { } tray)
+        {
+            return null;
+        }
+
+        return new SelectionHotkeyDependencies(
+            capture,
+            () => shell.Exclusions,
+            () => ForegroundApplication.Current().Name,
+            static () => ForegroundWindow.Current().RunsElevated,
+            tray.ShowNotification,
+            shell.ShowPanel,
+            WarmFreeEngine);
+    }
+
+    /// <summary>
+    /// 热键取词的执行体：闸口与提示留在 UI 线程，取词（含内部四处等待与还原重试）
+    /// 整段挪到线程池；await 回到 UI 线程后再弹面板/托盘提示（WPF SynchronizationContext）。
+    /// 一次只跑一回：取词在后台期间再按热键直接忽略（见 <see cref="_capturing"/>）。
+    /// </summary>
+    private async Task RunHotkeyCapture(SelectionHotkeyDependencies hotkey)
+    {
+        if (_capturing)
         {
             return;
         }
 
-        // 热键按下的这一刻就开始预热：取词（模拟 Ctrl+C、等剪贴板、还原）要几百毫秒，
-        // 够把免费引擎的会话取好。
-        WarmFreeEngine();
+        _capturing = true;
+        try
+        {
+            // 热键按下的这一刻就开始预热：取词（模拟 Ctrl+C、等剪贴板、还原）要几百毫秒，
+            // 够把免费引擎的会话取好。仍在原位，早于闸口。
+            hotkey.WarmUp?.Invoke();
 
-        TranslateSelectionFrom(capture, ForegroundApplication.Current().Name,
-            static () => ForegroundWindow.Current().RunsElevated, shell.ShowPanel);
+            // 显式请求也要过闸口（O-17）：热键可以在任何前台应用按下，包括排除名单里的；
+            // 管理员窗口的判定也按按热键这一刻的前台来（两者都在 UI 线程、取词之前）。
+            var sourceApp = hotkey.SourceApp();
+            if (!Admit(hotkey.Exclusions(), sourceApp, hotkey.Elevated, hotkey.Notify))
+            {
+                return;
+            }
+
+            CaptureResult result;
+            try
+            {
+                result = await Task.Run(hotkey.Capture.Capture);
+            }
+            catch (Exception failure)
+            {
+                // async void 入口逃出去的异常是进程级崩溃（O-05）：取词意外只记日志、说一声，不带走进程。
+                Log.Event(LogEvent.TranslationFailed, failure, ("selection", 1));
+                hotkey.Notify("拾语", "取词时出了点问题，已记录到日志。");
+                return;
+            }
+
+            // await 之后回到 UI 线程：面板与托盘提示只在 UI 线程上开。
+            Present(result, sourceApp, hotkey.Notify, hotkey.ShowPanel);
+        }
+        catch (Exception failure)
+        {
+            // 闸口、提示或面板回调的意外同样不能从 async void 逃出去（O-05）。
+            Log.Event(LogEvent.TranslationFailed, failure, ("selection", 2));
+        }
+        finally
+        {
+            _capturing = false;
+        }
     }
 
-    private void TranslateSelectionFrom(SelectionCapture capture, string? sourceApp,
-        Func<bool> elevated, Action<string, Action?, string?>? showPanel)
+    /// <summary>
+    /// 显式取词（热键）的闸口：排除名单里的前台不取，只提醒一次；前台以管理员身份
+    /// 运行（v3 票 30 / 评审 F-03）发去的 Ctrl+C 会被 Windows 静默吞掉，直说该怎么办。
+    /// 返回 false 表示不该取词，该说的话已经说了。
+    /// </summary>
+    private bool Admit(ExclusionPolicy exclusions, string? sourceApp, Func<bool> elevated, Action<string, string> notify)
     {
-        var shell = _shell!;
-        var tray = shell.Tray!;
         // 显式请求也要过闸口（O-17）：热键可以在任何前台应用按下，包括
         // 排除名单里的。说一声但只说一次——用户多半是忘了规则，每次取词
         // 都弹就成了骚扰。
-        if (CaptureGate.BlocksForeground(shell.Exclusions, sourceApp))
+        if (CaptureGate.BlocksForeground(exclusions, sourceApp))
         {
             if (!_captureExcludedNotified)
             {
                 _captureExcludedNotified = true;
-                tray.ShowNotification("拾语", "前台应用在排除名单里，已跳过取词。");
+                notify("拾语", "前台应用在排除名单里，已跳过取词。");
             }
 
-            return;
+            return false;
         }
 
         // 前台以管理员身份运行（v3 票 30 / 评审 F-03）：发去的 Ctrl+C 会被 Windows 静默吞掉。原来要等满
         // 超时、再报一句"三种原因之一"；现在先认出来，直说该怎么办。
         if (elevated())
         {
-            tray.ShowNotification(
-                "拾语", "前台程序以管理员身份运行，拾语取不到它选中的文字。可以先复制，再按翻译剪贴板的快捷键。");
-            return;
+            notify("拾语", "前台程序以管理员身份运行，拾语取不到它选中的文字。可以先复制，再按翻译剪贴板的快捷键。");
+            return false;
         }
 
-        var result = capture.Capture();
+        return true;
+    }
 
+    /// <summary>
+    /// 取词结果的去向（UI 线程上调用）：还原失败是唯一值得打断用户的失败；取到就开面板，
+    /// 没取到按结局说一句。
+    /// </summary>
+    private static void Present(CaptureResult result, string? sourceApp,
+        Action<string, string> notify, Action<string, Action?, string?>? showPanel)
+    {
         if (RestoreFailure(result.Restore) is { } failure)
         {
             // The one failure worth interrupting the user for: their own
@@ -232,7 +340,7 @@ internal sealed partial class SelectionModule
             // the wrong thing somewhere that matters. The translation they
             // asked for still opens — losing it too would help nobody.
             Log.Event(LogEvent.ClipboardRestoreFailed, ("hotkey", true), ("busy", result.Restore == CaptureRestore.Busy));
-            tray.ShowNotification("拾语", failure);
+            notify("拾语", failure);
             if (result.Succeeded)
             {
                 showPanel?.Invoke(result.Text!, null, sourceApp);
@@ -253,17 +361,33 @@ internal sealed partial class SelectionModule
                 // user would never guess: a window running as administrator
                 // silently discards synthesised keystrokes from a program that
                 // is not, so capture simply never gets an answer.
-                tray.ShowNotification(
-                    "拾语",
+                notify("拾语",
                     "没有取到文字。可能是没有选中内容、该程序响应太慢，"
                     + "或它以管理员身份运行——那种窗口会丢弃拾语发出的按键。"
                     + "可以复制后按翻译剪贴板的快捷键。");
                 break;
 
             case CaptureOutcome.ClipboardUnavailable:
-                tray.ShowNotification("拾语", "剪贴板正被其他程序占用，稍后再试。");
+                notify("拾语", "剪贴板正被其他程序占用，稍后再试。");
                 break;
         }
+    }
+
+    /// <summary>
+    /// 同步的取词入口（探针 <c>capture-panel</c> 的测试接缝）：保持同步调用与同步
+    /// 回调，探针才能在调用返回后立刻断言面板与还原；生产热键走 <see cref="TranslateSelection"/>。
+    /// </summary>
+    private void TranslateSelectionFrom(SelectionCapture capture, string? sourceApp,
+        Func<bool> elevated, Action<string, Action?, string?>? showPanel)
+    {
+        var shell = _shell!;
+        var tray = shell.Tray!;
+        if (!Admit(shell.Exclusions, sourceApp, elevated, tray.ShowNotification))
+        {
+            return;
+        }
+
+        Present(capture.Capture(), sourceApp, tray.ShowNotification, showPanel);
     }
 
     /// <summary>
