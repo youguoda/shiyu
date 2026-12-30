@@ -151,11 +151,25 @@ internal sealed class LibraryList : ListBox
         // 高度跟着新数据走，模板不用分支。
         if (element is ListBoxItem row)
         {
-            row.Height = item is EntryItem { Kind: EntryKind.Image } image && image.Thumbnail is not null
+            row.Height = item is EntryItem { Kind: EntryKind.Image } image && image.HasThumbnail
                 ? DesignTokens.ListRowHeightImage
                 : DesignTokens.ListRowHeight;
             RowProps.SetShowCheck(row, MultiCheckMode);
         }
+    }
+
+    /// <summary>
+    /// 容器滚出视口被回收时放掉该行解码好的缩略图位图（压缩 PNG 字节仍留在行上，
+    /// 滚回来重新绑定时再解）。内存只跟当前已实现的行走，不随滚动过的历史累积。
+    /// </summary>
+    protected override void ClearContainerForItemOverride(DependencyObject element, object item)
+    {
+        if (item is EntryItem row)
+        {
+            row.ReleaseThumbnail();
+        }
+
+        base.ClearContainerForItemOverride(element, item);
     }
 }
 

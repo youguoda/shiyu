@@ -89,7 +89,7 @@ public partial class LibraryWindow
 
         if (entry?.Expression is { } pair) BuildExpressionDetail(entry, pair);
 
-        if (item.Thumbnail is not null)
+        if (item.HasThumbnail)
         {
             var image = new Image
             {
@@ -581,7 +581,7 @@ public partial class LibraryWindow
 
         PreviewBody.Children.Clear();
 
-        if (item.Thumbnail is not null && _store.Get(item.Id) is { } entry)
+        if (item.HasThumbnail && _store.Get(item.Id) is { } entry)
         {
             var image = new Image
             {
