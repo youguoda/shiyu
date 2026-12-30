@@ -114,4 +114,20 @@ public sealed class HistoryBrowser(EntryStore store, int pageSize = 100)
     /// list does not send the user back to the top.
     /// </summary>
     public void Forget(long id) => _loaded.RemoveAll(entry => entry.Id == id);
+
+    /// <summary>
+    /// Forgets a whole selection in one pass. Calling <see cref="Forget"/> per row
+    /// walks the loaded list once per deleted entry — deleting 20k of 100k loaded
+    /// rows was 28s; a set and one <c>RemoveAll</c> is linear (10WH).
+    /// </summary>
+    public void ForgetMany(IReadOnlyCollection<long> ids)
+    {
+        if (ids.Count == 0)
+        {
+            return;
+        }
+
+        var doomed = ids as ISet<long> ?? new HashSet<long>(ids);
+        _loaded.RemoveAll(entry => doomed.Contains(entry.Id));
+    }
 }

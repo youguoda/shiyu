@@ -409,6 +409,46 @@ public sealed partial class EntryStore
     }
 
     /// <summary>
+    /// 一次删掉选中的多条翻译记录（10WH）：单条 SQL、一个事务、最多一次
+    /// <see cref="TranslationLogChanged"/>。与 <see cref="DeleteTranslationRecord"/> 同口径——
+    /// 只按 id 删，生词本里的行（<c>vocabulary</c> 非空）同样可被选中删除，不在这里另加条件。
+    /// 返回真正删掉的 id（按传入顺序），供撤销快照与界面对账：不存在的 id 不在里面。
+    /// </summary>
+    public IReadOnlyList<long> DeleteTranslationLogMany(IReadOnlyCollection<long> ids)
+    {
+        if (ids.Count == 0)
+        {
+            return [];
+        }
+
+        var deleted = new HashSet<long>();
+        lock (_gate)
+        {
+            using var command = _connection.CreateCommand();
+            command.CommandText = """
+                DELETE FROM translation_log
+                WHERE id IN (SELECT value FROM json_each($ids))
+                RETURNING id;
+                """;
+            command.Parameters.AddWithValue("$ids", System.Text.Json.JsonSerializer.Serialize(ids));
+
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                deleted.Add(reader.GetInt64(0));
+            }
+        }
+
+        if (deleted.Count == 0)
+        {
+            return [];
+        }
+
+        TranslationLogChanged?.Invoke();
+        return [.. ids.Where(deleted.Contains)];
+    }
+
+    /// <summary>
     /// 撤销删除：把刚删掉的记录原样放回（同 id、同时间，列表里回到原来的位置）。id 由
     /// AUTOINCREMENT 发，删掉的号不会再发给别人，放回原号不会撞车；已经在库里的跳过。
     /// </summary>
