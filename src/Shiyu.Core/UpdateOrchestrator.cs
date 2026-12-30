@@ -61,15 +61,45 @@ public sealed class UpdateOrchestrator(
         return await _http.SendAsync(request, completion, cancel);
     }
 
-    /// <summary>检查只取一个 KB 级清单：一条路十几秒没回应就换下一条，别让窗口转一分多钟。</summary>
-    private static readonly TimeSpan CheckBudget = TimeSpan.FromSeconds(15);
+    /// <summary>
+    /// 检查只取一个 KB 级清单：先问 API（首选）；API 迟迟不答或失败时提前启用直连
+    /// 清单，直连也迟迟不答或失败时再并行启用镜像候选——全程共用一个总预算，先到
+    /// 先得、赢家之外的请求立即取消。正常网络只发 1 个请求，API 挂时 2 个，只有
+    /// API 与直连都不行才 fan-out 到 3 个镜像；最坏也只等这一个预算，别让窗口转
+    /// 一分多钟。
+    /// </summary>
+    internal static readonly TimeSpan DefaultCheckBudget = TimeSpan.FromSeconds(15);
+
+    /// <summary>API 发出后多久还没结果就提前启用直连清单（不必等满总预算）。</summary>
+    internal static readonly TimeSpan DefaultApiHedge = TimeSpan.FromMilliseconds(400);
+
+    /// <summary>直连清单发出后多久还没结果就并行启用 3 个镜像候选。</summary>
+    internal static readonly TimeSpan DefaultDirectHedge = TimeSpan.FromMilliseconds(400);
+
+    /// <summary>检查的总预算；测试注入毫秒级，生产沿用默认 15 秒。</summary>
+    internal TimeSpan CheckBudget { get; init; } = DefaultCheckBudget;
+
+    /// <summary>API 未答复时的提前量；测试注入毫秒级，生产沿用默认 400 毫秒。</summary>
+    internal TimeSpan ApiHedge { get; init; } = DefaultApiHedge;
+
+    /// <summary>直连清单未答复时的提前量；测试注入毫秒级，生产沿用默认 400 毫秒。</summary>
+    internal TimeSpan DirectHedge { get; init; } = DefaultDirectHedge;
+
+    private readonly record struct ManifestAttempt(
+        ReleaseManifest? Release, int Status, DateTimeOffset? LimitedUntil);
 
     /// <summary>
-    /// 最新发布：先问 API，问不到（限流、坏了、断网）再取发布附带的 latest.json——直连打头、
-    /// 镜像垫后。清单不签名也无妨：信任只认安装包字节的验签，清单错了顶多装不上。
+    /// 最新发布：按候选顺序错峰竞速——0 = API（首选），1 = 直连 latest.json，2.. = 3 个
+    /// 镜像 latest.json。API 单独一波，直连清单一波，镜像并行一波；每一波全部失败立即
+    /// 进入下一波，未失败但过了 hedge 提前量也提前进入下一波。第一个有效清单胜出并
+    /// 取消其余请求；全部失败时 API 状态与限流回执照实记，清单状态取候选顺序里最后
+    /// 一个「有回应」的状态（挂起路超时的 0 不覆盖 404/503 等明确状态）。清单不签名
+    /// 也无妨：信任只认安装包字节的验签，清单错了顶多装不上。
     /// </summary>
     public async Task<UpdateCheck> CheckAsync(CancellationToken cancel = default)
     {
+        cancel.ThrowIfCancellationRequested();
+
         var apiUrl = _channel.LatestUrl;
         IReadOnlyList<string> manifestUrls = CandidateUrls(_channel.LatestManifestUrl);
 #if DEBUG
@@ -86,52 +116,235 @@ public sealed class UpdateOrchestrator(
         }
 #endif
 
-        var (release, apiStatus, limitedUntil) = await FetchManifestAsync(apiUrl, cancel);
-        if (release is not null)
+        var urls = new string[1 + manifestUrls.Count];
+        urls[0] = apiUrl;
+        for (var i = 0; i < manifestUrls.Count; ++i)
         {
-            return new UpdateCheck(release, apiStatus, 0, null);
+            urls[i + 1] = manifestUrls[i];
         }
 
-        var manifestStatus = 0;
-        foreach (var url in manifestUrls)
-        {
-            (release, manifestStatus, _) = await FetchManifestAsync(url, cancel);
-            if (release is not null)
-            {
-                return new UpdateCheck(release, apiStatus, manifestStatus, null);
-            }
-        }
+        // 固定三波：API（1 路）→ 直连清单（1 路）→ 镜像清单（3 路并行）。每波最多 3 路
+        // 并发（有界），只发这一轮、不重试不轮询；全部请求共用同一个总预算。
+        (int First, int Count, TimeSpan Hedge)[] waves =
+        [
+            (0, 1, ApiHedge),
+            (1, 1, DirectHedge),
+            (2, urls.Length - 2, TimeSpan.Zero),
+        ];
 
-        return new UpdateCheck(null, apiStatus, manifestStatus, limitedUntil);
-    }
-
-    private async Task<(ReleaseManifest? Release, int Status, DateTimeOffset? LimitedUntil)> FetchManifestAsync(
-        string url, CancellationToken cancel)
-    {
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         budget.CancelAfter(CheckBudget);
+        var token = budget.Token;
+
+        // 兜底死线：即使某个自定义 handler 不理会取消令牌，总预算一到也必须收场。
+        var expiry = Task.Delay(Timeout.InfiniteTimeSpan, token);
+        var slots = new Task<ManifestAttempt>?[urls.Length];
+        var outcomes = new ManifestAttempt?[urls.Length];
+        var running = new List<Task>();
+        var all = new List<Task> { expiry };
+        var wave = -1;
+        Task? hedge = null;
+        CancellationTokenSource? hedgeTimer = null;
+        var waveRemaining = 0;
+
+        void StartWave(int next)
+        {
+            hedgeTimer?.Cancel();
+            hedgeTimer?.Dispose();
+            hedgeTimer = null;
+            wave = next;
+            var (first, count, delay) = waves[wave];
+            for (var i = first; i < first + count; ++i)
+            {
+                slots[i] = FetchManifestAsync(urls[i], token);
+                running.Add(slots[i]!);
+                all.Add(slots[i]!);
+            }
+
+            waveRemaining = count;
+            if (delay > TimeSpan.Zero)
+            {
+                hedgeTimer = CancellationTokenSource.CreateLinkedTokenSource(token);
+                hedge = Task.Delay(delay, hedgeTimer.Token);
+            }
+            else
+            {
+                hedge = null;
+            }
+
+            if (hedge is not null)
+            {
+                all.Add(hedge);
+            }
+        }
 
         try
         {
-            using var response = await GetAsync(url, HttpCompletionOption.ResponseContentRead, budget.Token);
+            StartWave(0);
+            while (running.Count > 0)
+            {
+                var waits = new List<Task>(running.Count + 2);
+                waits.AddRange(running);
+                if (hedge is not null)
+                {
+                    waits.Add(hedge);
+                }
+
+                waits.Add(expiry);
+                var finished = await Task.WhenAny(waits);
+                if (ReferenceEquals(finished, expiry))
+                {
+                    break;
+                }
+
+                if (ReferenceEquals(finished, hedge))
+                {
+                    hedge = null;
+                    hedgeTimer?.Dispose();
+                    hedgeTimer = null;
+                    if (token.IsCancellationRequested)
+                    {
+                        break;
+                    }
+
+                    if (wave + 1 < waves.Length)
+                    {
+                        StartWave(wave + 1);
+                    }
+
+                    continue;
+                }
+
+                var slot = Array.FindIndex(slots, candidate => ReferenceEquals(candidate, finished));
+                running.Remove(finished);
+                var attempt = await (Task<ManifestAttempt>)finished;
+                cancel.ThrowIfCancellationRequested();
+                outcomes[slot] = attempt;
+
+                if (attempt.Release is not { } release)
+                {
+                    // 当前波次的候选全部失败：立即进入下一波，不用等 hedge 到点。
+                    if (slot >= waves[wave].First && slot < waves[wave].First + waves[wave].Count)
+                    {
+                        waveRemaining--;
+                        if (waveRemaining == 0 && wave + 1 < waves.Length)
+                        {
+                            hedge = null;
+                            StartWave(wave + 1);
+                        }
+                    }
+
+                    continue;
+                }
+
+                // 有效结果胜出：API 永远优先（与旧串行先问 API 一致）；清单胜出时
+                // 若 API 已带着有效发布跑完，也以 API 为准（不让调度随机性改变结果
+                // 来源）。API 若已跑完但没有发布（如 403 限流），照实记它的状态；
+                // 还在路上则记 0（没有回应）。
+                if (slot == 0)
+                {
+                    return new UpdateCheck(release, attempt.Status, 0, null);
+                }
+
+                if (outcomes[0] is { } apiDone && apiDone.Release is { } apiRelease)
+                {
+                    return new UpdateCheck(apiRelease, apiDone.Status, 0, null);
+                }
+
+                // API 若与赢家同一瞬跑完（WhenAny 先挑了清单），把它的结果也收进来：
+                // 带有效发布则仍以 API 为准；只有状态（如 403）则照实记，不丢成 0。
+                var apiAnswer = outcomes[0]
+                    ?? (slots[0] is { IsCompletedSuccessfully: true } apiFinished ? apiFinished.Result : null);
+                if (apiAnswer is { Release: { } apiReleaseAtTheSameTime })
+                {
+                    return new UpdateCheck(apiReleaseAtTheSameTime, apiAnswer.Value.Status, 0, null);
+                }
+
+                return new UpdateCheck(release, apiAnswer?.Status ?? 0, attempt.Status, null);
+            }
+
+            // 总预算到点（或所有候选都失败）：先收下与死线同时完成的候选；没跑完的
+            // 按「没有回应」（状态 0）处理——与旧实现里那一路超时的结果一致。
+            cancel.ThrowIfCancellationRequested();
+            for (var i = 0; i < slots.Length; ++i)
+            {
+                if (outcomes[i] is null && slots[i] is { IsCompletedSuccessfully: true } done)
+                {
+                    outcomes[i] = done.Result;
+                }
+            }
+
+            if (outcomes[0] is { } apiAtDeadline && apiAtDeadline.Release is { } apiReleaseAtDeadline)
+            {
+                return new UpdateCheck(apiReleaseAtDeadline, apiAtDeadline.Status, 0, null);
+            }
+
+            var winner = Array.FindIndex(outcomes, outcome => outcome is { } done && done.Release is not null);
+            if (winner > 0)
+            {
+                var winning = outcomes[winner]!.Value;
+                return new UpdateCheck(winning.Release, outcomes[0]?.Status ?? 0, winning.Status, null);
+            }
+        }
+        finally
+        {
+            // 赢家返回或异常退出都要取消其余候选，并确认它们的异常被观察过。
+            budget.Cancel();
+            hedgeTimer?.Dispose();
+            foreach (var task in all)
+            {
+                ObserveFault(task);
+            }
+        }
+
+        cancel.ThrowIfCancellationRequested();
+
+        // 全失败：API 状态与限流回执照实记；清单状态取候选顺序里最后一个「有回应」
+        // （非 0）的状态——挂起路超时的 0 不得覆盖已经拿到的 404/503 等明确状态。
+        var manifestStatus = 0;
+        for (var i = 1; i < outcomes.Length; ++i)
+        {
+            if (outcomes[i] is { Status: not 0 } answered)
+            {
+                manifestStatus = answered.Status;
+            }
+        }
+
+        return new UpdateCheck(null, outcomes[0]?.Status ?? 0, manifestStatus, outcomes[0]?.LimitedUntil);
+    }
+
+    private async Task<ManifestAttempt> FetchManifestAsync(string url, CancellationToken token)
+    {
+        try
+        {
+            using var response = await GetAsync(url, HttpCompletionOption.ResponseContentRead, token);
             var status = (int)response.StatusCode;
             if (!response.IsSuccessStatusCode)
             {
-                return (null, status, RateLimitReset(response));
+                return new ManifestAttempt(null, status, RateLimitReset(response));
             }
 
-            return (ReleaseManifest.Parse(await response.Content.ReadAsStringAsync(budget.Token)), status, null);
-        }
-        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
-        {
-            throw;
+            return new ManifestAttempt(
+                ReleaseManifest.Parse(await response.Content.ReadAsStringAsync(token)), status, null);
         }
         catch (Exception failure) when (failure is HttpRequestException or OperationCanceledException)
         {
-            // expected: 断网、被墙、单路超时——记成「没有回应」，换下一条路；结局由调用方写日志。
-            return (null, 0, null);
+            // expected: 断网、被墙、总预算到期或调用方取消——这一路记成「没有回应」；
+            // 调用方取消由 CheckAsync 在汇总时统一抛出，结局由调用方写日志。
+            return new ManifestAttempt(null, 0, null);
         }
     }
+
+    /// <summary>
+    /// 竞速赢家返回后其余请求被取消、不再 await：给它们挂一个只观察异常的续体，
+    /// 免得某个忽略取消令牌的处理器抛出意外异常时漂成 UnobservedTask（O-05）。
+    /// </summary>
+    private static void ObserveFault(Task task)
+        => _ = task.ContinueWith(
+            static finished => _ = finished.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
 
     /// <summary>GitHub 的限流回执：403/429 且剩余额度为 0，X-RateLimit-Reset 是解除时刻（Unix 秒）。</summary>
     private static DateTimeOffset? RateLimitReset(HttpResponseMessage response)
