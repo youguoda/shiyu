@@ -216,6 +216,181 @@ public class RetentionTests
         Assert.Equal(0, result.Total);
     }
 
+    // ── Batched clearing: one write per page instead of one fsynced commit per row ──
+
+    [Fact]
+    public void A_whole_batch_of_originals_is_cleared_and_counted()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+
+        // Exactly one full page (BatchSize = 200): the batch path is exercised
+        // on its own, without the second-page cursor.
+        var entries = new List<Entry>();
+        for (var i = 0; i < 200; i++)
+        {
+            entries.Add(SaveImage(store, archive, Noon.AddDays(-40).AddSeconds(i)));
+        }
+
+        var result = new RetentionService(store, archive, new TestClock(Noon))
+            .Sweep(TimeSpan.FromDays(30));
+
+        Assert.Equal(200, result.Removed);
+        Assert.Equal(0, result.Reclaimed);
+        Assert.Empty(Directory.GetFiles(folder.Path_));
+        Assert.All(entries, entry => Assert.Null(store.Get(entry.Id)!.OriginalPath));
+        Assert.Empty(store.ImagesWithOriginals());
+    }
+
+    [Fact]
+    public void A_page_mixing_deletable_missing_and_locked_originals_clears_only_what_is_gone()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+        var at = Noon.AddDays(-40);
+        var service = new RetentionService(store, archive, new TestClock(Noon));
+
+        var deletable = new List<Entry>();
+        for (var i = 0; i < 3; i++)
+        {
+            deletable.Add(SaveImage(store, archive, at.AddSeconds(i)));
+        }
+
+        var missing = new List<Entry>();
+        for (var i = 0; i < 2; i++)
+        {
+            var entry = SaveImage(store, archive, at.AddSeconds(10 + i));
+            File.Delete(entry.OriginalPath!);
+            missing.Add(entry);
+        }
+
+        var locked = SaveImage(store, archive, at.AddSeconds(20));
+
+        using (new FileStream(locked.OriginalPath!, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            var result = service.Sweep(TimeSpan.FromDays(30));
+
+            // All three outcomes in one page: files actually deleted, files
+            // already gone, and a file still held open. Only the first two
+            // stop claiming to have an original; the locked one keeps its
+            // path and is retried later.
+            Assert.Equal(3, result.Removed);
+            Assert.Equal(2, result.Reclaimed);
+            foreach (var entry in deletable.Concat(missing))
+            {
+                Assert.Null(store.Get(entry.Id)!.OriginalPath);
+            }
+
+            Assert.Equal(locked.OriginalPath, store.Get(locked.Id)!.OriginalPath);
+            Assert.True(File.Exists(locked.OriginalPath!));
+        }
+
+        Assert.Single(store.ImagesWithOriginals());
+        Assert.Equal(1, service.Sweep(TimeSpan.FromDays(30)).Removed);
+        Assert.Null(store.Get(locked.Id)!.OriginalPath);
+        Assert.Empty(store.ImagesWithOriginals());
+    }
+
+    [Fact]
+    public void A_sweep_reports_Changed_once_per_batch_rather_than_once_per_original()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+        var at = Noon.AddDays(-40);
+
+        // 450 missing originals = three pages (200 + 200 + 50). Before batching
+        // this raised Changed 450 times; each page now lands as one write.
+        for (var i = 0; i < 450; i++)
+        {
+            store.AppendImage("missing", [9], Path.Combine(folder.Path_, $"gone-{i}.png"), "test", at.AddSeconds(i));
+        }
+
+        var changed = 0;
+        store.Changed += () => changed++;
+
+        var result = new RetentionService(store, archive, new TestClock(Noon))
+            .Sweep(TimeSpan.FromDays(30));
+
+        Assert.Equal(450, result.Reclaimed);
+        Assert.Equal(3, changed);
+        Assert.Empty(store.ImagesWithOriginals());
+    }
+
+    [Fact]
+    public void ClearOriginals_clears_the_given_ids_in_one_report_and_ignores_empty_or_unknown_ids()
+    {
+        using var database = new TempDatabase();
+        using var store = EntryStore.Open(database.FilePath);
+        var at = Noon.AddDays(-40);
+        var first = store.AppendImage("a", [9], @"C:\imgs\a.png", "test", at);
+        var second = store.AppendImage("b", [9], @"C:\imgs\b.png", "test", at.AddSeconds(1));
+        var untouched = store.AppendImage("c", [9], @"C:\imgs\c.png", "test", at.AddSeconds(2));
+
+        var changed = 0;
+        store.Changed += () => changed++;
+
+        // Nothing to clear is not a write.
+        store.ClearOriginals([]);
+        Assert.Equal(0, changed);
+        Assert.Equal(3, store.ImagesWithOriginals().Count);
+
+        // Two real ids and one that does not exist: the real rows are cleared,
+        // the stranger is silently ignored, and all of it is one report.
+        store.ClearOriginals([first.Id, second.Id, 999_999]);
+
+        Assert.Equal(1, changed);
+        Assert.Null(store.Get(first.Id)!.OriginalPath);
+        Assert.Null(store.Get(second.Id)!.OriginalPath);
+        Assert.Equal(@"C:\imgs\c.png", store.Get(untouched.Id)!.OriginalPath);
+        Assert.Single(store.ImagesWithOriginals());
+    }
+
+    [Fact]
+    public void An_interruption_between_batches_is_tidied_by_the_next_sweep()
+    {
+        using var database = new TempDatabase();
+        using var folder = new TempFolder();
+        using var store = EntryStore.Open(database.FilePath);
+        var archive = new ImageArchive(folder.Path_);
+
+        for (var i = 0; i < 250; i++)
+        {
+            SaveImage(store, archive, Noon.AddDays(-40).AddSeconds(i));
+        }
+
+        var service = new RetentionService(store, archive, new TestClock(Noon));
+
+        // The first batch commits and then the process dies — simulated by the
+        // Changed handler throwing right after that commit. The rest of the
+        // backlog still claims to have its originals.
+        var interrupt = true;
+        Action handler = () =>
+        {
+            if (interrupt)
+            {
+                interrupt = false;
+                throw new InvalidOperationException("interrupted after the first batch");
+            }
+        };
+        store.Changed += handler;
+        Assert.Throws<InvalidOperationException>(() => service.Sweep(TimeSpan.FromDays(30)));
+        store.Changed -= handler;
+
+        Assert.Equal(50, store.ImagesWithOriginals().Count);
+
+        var recovered = service.Sweep(TimeSpan.FromDays(30));
+
+        Assert.Equal(50, recovered.Removed);
+        Assert.Empty(store.ImagesWithOriginals());
+        Assert.Empty(Directory.GetFiles(folder.Path_));
+    }
+
     // ── 「历史保留」（评审 2026-10-16 F-13b）：用户选了周期，整条删 ──
 
     [Fact]

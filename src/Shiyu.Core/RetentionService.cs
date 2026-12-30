@@ -40,6 +40,13 @@ public sealed class RetentionService(
     /// entry pointing at a file that is gone, which every read path already
     /// copes with, and which the next sweep tidies. The other order would leave
     /// a file nothing references and nothing will ever clean up.
+    ///
+    /// A page's file checks and deletions all happen before the database is
+    /// touched; the page's cleared paths then land in one write — one commit
+    /// and one <see cref="EntryStore.Changed"/> — rather than one fsynced
+    /// transaction per row. An interruption can therefore leave up to one
+    /// page pointing at files that are gone, the same state the paragraph
+    /// above already promises the next sweep will tidy.
     /// </summary>
     public RetentionResult Sweep(TimeSpan retention, bool keepFavorites = false, bool keepPinned = false)
     {
@@ -56,6 +63,10 @@ public sealed class RetentionService(
                 break;
             }
 
+            // File IO stays outside the store's gate and transaction: each
+            // path is checked/deleted here, and only the ids that are now
+            // genuinely gone are collected for the page's one write.
+            var toClear = new List<long>(batch.Count);
             foreach (var entry in batch)
             {
                 if (entry.OriginalPath is not { Length: > 0 } path)
@@ -68,16 +79,21 @@ public sealed class RetentionService(
                     // Already gone: an interrupted sweep, or a user who emptied
                     // the folder by hand. Either way the entry should stop
                     // claiming to have one.
-                    store.ClearOriginal(entry.Id);
+                    toClear.Add(entry.Id);
                     reclaimed++;
                     continue;
                 }
 
                 if (archive.Delete(path))
                 {
-                    store.ClearOriginal(entry.Id);
+                    toClear.Add(entry.Id);
                     removed++;
                 }
+            }
+
+            if (toClear.Count > 0)
+            {
+                store.ClearOriginals(toClear);
             }
 
             if (batch.Count < BatchSize)
