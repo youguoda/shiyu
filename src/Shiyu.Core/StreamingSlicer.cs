@@ -63,6 +63,50 @@ internal static class StreamingSlicer
     }
 
     /// <summary>
+    /// 把片间节奏对到一条绝对时间表上的节拍器：第 k 次 <see cref="WaitNextAsync"/>
+    /// 只等到这一片在时间表上的到期时刻（k × 本次间隔）为止；已经落后就直接返回，
+    /// 不会把之前睡过头的时间再逐片补一遍。
+    ///
+    /// 为什么要对表：Windows 默认计时器粒度约 15.6ms，1–14ms 的 <c>Task.Delay</c>
+    /// 实际都会被放大到 15.6ms 以上。逐片睡在 568 片的字幕流上会把 800ms 的预算
+    /// 累成 6–9 秒；对表后，一次睡过头由后面几片零等待追回，整段片间等待仍封顶
+    /// 在预算内，慢机器上也不会再叠出预算外的等待。
+    /// </summary>
+    internal sealed class CadencePacer
+    {
+        private readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
+        private readonly Func<TimeSpan> _cap;
+        private readonly int _pieceCount;
+        private readonly int _chunkCount;
+        private TimeSpan _due;
+
+        internal CadencePacer(Func<TimeSpan> cap, int pieceCount, int chunkCount)
+        {
+            _cap = cap;
+            _pieceCount = pieceCount;
+            _chunkCount = chunkCount;
+        }
+
+        /// <summary>为下一片计时：还没到时间表上的到期时刻才等待，否则立即返回。</summary>
+        internal async ValueTask WaitNextAsync(CancellationToken cancellation)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var interval = Cadence(_pieceCount, _chunkCount, _cap());
+            if (interval <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            _due += interval;
+            var remaining = _due - _clock.Elapsed;
+            if (remaining > TimeSpan.Zero)
+            {
+                await Task.Delay(remaining, cancellation).ConfigureAwait(false);
+            }
+        }
+    }
+
+    /// <summary>
     /// 句末标点（含引号收尾）与换行是天然的界，无标点的长句按
     /// <see cref="MaxPieceChars"/> 截断。
     /// </summary>

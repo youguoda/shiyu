@@ -95,17 +95,17 @@ public sealed class RelayBackend(
         }
 
         var pieces = SplitForStreaming(translation);
+        var pacer = new StreamingSlicer.CadencePacer(_pieceDelay, pieces.Count, 1);
         for (var i = 0; i < pieces.Count; i++)
         {
             if (i > 0)
             {
                 try
                 {
-                    // 与免费引擎共用同一节奏（StreamingSlicer.Cadence）：短译文照旧
-                    // 每片 35ms，长译文把整段片间等待压进总预算；_pieceDelay() 是单片上限。
-                    await Task.Delay(
-                        StreamingSlicer.Cadence(pieces.Count, 1, _pieceDelay()),
-                        cancellation);
+                    // 与免费引擎共用同一节奏（StreamingSlicer.Cadence），并对到绝对时间表上：
+                    // 短译文照旧每片 35ms，长译文把整段片间等待压进预算；计时器睡过头
+                    // 由后续片零等待追回，不再逐片累加。
+                    await pacer.WaitNextAsync(cancellation);
                 }
                 catch (OperationCanceledException)
                 {

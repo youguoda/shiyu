@@ -266,16 +266,15 @@ public sealed class FreeEngineBackend : ITranslationBackend
             previous = translated;
 
             var pieces = StreamingSlicer.Split(lead + translated + tail);
+            var pacer = new StreamingSlicer.CadencePacer(_pieceDelay, pieces.Count, plan.Chunks.Count);
             for (var piece = 0; piece < pieces.Count; piece++)
             {
                 if (piece > 0)
                 {
-                    // 片间节奏按整段预算来（StreamingSlicer.Cadence）：短块保持 35ms
-                    // 的小步，片多的载体（短句字幕）把等待压进总预算，不再按句数线性
-                    // 叠加。_pieceDelay() 是单片上限（生产恒为 35ms；测试注入零即不等）。
-                    await Task.Delay(
-                        StreamingSlicer.Cadence(pieces.Count, plan.Chunks.Count, _pieceDelay()),
-                        cancellation);
+                    // 片间节奏按整段预算来（StreamingSlicer.Cadence），并对到绝对时间表上：
+                    // 短块保持 35ms 的小步，片多的载体（短句字幕）把等待压进总预算；
+                    // 计时器粒度造成的睡过头由后续片零等待追回，不再逐片累加。
+                    await pacer.WaitNextAsync(cancellation);
                 }
 
                 yield return pieces[piece];
