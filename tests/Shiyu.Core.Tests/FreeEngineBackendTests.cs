@@ -466,6 +466,33 @@ public class FreeEngineBackendTests
     // --- 前置拒绝 -------------------------------------------------------------------
 
     [Fact]
+    public async Task A_dense_subtitle_text_streams_within_the_cadence_budget()
+    {
+        // 5000 字短句字幕曾是 568 片 × 35ms ≈ 19.4s 纯片间等待；按整段预算出片后
+        // 整条流（恒等译者、真实时钟）应落在 TotalCadenceBudget 附近，远低于 3s。
+        var text = string.Concat(Enumerable.Range(1, 700).Select(i => $"第{i}句话很短。"));
+        text = text[..5000];
+        var rig = new Rig(bing: ScriptedTranslator.Identity());
+        var backend = new FreeEngineBackend(
+            rig.Bing, rig.Tencent, rig.Health, pieceDelay: null, firstChunkChars: 150, chunkChars: 400);
+
+        var pieces = new List<string>();
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await foreach (var piece in backend.TranslateAsync(
+            new TranslationRequest(text, "English"), CancellationToken.None))
+        {
+            pieces.Add(piece);
+        }
+        watch.Stop();
+
+        Assert.Equal(text, string.Concat(pieces));
+        Assert.True(pieces.Count > 400, $"expected hundreds of pieces, got {pieces.Count}");
+        Assert.True(
+            watch.Elapsed < TimeSpan.FromSeconds(3),
+            $"5000-char subtitles took {watch.Elapsed.TotalMilliseconds:F0}ms");
+    }
+
+    [Fact]
     public async Task Text_over_five_thousand_chars_is_refused_before_any_request()
     {
         var rig = new Rig();

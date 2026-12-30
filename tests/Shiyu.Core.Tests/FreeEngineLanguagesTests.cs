@@ -132,4 +132,69 @@ public class StreamingSlicerTests
         Assert.Equal(StreamingSlicer.Split(text), RelayBackend.SplitForStreaming(text));
         Assert.Equal(StreamingSlicer.MaxPieceChars, RelayBackend.MaxPieceChars);
     }
+
+    [Fact]
+    public void Short_pieces_keep_the_full_35ms_interval()
+    {
+        // 短译文观感不变：整段预算花不完时，片间仍是 35ms。
+        Assert.Equal(
+            StreamingSlicer.PieceInterval,
+            StreamingSlicer.Cadence(3, 1, StreamingSlicer.PieceInterval));
+        Assert.Equal(
+            StreamingSlicer.PieceInterval,
+            StreamingSlicer.Cadence(20, 1, StreamingSlicer.PieceInterval));
+    }
+
+    [Fact]
+    public void Zero_and_single_piece_requests_never_wait()
+    {
+        Assert.Equal(TimeSpan.Zero, StreamingSlicer.Cadence(0, 1, StreamingSlicer.PieceInterval));
+        Assert.Equal(TimeSpan.Zero, StreamingSlicer.Cadence(1, 1, StreamingSlicer.PieceInterval));
+    }
+
+    [Fact]
+    public void Many_pieces_share_the_whole_total_budget()
+    {
+        // 长译文（短句字幕）把总等待压进预算：任意片数、任意块数下，
+        // 所有片间等待合计不超过 TotalCadenceBudget。
+        foreach (var chunks in new[] { 1, 4, 14, 17 })
+        {
+            foreach (var pieces in new[] { 2, 40, 200, 568, 5000 })
+            {
+                var interval = StreamingSlicer.Cadence(pieces, chunks, StreamingSlicer.PieceInterval);
+                Assert.True(interval <= StreamingSlicer.PieceInterval);
+                var total = interval.TotalMilliseconds * (pieces - 1) * chunks;
+                Assert.True(
+                    total <= StreamingSlicer.TotalCadenceBudget.TotalMilliseconds + 1,
+                    $"pieces={pieces} chunks={chunks} interval={interval.TotalMilliseconds}ms total={total}ms");
+            }
+        }
+
+        // 568 片 / 14 块：每片间隔远小于 35ms，整段等待约 800ms 而非 19.4s。
+        Assert.True(StreamingSlicer.Cadence(568, 14, StreamingSlicer.PieceInterval) < TimeSpan.FromMilliseconds(5));
+    }
+
+    [Fact]
+    public void Cadence_never_grows_with_more_pieces_or_a_larger_cap()
+    {
+        var previous = TimeSpan.MaxValue;
+        foreach (var pieces in new[] { 2, 5, 10, 20, 40, 80, 200, 568 })
+        {
+            var interval = StreamingSlicer.Cadence(pieces, 14, StreamingSlicer.PieceInterval);
+            Assert.True(interval <= previous, $"pieces={pieces}: {interval} > {previous}");
+            previous = interval;
+        }
+
+        Assert.True(
+            StreamingSlicer.Cadence(10, 1, TimeSpan.FromMilliseconds(5))
+            <= StreamingSlicer.Cadence(10, 1, StreamingSlicer.PieceInterval));
+    }
+
+    [Fact]
+    public void An_injected_zero_or_tiny_cap_disables_waiting()
+    {
+        // 测试注入零即完全不等；注入比计时器精度还小的上限也不等。
+        Assert.Equal(TimeSpan.Zero, StreamingSlicer.Cadence(100, 1, TimeSpan.Zero));
+        Assert.Equal(TimeSpan.Zero, StreamingSlicer.Cadence(100, 1, TimeSpan.FromTicks(1)));
+    }
 }
