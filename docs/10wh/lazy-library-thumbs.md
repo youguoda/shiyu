@@ -158,7 +158,9 @@ dotnet build "$env:TEMP\10wh-r4-lazy-bench-lazy\R4LazyBenchLazy.csproj" -c Relea
   `no-release-probes.ps1`（clean）、`scan-release-overrides.ps1`（clean）全部 clean。
 - Debug 构建 `dotnet build src\Shiyu.App\Shiyu.App.csproj -c Debug`：成功。
 - Debug 探针（Windows PowerShell 5.1，`tools\probes\run-all.ps1 -SkipCoexistence -Strict -Name "library-layout,library,library-ai,source-icons,interactions"`，
-  用 `%TEMP%\10wh-probe.lock` 与并发智能体串行）：结果见 PR 正文/提交记录；探针文件未改。
+  用 `%TEMP%\10wh-probe.lock` 与并发智能体串行）：**PASS 89 / FAIL 0 / SKIP 0**（5 组探针全部跑完，51 s；
+  `library-layout` 12 个 flow 全过、`library` 6 项、`source-icons` 4 项、`interactions` 33 项、`library-ai` 34 项；
+  探针文件未改）。日志 `%TEMP%\10wh-r4-lazy-probes.log`。
 - 探针兼容性：`LibraryLayoutProbes.cs:82,115,128` 与 `LibraryProbes.cs:37` 仍读 `item.Thumbnail`，懒属性会按需解码
   返回非空冻结 `BitmapImage`（PNG 存在时），断言不用改；`:128` 删除/撤销后对已移除旧行再读仍会重解非空
   （`ReleaseThumbnail` 保留 PNG）。`LibraryProbes.cs:37` 只遍历 realized 行，已由模板绑定先解好，命中缓存。
