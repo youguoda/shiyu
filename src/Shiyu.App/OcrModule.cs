@@ -23,11 +23,34 @@ internal sealed partial class OcrModule
     private static readonly TimeSpan BackfillDelay = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan BackfillPace = TimeSpan.FromMilliseconds(500);
 
-    private readonly Channel<(long Id, byte[]? Png, string? Path)> _queue =
-        Channel.CreateUnbounded<(long, byte[]?, string?)>(new UnboundedChannelOptions { SingleReader = true });
+    // 实时图（刚复制的，带整张 PNG 字节）与补认（旧图，只带路径）各走一条队列：
+    // 补认一次写 200 条，若和实时图共用一个 FIFO，新复制的图要排在它们后面（实测 104.5 s 才轮到）。
+    // 单 worker 先读实时队列、空了才一张一张做补认；不能用两个 worker 并发调 OCR 引擎。
+    private readonly Channel<(long Id, byte[] Png)> _live =
+        Channel.CreateUnbounded<(long, byte[])>(new UnboundedChannelOptions { SingleReader = true });
+
+    private readonly Channel<(long Id, string Path)> _backfill =
+        Channel.CreateUnbounded<(long, string)>(new UnboundedChannelOptions { SingleReader = true });
+
+    // 两条队列共用一个唤醒信号：worker 是唯一读者，不能在两条 channel 上各挂一个 WaitToReadAsync。
+    private readonly Channel<bool> _wake =
+        Channel.CreateUnbounded<bool>(new UnboundedChannelOptions { SingleReader = true });
 
     private readonly CancellationTokenSource _stop = new();
+    private readonly TimeSpan _backfillDelay;
+    private readonly TimeSpan _backfillPace;
     private AppShell? _shell;
+
+    public OcrModule() : this(BackfillDelay, BackfillPace)
+    {
+    }
+
+    /// <summary>测试用：缩短补认的启动延迟与张间停顿；产品始终用上面的常量。</summary>
+    internal OcrModule(TimeSpan backfillDelay, TimeSpan backfillPace)
+    {
+        _backfillDelay = backfillDelay;
+        _backfillPace = backfillPace;
+    }
 
     public void Start(AppShell shell)
     {
@@ -39,7 +62,7 @@ internal sealed partial class OcrModule
 
         if (shell.Pipeline is { } pipeline)
         {
-            pipeline.ImageRecorded += (id, png) => _queue.Writer.TryWrite((id, png, null));
+            pipeline.ImageRecorded += (id, png) => QueueLive(id, png);
         }
 
         _ = Task.Run(() => WorkAsync(_stop.Token));
@@ -49,7 +72,21 @@ internal sealed partial class OcrModule
     public void Shutdown()
     {
         _stop.Cancel();
-        _queue.Writer.TryComplete();
+        _live.Writer.TryComplete();
+        _backfill.Writer.TryComplete();
+        _wake.Writer.TryComplete();
+    }
+
+    /// <summary>实时图（刚复制完、PNG 已在手里）进优先队列；测试直接调它来避免搭整套剪贴板流水线。</summary>
+    internal bool QueueLive(long id, byte[] png)
+    {
+        if (!_live.Writer.TryWrite((id, png)))
+        {
+            return false;
+        }
+
+        _wake.Writer.TryWrite(true);
+        return true;
     }
 
     /// <summary>
@@ -83,8 +120,28 @@ internal sealed partial class OcrModule
 
         try
         {
-            var bytes = await File.ReadAllBytesAsync(path);
-            return new(await RecognizeAndKeepAsync(id, bytes));
+            // 与后台认字共用 ImageText 的独占锁：如果后台正在认同一张图，等它认完；
+            // 拿到锁后先重查库里是否已经写回——有就直接用，不必再认一遍（省 CPU，点击少等一次 OCR）。
+            return await ImageText.ExclusiveAsync(async () =>
+            {
+                if (shell.Store.Get(id) is not { Kind: EntryKind.Image } current)
+                {
+                    return new OcrRead(null, "这张图片已不在历史中");
+                }
+
+                if (current.OcrText is { } cached)
+                {
+                    return new OcrRead(cached);
+                }
+
+                if (current.OriginalPath is not { Length: > 0 } currentPath)
+                {
+                    return new OcrRead(null, "原图已清理，只剩缩略图，无法识别");
+                }
+
+                var bytes = await File.ReadAllBytesAsync(currentPath);
+                return new OcrRead(await RecognizeAndKeepLockedAsync(id, bytes));
+            });
         }
         catch (Exception failure) when (failure is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -97,30 +154,30 @@ internal sealed partial class OcrModule
     {
         try
         {
-            await foreach (var (id, png, path) in _queue.Reader.ReadAllAsync(stop))
+            while (!stop.IsCancellationRequested)
             {
-                try
+                // 实时图永远先于补认：补认队列里即使已有 200 条，也先把手上的图认完就轮到新图。
+                if (_live.Reader.TryRead(out var live))
                 {
-                    var bytes = png ?? (path is not null && File.Exists(path) ? await File.ReadAllBytesAsync(path, stop) : null);
-                    if (bytes is not null)
-                    {
-                        await RecognizeAndKeepAsync(id, bytes);
-                    }
+                    await ProcessAsync(live.Id, live.Png, null, stop);
+                    continue;
+                }
 
+                if (_backfill.Reader.TryRead(out var backfill))
+                {
+                    await ProcessAsync(backfill.Id, null, backfill.Path, stop);
                     // 补认的旧图一张一张来，不和用户抢机器；刚复制的图不等。
-                    if (png is null)
-                    {
-                        await Task.Delay(BackfillPace, stop);
-                    }
+                    await Task.Delay(_backfillPace, stop);
+                    continue;
                 }
-                catch (OperationCanceledException) when (stop.IsCancellationRequested)
+
+                if (!await _wake.Reader.WaitToReadAsync(stop))
                 {
-                    return;
+                    break;
                 }
-                catch (Exception failure)
+
+                while (_wake.Reader.TryRead(out _))
                 {
-                    // 一张图出问题不拖累后面的；原因留一行日志（不含内容）。
-                    Log.Event(LogEvent.OcrFailed, failure, ("background", 1));
                 }
             }
         }
@@ -130,14 +187,39 @@ internal sealed partial class OcrModule
         }
     }
 
+    private async Task ProcessAsync(long id, byte[]? png, string? path, CancellationToken stop)
+    {
+        try
+        {
+            stop.ThrowIfCancellationRequested();
+            var bytes = png ?? (path is not null && File.Exists(path) ? await File.ReadAllBytesAsync(path, stop) : null);
+            if (bytes is not null)
+            {
+                await RecognizeAndKeepAsync(id, bytes);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception failure)
+        {
+            // 一张图出问题不拖累后面的；原因留一行日志（不含内容）。
+            Log.Event(LogEvent.OcrFailed, failure, ("background", 1));
+        }
+    }
+
     private async Task BackfillAsync(CancellationToken stop)
     {
         try
         {
-            await Task.Delay(BackfillDelay, stop);
+            await Task.Delay(_backfillDelay, stop);
             foreach (var (id, path) in _shell!.Store.ImagesAwaitingText(BackfillLimit))
             {
-                _queue.Writer.TryWrite((id, null, path));
+                if (_backfill.Writer.TryWrite((id, path)))
+                {
+                    _wake.Writer.TryWrite(true);
+                }
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -149,10 +231,29 @@ internal sealed partial class OcrModule
     /// <summary>
     /// 认一张、记下。认不了（图坏了）也记成空串：坏图不该每次启动都再认一遍。命中排除名单内容规则的字不留。
     /// </summary>
-    private async Task<string?> RecognizeAndKeepAsync(long id, byte[] png)
+    private async Task<string?> RecognizeAndKeepAsync(long id, byte[] png) =>
+        await ImageText.ExclusiveAsync(async () =>
+        {
+            // 等锁的这段时间里，用户可能已经点过「复制图中文字」并认完写回；也有可能是同一张图
+            // 的重复项。已经认过就不再花一次 OCR。
+            if (_shell!.Store.Get(id) is not { Kind: EntryKind.Image } entry)
+            {
+                return null;
+            }
+
+            if (entry.OcrText is { } known)
+            {
+                return known;
+            }
+
+            return await RecognizeAndKeepLockedAsync(id, png);
+        });
+
+    /// <summary>已持有 <see cref="ImageText.ExclusiveAsync"/> 的锁时调用：识别、排除名单、写回库。</summary>
+    private async Task<string?> RecognizeAndKeepLockedAsync(long id, byte[] png)
     {
         var shell = _shell!;
-        var text = await ImageText.RecognizeAsync(png) ?? string.Empty;
+        var text = await ImageText.RecognizeLockedAsync(png) ?? string.Empty;
         if (text.Length > 0 && shell.Exclusions.Excludes(new ClipboardSnapshot(text, null, false)))
         {
             text = string.Empty;
