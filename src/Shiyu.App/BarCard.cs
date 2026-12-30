@@ -120,12 +120,112 @@ internal sealed class BarCard : INotifyPropertyChanged
 
     /// <summary>
     /// 已经要过按屏幕像素解码的原图（用户实录 2026-10-14：窄条中的图片显示模糊）：容器回收后
-    /// 再拿到这张卡，不重复排队。
+    /// 再拿到这张卡，不重复排队。容器回收释放原图时一并复位，重上屏再重新排队。
     /// </summary>
-    internal bool SharpRequested { get; set; }
+    internal bool SharpRequested { get; private set; }
 
     /// <summary><see cref="Thumbnail"/> 已是按屏幕像素解码的原图：晚到的缩略图不再盖上去。</summary>
-    internal bool IsSharp { get; set; }
+    internal bool IsSharp { get; private set; }
+
+    /// <summary>
+    /// 存储的缩略图（240 像素宽的 PNG 字节）：离屏释放 sharp 位图后，卡片回到视口时用它
+    /// 先当占位（原图还在就等 sharp 顶掉；原图已不在时这就是最终画面）；也是 sharp 解码
+    /// 失败时的兜底。保留的是压缩字节（44 张真实图合计约 1 MB），不是解码后的位图。
+    /// </summary>
+    internal byte[]? StoredThumbnailPng { get; init; }
+
+    private int _sharpEpoch;
+    private bool _sharpReleased;
+
+    /// <summary>
+    /// 原图请求的代次：每发起一次或释放一次都会 +1。后台解码回到界面时只有代次仍对得上
+    /// 才许落进 <see cref="Thumbnail"/>——卡片滚出视口、容器回收释放之后，旧请求的迟到结果
+    /// 不会把已经放掉的位图又挂回来；滚回来重新排队的请求也不会被旧结果顶掉。
+    /// </summary>
+    internal int SharpEpoch => System.Threading.Volatile.Read(ref _sharpEpoch);
+
+    /// <summary>发起一次原图解码，返回结果必须对上的代次。</summary>
+    internal int BeginSharp()
+    {
+        SharpRequested = true;
+        _sharpReleased = false;
+        return System.Threading.Interlocked.Increment(ref _sharpEpoch);
+    }
+
+    /// <summary>
+    /// 容器回收（卡片滚出视口）时释放原图：离屏的卡不该把按屏幕像素解码的整张位图一直留在
+    /// 内存里（44 张图滚一遍 68.5 MiB 常驻）。同时作废在途请求；回到视口由
+    /// <c>PrepareTray → RequestSharpImage</c> 重新排队：先补回存储的缩略图当占位，再重解。
+    /// 没有存储缩略图可退回的卡保留 sharp 位图——宁可多占一点内存，也不让卡片再上屏时空着。
+    /// </summary>
+    internal void ReleaseSharp()
+    {
+        if (IsSharp && StoredThumbnailPng is not { Length: > 0 })
+        {
+            return;
+        }
+
+        System.Threading.Interlocked.Increment(ref _sharpEpoch);
+        SharpRequested = false;
+
+        if (!IsSharp)
+        {
+            return;
+        }
+
+        IsSharp = false;
+        Thumbnail = null;
+        _sharpReleased = true;
+    }
+
+    /// <summary>sharp 位图被离屏释放、存储缩略图还没补回来：回到视口先补缩略图。</summary>
+    internal bool NeedsThumbnailPlaceholder => _sharpReleased && Thumbnail is null;
+
+    /// <summary>把存储的缩略图放回卡上（只补空位，不顶替已到位或已清晰的图）。</summary>
+    internal bool RestoreThumbnail(ImageSource thumbnail)
+    {
+        if (Thumbnail is not null)
+        {
+            return false;
+        }
+
+        Thumbnail = thumbnail;
+        _sharpReleased = false;
+        return true;
+    }
+
+    /// <summary>代次与请求仍有效：结果可以落进这张卡。</summary>
+    internal bool AwaitsSharp(int epoch) => SharpRequested && SharpEpoch == epoch;
+
+    /// <summary>把按屏幕像素解码的原图落到卡上；请求已作废或已被释放时返回 false。</summary>
+    internal bool LandSharp(int epoch, ImageSource sharp)
+    {
+        if (!AwaitsSharp(epoch))
+        {
+            return false;
+        }
+
+        IsSharp = true;
+        _sharpReleased = false;
+        Thumbnail = sharp;
+        return true;
+    }
+
+    /// <summary>
+    /// 原图解不出来（离屏期间过了保留期 / 文件损坏）时退回存储的缩略图，别让卡片空成一块
+    /// 占位色。请求保持「已发起」：原图不在了，重上屏也不再试。
+    /// </summary>
+    internal bool LandThumbnail(int epoch, ImageSource thumbnail)
+    {
+        if (!AwaitsSharp(epoch) || IsSharp)
+        {
+            return false;
+        }
+
+        _sharpReleased = false;
+        Thumbnail = thumbnail;
+        return true;
+    }
 
     public string? OriginalPath { get; init; }
 

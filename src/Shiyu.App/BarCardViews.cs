@@ -275,6 +275,13 @@ internal sealed class BarCardsList : ListBox
             card.DetachCard();
         }
 
+        // 滚出视口的卡片不该继续攥着按屏幕像素解码的原图（44 张图滚一遍常驻 68.5 MiB）：
+        // 容器回收时释放 sharp 位图并作废在途请求，回到视口由 PrepareTray → RequestSharpImage 重解。
+        if (item is BarCard released)
+        {
+            released.ReleaseSharp();
+        }
+
         base.ClearContainerForItemOverride(element, item);
     }
 }
