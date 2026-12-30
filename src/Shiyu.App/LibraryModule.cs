@@ -54,7 +54,7 @@ internal sealed class LibraryModule
             // 规则对它们一视同仁。没配密钥时按钮在管理窗侧禁用并说明。
             _library = new LibraryWindow(
                 shell.Store, shell.Writer!, shell.Images, settings => settings.BuildOwnKeyModel(),
-                shell.Icons, () => shell.Settings, shell.Pipeline)
+                shell.Icons, () => shell.Settings, shell.Pipeline, shell.FileProbe)
             {
                 // 翻译记录页关着时的空态「去设置」（用户需求 2026-10-09）。
                 OpenSettingsAt = id => shell.OpenSettingsAt?.Invoke(id),

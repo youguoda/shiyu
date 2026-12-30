@@ -48,6 +48,7 @@ public partial class LibraryWindow : Window
 
     private readonly Func<AppSettings> _settings;
     private readonly ClipboardPipeline? _pipeline;
+    private readonly FileExistenceCache _fileProbe;
 
     // --- 筛选状态（token 的数据面）---------------------------------------------
     // 每项筛选各占一枚 token，Esc 按加入顺序从最新的弹起（§5.2）。
@@ -87,7 +88,8 @@ public partial class LibraryWindow : Window
         Func<AppSettings, IStreamingModel> model,
         AppIconCache icons,
         Func<AppSettings>? settings = null,
-        ClipboardPipeline? pipeline = null)
+        ClipboardPipeline? pipeline = null,
+        FileExistenceCache? fileProbe = null)
     {
         InitializeComponent();
 
@@ -99,6 +101,7 @@ public partial class LibraryWindow : Window
         _icons = icons;
         _settings = settings ?? (() => new AppSettings());
         _pipeline = pipeline;
+        _fileProbe = fileProbe ?? new FileExistenceCache();
 
         // 票 19 spike 配方（ADR-0012 §7，与票 23 设置窗同款）：非分层窗口透出
         // DWM 材质的前提是重定向面底色透明。材质没被系统接受时（旧系统），
@@ -323,7 +326,7 @@ public partial class LibraryWindow : Window
         var query = HistoryQuery.Parse(_browser.Query);
         foreach (var entry in batch)
         {
-            _items.Add(EntryItem.From(entry, blobs.GetValueOrDefault(entry.Id), _icons.For, showIcons, query));
+            _items.Add(EntryItem.From(entry, blobs.GetValueOrDefault(entry.Id), _icons.For, showIcons, query, _fileProbe));
         }
     }
 
@@ -1274,7 +1277,36 @@ public partial class LibraryWindow : Window
             return;
         }
 
-        var files = new System.Collections.Specialized.StringCollection { item.OriginalPath! };
+        if (item.OriginalPath is not { Length: > 0 } original)
+        {
+            return;
+        }
+
+        // The row's flag was decided when the list was built from the shared
+        // cache; re-read it here in memory in case a later view (the detail
+        // pane, the preview) learned the original is gone since. Never touches
+        // the disk while the cache has a verdict. A drag is a user gesture, so
+        // the one case the cache cannot answer — no verdict yet — pays a
+        // single real check here, teaches the cache, and refuses with a toast
+        // instead of starting an empty drag towards a file that is gone.
+        var verdict = _fileProbe.Lookup(original);
+        if (verdict is { Exists: false })
+        {
+            return;
+        }
+
+        if (verdict is null)
+        {
+            var exists = File.Exists(original);
+            _fileProbe.Record(original, exists, isDirectory: false);
+            if (!exists)
+            {
+                ShowLightFeedback("原图已不在，无法拖出。");
+                return;
+            }
+        }
+
+        var files = new System.Collections.Specialized.StringCollection { original };
         var payload = new DataObject();
         payload.SetFileDropList(files);
 
@@ -1335,10 +1367,11 @@ internal sealed record EntryItem(
     public Visibility IconSlotVisibility => ShowIcon ? Visibility.Visible : Visibility.Collapsed;
 
     /// <summary>True while the full-size image is still on disk.</summary>
-    public bool CanDrag => OriginalPath is { Length: > 0 } path && File.Exists(path);
+    public bool CanDrag { get; init; }
 
     public static EntryItem From(
-        Entry entry, EntryBlobs? payload, Func<string?, ImageSource?> iconOf, bool showIcon, HistoryQuery? query)
+        Entry entry, EntryBlobs? payload, Func<string?, ImageSource?> iconOf, bool showIcon, HistoryQuery? query,
+        FileExistenceCache? fileProbe = null)
     {
         var source = string.IsNullOrEmpty(entry.SourceApp) ? "未知来源" : entry.SourceApp;
 
@@ -1370,6 +1403,10 @@ internal sealed record EntryItem(
             entry.TranslatedFrom)
         {
             ShowIcon = showIcon,
+            // Existence comes from the shared cache (O-36): unknown renders as
+            // alive and a drag is allowed; a fresh miss disables the drag
+            // without touching the disk on every mouse move.
+            CanDrag = entry.OriginalPath is { Length: > 0 } path && fileProbe?.Lookup(path)?.Exists != false,
             Expression = entry.Expression,
             SearchHits = query?.Highlights(entry),
             Favorite = entry.Favorite,

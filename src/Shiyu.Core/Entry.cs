@@ -117,7 +117,16 @@ public sealed record Entry(
     [System.Text.Json.Serialization.JsonIgnore]
     public bool IsExactSearchHit { get; init; }
 
-    /// <summary>False once retention has removed the original from disk.</summary>
+    /// <summary>
+    /// False once retention has removed the original from disk.
+    /// </summary>
+    /// <remarks>
+    /// This is a live disk probe: on an offline network share or a sleeping
+    /// drive it can wait for an SMB timeout. UI hot paths (cards, hover trays,
+    /// previews, list drag) must read <see cref="FileExistenceCache"/> instead
+    /// and let a background probe correct the row; explicit one-off actions
+    /// may still use this as the authoritative answer.
+    /// </remarks>
     public bool HasOriginal => OriginalPath is { Length: > 0 } path && File.Exists(path);
 }
 
