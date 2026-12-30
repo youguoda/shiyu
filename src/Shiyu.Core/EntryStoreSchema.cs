@@ -341,10 +341,115 @@ public sealed partial class EntryStore
             WHERE vocabulary IS NOT NULL;
             """);
 
+        // 10WH 字段搜索索引（见 docs/10wh/field-search-fts.md）：备注单独一张 trigram 全文索引，
+        // 来源应用普通索引 + 小名表，3 个字符以上的关键词不再为了 note LIKE / source_app LIKE
+        // 对 entries 全表扫描（10 万条 Find 20 ms / Count 19 ms → 0.2–0.3 ms）。
+        // 不抬 SchemaVersion：无条件 IF NOT EXISTS 建在 Migrate() 末尾，v1–v18 的旧库、被 0.18.6
+        // 标成 18 的库和全新库都会补建；旧版 0.18.6 打开新库时触发器仍在库内，旧版写入会自动同步。
+        CreateFieldSearchIndex();
+
         if (from != SchemaVersion)
         {
             Execute($"PRAGMA user_version = {SchemaVersion};");
         }
+    }
+
+    /// <summary>
+    /// 字段搜索的索引与触发器（10WH）：<c>entries_field_fts</c> 只索引 <c>note</c>（外部内容表
+    /// <c>entries</c>，trigram 分词），<c>source_app</c> 不建 FTS——一张 <c>entry_source_names</c>
+    /// 小名表装 DISTINCT 来源名（量级几十行），查询时 <c>source_app IN (SELECT name … LIKE …)</c>
+    /// 走普通索引 <c>idx_entries_source_app</c>。
+    ///
+    /// 为什么 note 单独建：普通复制（note 为空）不写 FTS，<c>Append</c> 几乎零写放大；触发器带
+    /// <c>WHEN new.note IS NOT NULL</c>，只有备注实际有值时才进索引。<c>source_app</c> 从不 UPDATE，
+    /// 名表只需要 INSERT 触发器（只增不减，保留旧名无害）。
+    ///
+    /// 幂等：DDL、首次回填和“已回填”标记在同一个事务里，中断就整体回滚、下次打开自动重来。
+    /// 已回填的库再次打开只跑几条 no-op 的 IF NOT EXISTS（~0.06 ms）和一次标记查询（~0.005 ms），
+    /// 不 rebuild、不改 <c>schema_version</c>。
+    /// </summary>
+    private void CreateFieldSearchIndex()
+    {
+        using var transaction = _connection.BeginTransaction();
+
+        long Scalar(string sql)
+        {
+            using var command = _connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = sql;
+            return Convert.ToInt64(command.ExecuteScalar());
+        }
+
+        void Exec(string sql)
+        {
+            using var command = _connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = sql;
+            command.ExecuteNonQuery();
+        }
+
+        // 表在就说明不是第一次建；万一索引表被手工删过，表不在就无条件重灌。
+        var fresh = Scalar("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'entries_field_fts';") == 0;
+
+        Exec("""
+            CREATE TABLE IF NOT EXISTS entry_source_names (
+                name TEXT PRIMARY KEY
+            ) WITHOUT ROWID;
+            """);
+        Exec("CREATE INDEX IF NOT EXISTS idx_entries_source_app ON entries (source_app);");
+        Exec("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS entries_field_fts USING fts5(
+                note,
+                tokenize = 'trigram',
+                content = 'entries',
+                content_rowid = 'id');
+            """);
+        Exec("""
+            CREATE TRIGGER IF NOT EXISTS entries_field_fts_insert AFTER INSERT ON entries
+            WHEN new.note IS NOT NULL BEGIN
+                INSERT INTO entries_field_fts (rowid, note) VALUES (new.id, new.note);
+            END;
+            """);
+        Exec("""
+            CREATE TRIGGER IF NOT EXISTS entries_field_fts_delete AFTER DELETE ON entries
+            WHEN old.note IS NOT NULL BEGIN
+                INSERT INTO entries_field_fts (entries_field_fts, rowid, note)
+                VALUES ('delete', old.id, old.note);
+            END;
+            """);
+        Exec("""
+            CREATE TRIGGER IF NOT EXISTS entries_field_fts_update AFTER UPDATE OF note ON entries
+            WHEN old.note IS NOT new.note BEGIN
+                INSERT INTO entries_field_fts (entries_field_fts, rowid, note)
+                SELECT 'delete', old.id, old.note WHERE old.note IS NOT NULL;
+                INSERT INTO entries_field_fts (rowid, note)
+                SELECT new.id, new.note WHERE new.note IS NOT NULL;
+            END;
+            """);
+        Exec("""
+            CREATE TRIGGER IF NOT EXISTS entry_source_names_insert AFTER INSERT ON entries
+            WHEN new.source_app IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM entry_source_names WHERE name = new.source_app) BEGIN
+                INSERT OR IGNORE INTO entry_source_names (name) VALUES (new.source_app);
+            END;
+            """);
+        Exec("CREATE TABLE IF NOT EXISTS entry_search_state (id INTEGER PRIMARY KEY CHECK (id = 1));");
+
+        var built = Scalar("SELECT COUNT(*) FROM entry_search_state WHERE id = 1;") == 1;
+        if (!fresh && built)
+        {
+            transaction.Commit();
+            return;
+        }
+
+        // 首次回填（或索引表被删后重建）：名表从现有 source_app 补齐；note 索引是稀疏的（只装
+        // 非空备注），先 delete-all 清空再按 id 灌入，空备注的行不占索引。与触发器语义一致：
+        // 只有 note IS NOT NULL 的行在 entries_field_fts_docsize 里。
+        Exec("INSERT OR IGNORE INTO entry_source_names (name) SELECT DISTINCT source_app FROM entries WHERE source_app IS NOT NULL;");
+        Exec("INSERT INTO entries_field_fts (entries_field_fts) VALUES ('delete-all');");
+        Exec("INSERT INTO entries_field_fts (rowid, note) SELECT id, note FROM entries WHERE note IS NOT NULL;");
+        Exec("INSERT OR IGNORE INTO entry_search_state (id) VALUES (1);");
+        transaction.Commit();
     }
 
     /// <summary>
