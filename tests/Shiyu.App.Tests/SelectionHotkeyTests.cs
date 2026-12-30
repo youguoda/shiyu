@@ -45,20 +45,25 @@ public sealed class SelectionHotkeyTests(StaHost ui)
         }
 
         public bool FailCopy { get; set; }
+        public bool ReadFails { get; set; }
+        public bool RestoreFails { get; set; }
         public int CopyThreadId { get; private set; }
         public int Copies => _copies;
         public int Restores => _restores;
+        public int RestoreAttempts { get; private set; }
         public string? CurrentClipboard => _clipboard;
 
         public uint ClipboardSequenceNumber() => _sequence;
 
         public string? ReadClipboardText() => _clipboard;
 
-        public ClipboardBackup? Backup() => new(_clipboard, null, null, [], false, [], _clipboard is null);
+        public ClipboardBackup? Backup()
+            => ReadFails ? null : new(_clipboard, null, null, [], false, [], _clipboard is null);
 
         public bool Restore(ClipboardBackup backup, uint? expectedSequence = null)
         {
-            if (expectedSequence is not null && expectedSequence != _sequence)
+            RestoreAttempts++;
+            if (RestoreFails || (expectedSequence is not null && expectedSequence != _sequence))
             {
                 return false;
             }
@@ -106,9 +111,9 @@ public sealed class SelectionHotkeyTests(StaHost ui)
     private static SelectionModule Build(
         TimedPlatform platform, Action<string, Action?, string?> showPanel, Action<string, string> notify,
         Action? warmUp = null, string? sourceApp = "fixture", bool elevated = false,
-        ExclusionPolicy? exclusions = null, List<int>? threads = null)
+        ExclusionPolicy? exclusions = null, List<int>? threads = null, CaptureTiming? timing = null)
     {
-        var capture = new SelectionCapture(platform, Timing);
+        var capture = new SelectionCapture(platform, timing ?? Timing);
         return new SelectionModule(new SelectionModule.SelectionHotkeyDependencies(
             capture,
             () => exclusions ?? new ExclusionPolicy(),
@@ -238,24 +243,31 @@ public sealed class SelectionHotkeyTests(StaHost ui)
         var platform = new TimedPlatform(
             modifierHold: TimeSpan.Zero,
             answerAfter: TimeSpan.FromMilliseconds(15)) { FailCopy = true };
-        var notified = new List<string>();
+        var notified = new List<(string Message, int Thread)>();
         var shown = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var module = Build(
             platform,
             (text, _, _) => shown.TrySetResult(text),
-            (_, message) => notified.Add(message));
+            (_, message) => notified.Add((message, Environment.CurrentManagedThreadId)));
 
         var sink = new CapturingLogSink();
         Log.Attach(sink);
         try
         {
-            await ui.Run(() => module.TranslateSelection());
+            int uiThread = 0;
+            await ui.Run(() =>
+            {
+                uiThread = Environment.CurrentManagedThreadId;
+                module.TranslateSelection();
+            });
             await Task.Delay(400);
 
-            // 异常被 catch：记一条 TranslationFailed、托盘说一声、没有开面板、进程没崩。
+            // 异常被 catch：记一条 TranslationFailed、托盘在 UI 线程说一声、没有开面板、进程没崩。
             var line = Assert.Single(sink.Lines, line => line.Contains("TranslationFailed", StringComparison.Ordinal));
             Assert.Contains("selection=1", line);
-            Assert.Single(notified);
+            var note = Assert.Single(notified);
+            Assert.Equal(uiThread, note.Thread);
+            Assert.Contains("取词时出了点问题", note.Message);
             Assert.False(shown.Task.IsCompleted);
 
             // 取词失败后重入标志已放开：下一次热键照常取词、弹面板。
@@ -268,6 +280,229 @@ public sealed class SelectionHotkeyTests(StaHost ui)
         {
             Log.Detach();
         }
+    }
+
+    [Fact]
+    public async Task Nothing_captured_notifies_once_on_the_ui_thread_and_does_not_open_the_panel()
+    {
+        // 目标一直不应答：跑满 400ms 轮询后 NothingCaptured。只有托盘一句提示，不弹面板。
+        var platform = new TimedPlatform(
+            modifierHold: TimeSpan.Zero,
+            answerAfter: TimeSpan.FromSeconds(5));
+        var notified = new List<(string Title, string Message, int Thread)>();
+        var notifyDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var panelCalls = 0;
+        var module = Build(
+            platform,
+            (_, _, _) => Interlocked.Increment(ref panelCalls),
+            (title, message) =>
+            {
+                notified.Add((title, message, Environment.CurrentManagedThreadId));
+                notifyDone.TrySetResult();
+            });
+
+        int uiThread = 0;
+        await ui.Run(() =>
+        {
+            uiThread = Environment.CurrentManagedThreadId;
+            module.TranslateSelection();
+        });
+
+        await notifyDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(50);
+        var note = Assert.Single(notified);
+        Assert.Equal(uiThread, note.Thread);
+        Assert.Equal("拾语", note.Title);
+        Assert.Contains("没有取到文字", note.Message);
+        Assert.Equal(0, panelCalls);
+        Assert.Equal(0, platform.Restores);
+    }
+
+    [Fact]
+    public async Task A_clipboard_that_cannot_be_read_notifies_unavailable_on_the_ui_thread_without_capture()
+    {
+        var platform = new TimedPlatform(
+            modifierHold: TimeSpan.Zero,
+            answerAfter: TimeSpan.FromMilliseconds(15)) { ReadFails = true };
+        var notified = new List<(string Title, string Message, int Thread)>();
+        var notifyDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var panelCalls = 0;
+        var module = Build(
+            platform,
+            (_, _, _) => Interlocked.Increment(ref panelCalls),
+            (title, message) =>
+            {
+                notified.Add((title, message, Environment.CurrentManagedThreadId));
+                notifyDone.TrySetResult();
+            });
+
+        int uiThread = 0;
+        await ui.Run(() =>
+        {
+            uiThread = Environment.CurrentManagedThreadId;
+            module.TranslateSelection();
+        });
+
+        await notifyDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(50);
+        var note = Assert.Single(notified);
+        Assert.Equal(uiThread, note.Thread);
+        Assert.Contains("剪贴板正被其他程序占用", note.Message);
+        Assert.Equal(0, panelCalls);
+        // 借都没借到：不发 Ctrl+C，也没有要还原的东西。
+        Assert.Equal(0, platform.Copies);
+    }
+
+    [Fact]
+    public async Task A_busy_restore_notifies_once_and_still_opens_the_panel_once_on_the_ui_thread()
+    {
+        // 取到了答案，但剪贴板一直被别的程序占着，还原重试一次后仍 Busy：
+        // 先托盘说明「没能放回你原来的内容」，然后照常弹面板（翻译不丢），各恰好一次，都在 UI 线程。
+        var timing = Timing with { RestoreRetryDelays = [TimeSpan.FromMilliseconds(10)] };
+        var platform = new TimedPlatform(
+            modifierHold: TimeSpan.Zero,
+            answerAfter: TimeSpan.FromMilliseconds(15)) { RestoreFails = true };
+        var events = new List<(string Kind, string Detail, int Thread)>();
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var module = Build(
+            platform,
+            (text, _, app) =>
+            {
+                events.Add(("panel", text + "|" + app, Environment.CurrentManagedThreadId));
+                done.TrySetResult();
+            },
+            (_, message) =>
+            {
+                events.Add(("notify", message, Environment.CurrentManagedThreadId));
+                done.TrySetResult();
+            },
+            timing: timing);
+
+        var sink = new CapturingLogSink();
+        Log.Attach(sink);
+        try
+        {
+            int uiThread = 0;
+            await ui.Run(() =>
+            {
+                uiThread = Environment.CurrentManagedThreadId;
+                module.TranslateSelection();
+            });
+            await done.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Task.Delay(150);
+
+            var panel = Assert.Single(events, e => e.Kind == "panel");
+            var note = Assert.Single(events, e => e.Kind == "notify");
+            Assert.Equal(uiThread, panel.Thread);
+            Assert.Equal(uiThread, note.Thread);
+            Assert.Equal("the selected words|fixture", panel.Detail);
+            Assert.Contains("没能放回你原来的内容", note.Detail);
+            Assert.True(events.IndexOf(note) < events.IndexOf(panel), "通知应在面板之前");
+            Assert.Contains(sink.Lines, line => line.Contains("ClipboardRestoreFailed", StringComparison.Ordinal)
+                && line.Contains("hotkey=true", StringComparison.Ordinal)
+                && line.Contains("busy=true", StringComparison.Ordinal));
+            // 还原本身尝试过（首试 + 一次重试）但写不上，所以没有真正写回。
+            Assert.Equal(2, platform.RestoreAttempts);
+            Assert.Equal(0, platform.Restores);
+        }
+        finally
+        {
+            Log.Detach();
+        }
+    }
+
+    [Fact]
+    public async Task A_throwing_panel_callback_is_logged_and_releases_the_reentry_guard()
+    {
+        var platform = new TimedPlatform(
+            modifierHold: TimeSpan.Zero,
+            answerAfter: TimeSpan.FromMilliseconds(15));
+        var calls = 0;
+        var module = Build(
+            platform,
+            (_, _, _) =>
+            {
+                if (Interlocked.Increment(ref calls) == 1)
+                {
+                    throw new InvalidOperationException("fixture panel failure");
+                }
+            },
+            (_, _) => { });
+
+        var sink = new CapturingLogSink();
+        Log.Attach(sink);
+        try
+        {
+            await ui.Run(() => module.TranslateSelection());
+            await Task.Delay(400);
+
+            // 外层 catch 记 selection=2，异常不逃出 async void；finally 放开 _capturing。
+            Assert.Contains(sink.Lines, line => line.Contains("TranslationFailed", StringComparison.Ordinal)
+                && line.Contains("selection=2", StringComparison.Ordinal));
+            Assert.Equal(1, calls);
+
+            // 闸门已放开：下一次热键照常取词并再次调用面板回调。
+            await ui.Run(() => module.TranslateSelection());
+            await Task.Delay(400);
+            Assert.Equal(2, calls);
+            Assert.Equal(2, platform.Copies);
+        }
+        finally
+        {
+            Log.Detach();
+        }
+    }
+
+    [Fact]
+    public async Task Exclusion_and_elevation_gates_stay_on_the_ui_thread_and_never_capture()
+    {
+        var exclusions = new ExclusionPolicy([ExclusionRule.ForSourceApp("fixture")]);
+        var platform = new TimedPlatform(
+            modifierHold: TimeSpan.Zero,
+            answerAfter: TimeSpan.FromMilliseconds(15));
+        var notified = new List<(string Message, int Thread)>();
+        var calls = 0;
+        var module = Build(
+            platform,
+            (_, _, _) => Interlocked.Increment(ref calls),
+            (_, message) =>
+            {
+                lock (notified) { notified.Add((message, Environment.CurrentManagedThreadId)); }
+            },
+            exclusions: exclusions);
+
+        var elevatedPlatform = new TimedPlatform(
+            modifierHold: TimeSpan.Zero,
+            answerAfter: TimeSpan.FromMilliseconds(15));
+        var elevatedNotes = new List<(string Message, int Thread)>();
+        var elevatedModule = Build(
+            elevatedPlatform,
+            (_, _, _) => Interlocked.Increment(ref calls),
+            (_, message) =>
+            {
+                lock (elevatedNotes) { elevatedNotes.Add((message, Environment.CurrentManagedThreadId)); }
+            },
+            elevated: true);
+
+        int uiThread = 0;
+        await ui.Run(() =>
+        {
+            uiThread = Environment.CurrentManagedThreadId;
+            module.TranslateSelection();
+            module.TranslateSelection(); // 排除名单只在第一回提醒
+            elevatedModule.TranslateSelection();
+        });
+        await Task.Delay(150);
+
+        Assert.Equal(0, platform.Copies);
+        Assert.Equal(0, elevatedPlatform.Copies);
+        Assert.Equal(0, calls);
+        var excluded = Assert.Single(notified);
+        Assert.Equal(uiThread, excluded.Thread);
+        Assert.Contains("排除名单", excluded.Message);
+        var elevated = Assert.Single(elevatedNotes);
+        Assert.Equal(uiThread, elevated.Thread);
+        Assert.Contains("管理员身份运行", elevated.Message);
     }
 
     private sealed class CapturingLogSink : ILogSink
