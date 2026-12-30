@@ -25,6 +25,7 @@ internal partial class BarWindow
         {
             case PreviewCommand.Open when CardById(_previewPolicy.Card) is { } opening:
                 SetAsideIfPinned(opening);
+                EnsurePreviewThumbnail(opening);
                 EnsurePreview().ShowFor(opening, PlacementAnchor(AnchorFor(opening) ?? WindowRect()), slide: false,
                     band: ZBandPolicy.FollowsHost(Topmost));
                 RefreshEscapeHint();
@@ -32,6 +33,7 @@ internal partial class BarWindow
 
             case PreviewCommand.Retarget when CardById(_previewPolicy.Card) is { } moving:
                 SetAsideIfPinned(moving);
+                EnsurePreviewThumbnail(moving);
                 EnsurePreview().ShowFor(moving, PlacementAnchor(AnchorFor(moving) ?? WindowRect()), slide: true,
                     band: ZBandPolicy.FollowsHost(Topmost));
                 RefreshEscapeHint();
@@ -81,6 +83,20 @@ internal partial class BarWindow
         }
 
         return _preview;
+    }
+
+    /// <summary>
+    /// 10WH 懒解码：整页绑定不再解缩略图，卡片上屏时由 <c>RequestSharpImage</c> 补占位；预览
+    /// 可能指向一张尚未 realized（或刚被离屏回收）的图片卡（键盘选中、可见行判定），在
+    /// <c>PreviewWindow.Fill</c> 读取 <c>card.Thumbnail</c> 之前同步补上 240px 占位，免得
+    /// 打开瞬间空白等原图。原图由原有的 <c>LoadOriginalBehind</c> 照旧在后台升级。
+    /// </summary>
+    private void EnsurePreviewThumbnail(BarCard card)
+    {
+        if (card.Kind == EntryKind.Image && card.Thumbnail is null)
+        {
+            EnsureThumbnail(card);
+        }
     }
 
     private void OnPreviewPointerResting()
@@ -190,6 +206,7 @@ internal partial class BarWindow
         }
 
         SetAsideIfPinned(card);
+        EnsurePreviewThumbnail(card);
         var preview = EnsurePreview();
         preview.ShowFor(card, PlacementAnchor(AnchorFor(card) ?? WindowRect()), slide: false,
             band: ZBandPolicy.FollowsHost(Topmost));

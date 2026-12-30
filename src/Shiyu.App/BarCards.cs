@@ -13,19 +13,21 @@ internal partial class BarWindow
     // --- cards ----------------------------------------------------------------
 
     /// <summary>
-    /// Work a freshly built card is waiting on: its thumbnail bytes, and the
-    /// file preview's path. Drained into one background batch per append;
-    /// results land only while the generation they were captured in still
-    /// describes the list on screen.
+    /// Work a freshly built card is waiting on: the file preview's path. Image
+    /// thumbnails are no longer decoded for the whole page — a card decodes its
+    /// 240px placeholder only when realized (or previewed), see
+    /// <see cref="EnsureThumbnail"/>. Drained into one background batch per
+    /// append; results land only while the generation they were captured in
+    /// still describes the list on screen.
     /// </summary>
-    private readonly record struct CardBackfill(BarCard Card, byte[]? ThumbnailPng, string? PreviewPath);
+    private readonly record struct CardBackfill(BarCard Card, string? PreviewPath);
 
     private readonly List<CardBackfill> _pendingBackfills = [];
 
     /// <summary>Drops every in-flight card backfill: the list they described is gone.</summary>
     private readonly BackfillGate _cardBackfills = new();
 
-    private BarCard CardFor(Entry entry, IReadOnlyDictionary<long, EntryBlobs> blobs, HistoryQuery? query,
+    private BarCard CardFor(Entry entry, IReadOnlySet<long> thumbnailIds, HistoryQuery? query,
         FileStatusBatch paths)
     {
         // Existence and directory-ness come from the cache, never the disk
@@ -48,15 +50,9 @@ internal partial class BarWindow
             fileRows = rows;
         }
 
-        // The thumbnail and the file preview backfill from background decodes
-        // (O-36): the row is laid out with the template's colour-block
-        // placeholder the moment the data is read, and the pixels arrive when
-        // they arrive — the placeholder is the same element at the same size,
-        // so nothing shifts when the image lands.
-        var thumbnailPng = entry.Kind == EntryKind.Image
-            ? blobs.GetValueOrDefault(entry.Id)?.ThumbnailPng
-            : null;
-
+        // 图片缩略图不再在整页绑定时读取/解码（10WH 懒解码）：卡片只记下数据库里有没有这张
+        // 图的缩略图（一次轻量查询），上屏（容器 realized）或打开预览时才从数据库按 id 取字节
+        // 解 240px 占位并交给 RequestSharpImage 决定是否升级原图。文件预览仍走后台回填。
         var previewPath = entry.Kind == EntryKind.Files
             && FileEntries.PreviewImagePath(entry.Files) is { } candidate
             && !fileRows[0].Dead
@@ -115,7 +111,8 @@ internal partial class BarWindow
             Icon = _settings.ShowSourceIcons ? _icons.For(entry.SourceApp) : null,
             ShowIcon = _settings.ShowSourceIcons,
             Thumbnail = null,
-            StoredThumbnailPng = thumbnailPng,
+            HasStoredThumbnail = entry.Kind == EntryKind.Image && thumbnailIds.Contains(entry.Id),
+            StoredThumbnailPng = null,
             OriginalPath = entry.OriginalPath,
             HasOriginal = entry.Kind == EntryKind.Image
                 && entry.OriginalPath is { Length: > 0 }
@@ -148,9 +145,9 @@ internal partial class BarWindow
         card.ApplyProtection(_settings);
         ApplyFace(card, hovered: false);
 
-        if (thumbnailPng is { Length: > 0 } || previewPath is not null)
+        if (previewPath is not null)
         {
-            _pendingBackfills.Add(new CardBackfill(card, thumbnailPng, previewPath));
+            _pendingBackfills.Add(new CardBackfill(card, previewPath));
         }
 
         return card;
@@ -218,20 +215,27 @@ internal partial class BarWindow
     /// 卡片真正上屏时（容器拿到它）换上按屏幕像素解码的原图（用户实录 2026-10-14：窄条中的
     /// 图片显示模糊）。存下的缩略图只有 240 像素宽，铺满卡片要放大两倍多；原图还在（默认留
     /// 30 天）就按 <see cref="CardImageFit"/> 算出的宽度重解一次。只为上屏的卡做：列表是虚拟化
-    /// 的，滚不到的卡不花这份功夫。原图过了保留期的，照旧显示缩略图。
+    /// 的，滚不到的卡既不补缩略图也不解原图（10WH 懒解码）。原图过了保留期的，照旧显示缩略图。
     /// </summary>
     internal void RequestSharpImage(BarCard card)
     {
-        if (card.SharpRequested || card.Kind != EntryKind.Image)
+        if (card.Kind != EntryKind.Image)
         {
             return;
         }
 
-        // 滚回视口：离屏时释放过 sharp 位图的卡，先用存储的缩略图顶上（一次 240px 解码）。
-        // 原图还在就随后被 sharp 顶掉；原图已不在（保留期/被删）时这就是最终画面，不会空着。
-        if (card.NeedsThumbnailPlaceholder && DecodeStoredThumbnail(card) is { } placeholder)
+        // 懒补占位：整页绑定不再解缩略图，卡片第一次上屏（或离屏回收后回到视口）时同步从
+        // 数据库按 id 取字节解 240px 占位。原图还在就随后被 sharp 顶掉；原图已不在（保留期/
+        // 被删）时这就是最终画面，不会空着。即使 SharpRequested 已为真，只要 Thumbnail 空着
+        // 也补一次（队列中的 sharp 落地前先有占位）。
+        if (card.Thumbnail is null)
         {
-            card.RestoreThumbnail(placeholder);
+            EnsureThumbnail(card);
+        }
+
+        if (card.SharpRequested)
+        {
+            return;
         }
 
         if (card.OriginalPath is not { } path || !card.HasOriginal)
@@ -280,9 +284,63 @@ internal partial class BarWindow
             TaskScheduler.Default);
     }
 
-    /// <summary>存储的缩略图（240 像素宽）：解码结果是冻结的，后台线程与界面线程都可调用。</summary>
-    private static ImageSource? DecodeStoredThumbnail(BarCard card)
-        => AppIconCache.Decode(card.StoredThumbnailPng, 0);
+    /// <summary>
+    /// 懒补一张图片卡的 240px 缩略图占位（10WH）：只在卡片上屏（<c>PrepareTray → RequestSharpImage</c>）
+    /// 或打开预览时于 UI 线程调用。已有位图直接返回；数据库里没有缩略图返回 null。压缩字节按需从
+    /// 数据库按 id 取（一次主键查找），缓存到卡片上，sharp 落地或离屏回收时释放。
+    /// 「有存储缩略图」只是建卡时一次轻量查询的结论（不读字节），真正取不到或解不出时把它改回
+    /// false：这张卡上屏后不空等、回收时也不再为它保留位图。
+    /// </summary>
+    internal ImageSource? EnsureThumbnail(BarCard card)
+    {
+        if (card.Kind != EntryKind.Image)
+        {
+            return null;
+        }
+
+        if (card.Thumbnail is { } existing)
+        {
+            return existing;
+        }
+
+        if (!card.HasStoredThumbnail)
+        {
+            return null;
+        }
+
+        var png = card.StoredThumbnailPng
+            ??= _store.BlobsOf([card.Id]).GetValueOrDefault(card.Id)?.ThumbnailPng;
+        if (png is not { Length: > 0 })
+        {
+            card.HasStoredThumbnail = false;
+            return null;
+        }
+
+        var decoded = AppIconCache.Decode(png, 0);
+        if (decoded is null)
+        {
+            card.HasStoredThumbnail = false;
+            return null;
+        }
+
+        card.RestoreThumbnail(decoded);
+        return decoded;
+    }
+
+    /// <summary>
+    /// 存储的缩略图（240 像素宽）：解码结果是冻结的，后台线程与界面线程都可调用。sharp 失败
+    /// 兜底时卡片上的压缩字节缓存可能已在 sharp 落地时释放，这里按 id 再从数据库取一次。
+    /// </summary>
+    private ImageSource? DecodeStoredThumbnail(BarCard card)
+    {
+        var png = card.StoredThumbnailPng;
+        if (png is not { Length: > 0 } && card.HasStoredThumbnail)
+        {
+            png = _store.BlobsOf([card.Id]).GetValueOrDefault(card.Id)?.ThumbnailPng;
+        }
+
+        return AppIconCache.Decode(png, 0);
+    }
 
     // A copy arriving while the bar is on screen normally prepends one row.
     // Retain only the containers for proven matching IDs, never their models:
@@ -381,10 +439,9 @@ internal partial class BarWindow
 
     private void BindPage(IReadOnlyList<Entry> batch, bool newCopy = false)
     {
-        // The one payload read per page: only image cards want a thumbnail,
-        // so the batch asks for those ids alone rather than dragging payloads
-        // through the list query (O-22).
-        var blobs = _store.BlobsOf(
+        // 图片缩略图不在整页绑定时读取（10WH 懒解码）：这里只问一次「哪些图片 id 在数据库
+        // 里有缩略图」（主键 + 记录头长度，不读 blob 字节），卡片上屏时再按 id 取字节解码。
+        var thumbnailIds = _store.ThumbnailIds(
             [.. batch.Where(entry => entry.Kind == EntryKind.Image).Select(entry => entry.Id)]);
 
         // The store orders pinned first, so the partition is one pass: once
@@ -402,7 +459,7 @@ internal partial class BarWindow
                 pastPinned = true;
             }
 
-            var card = CardFor(entry, blobs, query, paths);
+            var card = CardFor(entry, thumbnailIds, query, paths);
             card.RowKeyText = BarKeys.RowKey(offset + i + 1);
             if (!newCopy) (pastPinned ? _cards : _pinned).Add(card);
             else if (!pastPinned) _pinned[i] = card;
@@ -416,10 +473,12 @@ internal partial class BarWindow
     }
 
     /// <summary>
-    /// Two background batches behind one paint: the decodes (thumbnails and
-    /// file previews, frozen on the pool thread and delivered through the
-    /// dispatcher) and the existence probes (paths the cache has no fresh
-    /// verdict for, recorded back into the cache and patched into the rows).
+    /// Background work behind one paint: the file preview decodes (frozen on
+    /// the pool thread and delivered through the dispatcher) and the existence
+    /// probes (paths the cache has no fresh verdict for, recorded back into the
+    /// cache and patched into the rows). Image thumbnails are not here any
+    /// more — they decode on the UI thread only when a card is realized (or
+    /// previewed), see <see cref="EnsureThumbnail"/>.
     ///
     /// Both carry the generation they were born in; a rebuild anywhere in
     /// between drops everything still in flight, so a recycled row can never
@@ -439,9 +498,6 @@ internal partial class BarWindow
                 foreach (var item in work)
                 {
                     if (!_cardBackfills.IsCurrent(generation)) return;
-                    // 缩略图按存下的尺寸解（0 = 不强改宽度）：再放大一道只会更糊；上屏后
-                    // RequestSharpImage 换上按屏幕像素解的原图。
-                    var thumbnail = AppIconCache.Decode(item.ThumbnailPng, 0);
                     var preview = item.PreviewPath is null
                         ? null
                         : DecodeToFit(item.PreviewPath, 0, 0, boxWidth, item.Card.ImageHeight, scale);
@@ -451,12 +507,6 @@ internal partial class BarWindow
                         if (!_cardBackfills.IsCurrent(generation))
                         {
                             return;
-                        }
-
-                        // 原图先到了（上屏得早、缩略图排得靠后）：不拿缩略图盖回去。
-                        if (thumbnail is not null && !item.Card.IsSharp)
-                        {
-                            item.Card.Thumbnail = thumbnail;
                         }
 
                         if (preview is not null)
