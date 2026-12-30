@@ -73,7 +73,7 @@ WPF 在 `MaxHeight` 截断前仍从头逐字符走完整篇的折行，所以布
   - 1 MB 时间断言：先暖窗再测 `TranslateAsync` 同步段 `< 500 ms`（修复前本机 1,090 ms；修复后约 5 ms）。阈值放宽到 500 ms 是为防慢 CI 抖动；核心防线是结构断言（显示长度有界 + 后端拿到全文）。
 - 既有 `LatencyProbes.cs:416`（`OriginalText.Text == selection`，短文本）未改，Debug 探针需全 PASS。
 - 结果：`dotnet build Shiyu.sln -c Release` 0 错误（1 条既有警告：`tests/Shiyu.Core.Tests/ImageEntryTests.cs:418` 的 `FailingPrepare.EncodeCalls` 未赋值，`origin/master` 上就存在，不在本 PR 写范围）；`dotnet test Shiyu.sln -c Release --no-build` 全绿：Core 2980、Windows 109、App 234 通过，0 失败 0 跳过；静态门禁 4 项全 clean（`no-silent-catch`、`no-hardcoded-tokens`、`no-release-probes`、`scan-release-overrides`）。
-- Debug 探针（`run-all.ps1 -SkipCoexistence -Strict -Name "panel,panel-templates,panel-dictionary,interactions,ui-layout,accessibility"`）：结果见 PR 描述（本文件随实现提交时探针尚在排队桌面锁）。
+- Debug 探针（`run-all.ps1 -SkipCoexistence -Strict -Name "panel,panel-templates,panel-dictionary,interactions,ui-layout,accessibility"`，`%TEMP%\10wh-probe.lock` 串行）：**PASS 276 / FAIL 0 / SKIP 0**（52 s，退出码 0）。其中 `panel`（窗口找到、无原始英文异常、7/7 按钮具名、InfoBar 可读、单线圆角）、`panel-templates`（含 `panel-word-chip`/`panel-word-rewrite-layout`/`panel-word-card-on-demand` 等 20 项）、`panel-dictionary`、`interactions`（34 项）、`ui-layout`（六窗口 × 5 字号浅/深 + 降级外壳等 180 项）、`accessibility`（60 项）全部 PASS；`LatencyProbes` 的短句 `OriginalText.Text == selection` 断言在 `panel` 探针内原样通过。
 
 ## 残余风险与取舍
 
