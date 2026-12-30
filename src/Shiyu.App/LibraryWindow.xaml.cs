@@ -37,6 +37,20 @@ public partial class LibraryWindow : Window
     /// <summary>§6.4 列表：双栏时列表列 400，详情拿走其余。</summary>
     private const double ListColumnWidth = 400;
 
+    /// <summary>
+    /// 行框宽（DIP）：<c>LibraryWindow.xaml</c> 里缩略图 <c>Border Width="64" Height="48"</c>。
+    /// 缩略图按行框在屏幕上的像素宽解码（<see cref="ThumbnailPixelWidth"/>），不再固定 240px：
+    /// 多出来的像素只占内存、不显示（docs/10wh/library-thumb-size.md）。
+    /// </summary>
+    private const double ThumbnailBoxWidth = 64;
+
+    /// <summary>
+    /// 行框的屏幕像素宽，向上取整：100%→64、125%→80、150%→96、200%→128。
+    /// 纯函数，显示缩放来自 <see cref="VisualTreeHelper.GetDpi"/>。
+    /// </summary>
+    internal static int ThumbnailPixelWidth(double dpiScale)
+        => Math.Max(1, (int)Math.Ceiling(ThumbnailBoxWidth * dpiScale));
+
     private readonly EntryStore _store;
     private readonly IHistoryClipboard? _clipboard;
     private readonly ImageArchive _images;
@@ -49,6 +63,16 @@ public partial class LibraryWindow : Window
     private readonly Func<AppSettings> _settings;
     private readonly ClipboardPipeline? _pipeline;
     private readonly FileExistenceCache _fileProbe;
+
+    /// <summary>
+    /// 当前行缩略图的解码宽（屏幕像素）。构造时先按系统 DPI 猜一个（此时窗口还没有
+    ///  PresentationSource，拿到的是系统 DPI）；<c>Loaded</c> 与 <c>OnDpiChanged</c> 用实际
+    ///  屏幕 DPI 校正，宽度变了且已有行时按新宽度重建列表（见 <see cref="UpdateThumbnailWidth"/>）。
+    /// </summary>
+    private int _thumbnailWidth = EntryItem.DefaultThumbnailWidth;
+
+    /// <summary>当前行缩略图解码宽（屏幕像素）；测试与探针用来核对 DPI 计算。</summary>
+    internal int ThumbnailWidth => _thumbnailWidth;
 
     // --- 筛选状态（token 的数据面）---------------------------------------------
     // 每项筛选各占一枚 token，Esc 按加入顺序从最新的弹起（§5.2）。
@@ -102,6 +126,7 @@ public partial class LibraryWindow : Window
         _settings = settings ?? (() => new AppSettings());
         _pipeline = pipeline;
         _fileProbe = fileProbe ?? new FileExistenceCache();
+        _thumbnailWidth = ThumbnailPixelWidth(VisualTreeHelper.GetDpi(this).DpiScaleX);
 
         // 票 19 spike 配方（ADR-0012 §7，与票 23 设置窗同款）：非分层窗口透出
         // DWM 材质的前提是重定向面底色透明。材质没被系统接受时（旧系统），
@@ -196,7 +221,42 @@ public partial class LibraryWindow : Window
         ApplyDetailLayout(ActualWidth >= DualPaneThreshold);
         RefreshAgentActions();
         Reload();
-        Loaded += (_, _) => EntryList.Focus();
+        Loaded += (_, _) =>
+        {
+            // 构造时窗口还没显示，GetDpi 可能只是主屏/系统 DPI；真正落到哪块屏以
+            // Loaded 为准。宽度一致时不重建（本机 150% 屏构造时已是 96，不会二次解码）。
+            UpdateThumbnailWidth(VisualTreeHelper.GetDpi(this).DpiScaleX);
+            EntryList.Focus();
+        };
+    }
+
+    /// <summary>
+    /// 窗口跨到另一块缩放不同的屏（PerMonitorV2）：换新宽度重解当前已载入的行。
+    /// 只重建行模型，选中尽量保留；没有行时什么都不用做。
+    /// </summary>
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        UpdateThumbnailWidth(newDpi.DpiScaleX);
+    }
+
+    /// <summary>
+    /// 把缩略图解码宽校到给定缩放；宽度变了且已有行就重建（<see cref="OnDpiChanged"/> 与
+    /// <c>Loaded</c> 都走这里）。测试直接调用它验证跨屏重建。
+    /// </summary>
+    internal void UpdateThumbnailWidth(double dpiScale)
+    {
+        var width = ThumbnailPixelWidth(dpiScale);
+        if (width == _thumbnailWidth)
+        {
+            return;
+        }
+
+        _thumbnailWidth = width;
+        if (_items.Count > 0)
+        {
+            RebuildPreservingSelection();
+        }
     }
 
     /// <summary>
@@ -266,6 +326,10 @@ public partial class LibraryWindow : Window
     /// 图标那一格当场收起或回来。
     /// </summary>
     public void ApplySourceIcons()
+        => RebuildPreservingSelection();
+
+    /// <summary>按当前筛选重读首屏并重建行，尽量保住已选中的条目（顺序也保住）。</summary>
+    private void RebuildPreservingSelection()
     {
         var chosen = EntryList.SelectedItems.OfType<EntryItem>().Select(item => item.Id).ToHashSet();
         _holdSelectionOrder = true;
@@ -324,9 +388,11 @@ public partial class LibraryWindow : Window
         // 「来源图标」（用户需求 2026-10-14）每页现读：设置改了，下一次重载就照新的来。
         var showIcons = _settings().ShowSourceIcons;
         var query = HistoryQuery.Parse(_browser.Query);
+        var thumbnailWidth = _thumbnailWidth;
         foreach (var entry in batch)
         {
-            _items.Add(EntryItem.From(entry, blobs.GetValueOrDefault(entry.Id), _icons.For, showIcons, query, _fileProbe));
+            _items.Add(EntryItem.From(entry, blobs.GetValueOrDefault(entry.Id), _icons.For, showIcons, query,
+                _fileProbe, thumbnailWidth: thumbnailWidth));
         }
     }
 
@@ -1333,6 +1399,12 @@ internal sealed record EntryItem(
     EntryKind Kind = EntryKind.Text,
     long? TranslatedFrom = null)
 {
+    /// <summary>
+    /// 旧行为固定 240px 的解码宽，作为 <see cref="From"/> 的默认参数，保持其它调用点
+    /// （探针 <c>BarProbes</c> 等）与既有断言不变；管理窗列表按行框屏幕宽传入。
+    /// </summary>
+    internal const int DefaultThumbnailWidth = 240;
+
     public bool Favorite { get; init; }
     public ExpressionInfo? Expression { get; init; }
 
@@ -1369,7 +1441,7 @@ internal sealed record EntryItem(
 
     public static EntryItem From(
         Entry entry, EntryBlobs? payload, Func<string?, ImageSource?> iconOf, bool showIcon, HistoryQuery? query,
-        FileExistenceCache? fileProbe = null)
+        FileExistenceCache? fileProbe = null, int thumbnailWidth = DefaultThumbnailWidth)
     {
         var source = string.IsNullOrEmpty(entry.SourceApp) ? "未知来源" : entry.SourceApp;
 
@@ -1393,7 +1465,10 @@ internal sealed record EntryItem(
             entry.SourceApp,
             ListPreview.History(entry.Text),
             $"{when}  ·  {source}  ·  {tail}",
-            AppIconCache.Decode(payload?.ThumbnailPng, pixelWidth: 240),
+            // 解码宽默认 240 兼容其它调用点/探针（BarProbes.cs:183,186）；管理窗列表按
+            // 行框屏幕宽传入（150% 屏 96、200% 屏 128）。Thumbnail is not null 语义不变：
+            // 行高 56/72、CopySelection、ThumbnailVisibility、详情与探针仍靠它判断图片行。
+            AppIconCache.Decode(payload?.ThumbnailPng, pixelWidth: thumbnailWidth),
             showIcon ? iconOf(entry.SourceApp) : null,
             entry.OriginalPath,
             entry.IsPinned,
