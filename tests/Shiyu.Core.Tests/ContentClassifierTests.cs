@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Text.RegularExpressions;
 using Shiyu.Core;
 using Shiyu.Core.Tests.Fakes;
 
@@ -79,6 +81,117 @@ public class ContentClassifierTests
     [InlineData("这是一段中文", false)]
     public void The_badge_appears_only_for_text_worth_translating(string text, bool expected)
         => Assert.Equal(expected, ContentClassifier.DeservesBadge(text));
+}
+
+/// <summary>
+/// 10WH：<c>CodeSignal</c> 改用 <see cref="System.Text.RegularExpressions.RegexOptions.NonBacktracking"/>
+/// 后，匹配结果必须与原回溯引擎完全一致，且超长的无空白词串/长文不再拖住 UI 线程。
+/// 旧模式在 64–128 KB 的单 token 上约 1–6 s（Release 实测），新实现约 0.1–1 ms。
+/// </summary>
+public class CodeSignalNonBacktrackingTests
+{
+    /// <summary>
+    /// 边界样例：词首/词尾、运算符、标签、调用、Unicode 字母与分隔符，以及大小写。
+    /// 结论取自旧回溯正则，测试同时对照新旧两套引擎。
+    /// </summary>
+    public static TheoryData<string> BoundarySamples => new()
+    {
+        "return", "return;", "return the book to the library", "returning the book", "xreturn", "returnx",
+        "_return", "return_", "RETURN", "Return", "return\n", "re turn",
+        "function", "function call", "functional programming", "def main():", "define",
+        "class", "classic", "import", "important", "public", "publicly", "void", "avoid", "const", "constant",
+        "a => b", "a -> b", "std::vector", "a == b", "a != b", "a && b", "a || b", "a += b", "= >", "!=",
+        "</div>", "</d>", "</>", "</ >", "<//>", "</a_b>", "</a b>", "</div >", "<div>", "</é>", "</中>", "</1>",
+        "foo()", "foo ()", "foo( )", "foo()x", "_foo()", "1foo()", "foo(", "foo)", "()", "a()()", "é()", "中()",
+        "returné", "éreturné", "é return é", "return\u0301", "return中", "中return", "return\u0E01", "\u0E01return\u0E01",
+        "please return the book", "This is a function of time.", "The class starts at noon.",
+        "import the data", "public transport is late", "avoid the void", "constant change",
+        "Let us define the terms.", "The important thing is to return it.",
+        "hello@example.com", "The quick brown fox jumps over the lazy dog.",
+    };
+
+    [Theory]
+    [MemberData(nameof(BoundarySamples))]
+    public void NonBacktracking_matches_the_same_strings_as_the_backtracking_engine(string text)
+    {
+        var backtracking = new Regex(ContentClassifier.CodeSignalPattern);
+        Assert.Equal(backtracking.IsMatch(text), ContentClassifier.CodeSignal.IsMatch(text));
+    }
+
+    [Fact]
+    public void NonBacktracking_and_backtracking_agree_on_a_deterministic_fuzz_set()
+    {
+        var backtracking = new Regex(ContentClassifier.CodeSignalPattern);
+        const string alphabet = "abcdeefilmnoprstuvwxyz0123456789_<>/=:-!&|+() \n\t\u0301é中\u0E01\u00A0";
+        var random = new Random(20261230);
+        for (var i = 0; i < 4000; i++)
+        {
+            var length = random.Next(0, 40);
+            var chars = new char[length];
+            for (var j = 0; j < length; j++)
+            {
+                chars[j] = alphabet[random.Next(alphabet.Length)];
+            }
+
+            var text = new string(chars);
+            Assert.Equal(backtracking.IsMatch(text), ContentClassifier.CodeSignal.IsMatch(text));
+        }
+    }
+
+    [Fact]
+    public void An_unbroken_word_run_is_classified_in_linear_time()
+    {
+        // 无空白的长词串（单个巨型 token，或泰语/老挝语等无词间空格的文字）
+        // 是旧 `\w+\(\)` 交替的回溯最坏情形：64 KB 在旧实现上约 1.2 s，
+        // 128 KB 约 6 s（平方增长）。NonBacktracking 下约为毫秒级。
+        var token = new string('a', 64 * 1024);
+        var stopwatch = Stopwatch.StartNew();
+        var kind = ContentClassifier.Classify(token);
+        stopwatch.Stop();
+
+        Assert.Equal(ContentKind.NaturalLanguage, kind);
+        Assert.True(
+            stopwatch.ElapsedMilliseconds < 500,
+            $"classifying a 64 KB unbroken word run took {stopwatch.ElapsedMilliseconds} ms");
+    }
+
+    [Fact]
+    public void A_wordless_script_is_classified_in_linear_time()
+    {
+        // 泰文字母是 Unicode 字母、不是汉字/假名/谚文，会一路走到 CodeSignal。
+        // 32 KB 在旧实现上约 1.05 s，NonBacktracking 下不到 1 ms。
+        var thai = new string('\u0E01', 32 * 1024);
+        var stopwatch = Stopwatch.StartNew();
+        var kind = ContentClassifier.Classify(thai);
+        stopwatch.Stop();
+
+        Assert.Equal(ContentKind.NaturalLanguage, kind);
+        Assert.True(
+            stopwatch.ElapsedMilliseconds < 500,
+            $"classifying a 32 KB wordless script took {stopwatch.ElapsedMilliseconds} ms");
+    }
+
+    [Fact]
+    public void Large_prose_stays_natural_language_and_finishes_within_budget()
+    {
+        // 1 MB 普通拉丁文：旧实现约 420 ms（5 MB 约 2.1 s），新实现约 7 ms。
+        // 上界故意放得很宽（CI 抖动），只为拦住退回回溯引擎量级的回归。
+        var builder = new System.Text.StringBuilder(1024 * 1024 + 256);
+        while (builder.Length < 1024 * 1024)
+        {
+            builder.Append("The quick brown fox jumps over the lazy dog near the river bank. ");
+        }
+
+        var text = builder.ToString(0, 1024 * 1024);
+        var stopwatch = Stopwatch.StartNew();
+        var kind = ContentClassifier.Classify(text);
+        stopwatch.Stop();
+
+        Assert.Equal(ContentKind.NaturalLanguage, kind);
+        Assert.True(
+            stopwatch.ElapsedMilliseconds < 1500,
+            $"classifying 1 MB of prose took {stopwatch.ElapsedMilliseconds} ms");
+    }
 }
 
 public class BadgeDoesNotAffectRecordingTests
