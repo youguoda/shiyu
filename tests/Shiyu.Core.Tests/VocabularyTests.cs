@@ -172,7 +172,9 @@ public class VocabularyTests
         {
             raw.Open();
             using var command = raw.CreateCommand();
-            command.CommandText = "ALTER TABLE translation_log DROP COLUMN vocabulary; PRAGMA user_version = 15;";
+            // A pre-v16 library has neither the column nor the 10WH vocabulary index;
+            // drop the index first (SQLite refuses to drop a column an index refers to).
+            command.CommandText = "DROP INDEX IF EXISTS idx_translation_log_vocab; ALTER TABLE translation_log DROP COLUMN vocabulary; PRAGMA user_version = 15;";
             command.ExecuteNonQuery();
         }
 

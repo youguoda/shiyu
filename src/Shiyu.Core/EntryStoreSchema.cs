@@ -281,6 +281,66 @@ public sealed partial class EntryStore
         // readable library it exists by this point.
         Execute("CREATE INDEX IF NOT EXISTS idx_translation_log_recent ON translation_log (created_at DESC, id DESC);");
 
+        // 10WH 筛选/查词索引（见 docs/10wh/filter-indexes.md）：都是纯增量、幂等、不抬 SchemaVersion 的索引，
+        // 在 Migrate() 末尾无条件建，所以 v1–v18 的旧库、被 0.18.6 标成 18 的库和全新库都会补建；已建过的库
+        // 再开是 no-op（UpgradeFixtureTests 的二次启动断言 schema_version 不变）。列顺序让 WHERE 前缀列在前、
+        // Find/CountMatching 的 ORDER BY pinned DESC, created_at DESC, id DESC 在后，计划器可顺序取前 N 行。
+
+        // 窄条/历史「只看收藏」：favorite 没有索引时 Find(Favorite=true) 要把 idx_entries_order 全扫一遍
+        // （100k 条 27 ms），CountMatching(Favorite=true) 全表 COUNT（12 ms）。部分索引只装收藏行，
+        // WHERE favorite = 1 与 BuildFilterConditions 里的条件逐字一致，计划器能证明蕴含。
+        Execute("""
+            CREATE INDEX IF NOT EXISTS idx_entries_favorite
+            ON entries (pinned DESC, created_at DESC, id DESC)
+            WHERE favorite = 1;
+            """);
+
+        // 子类型筛选（链接/邮箱/颜色/路径）：以前同样全扫 idx_entries_order（Find 28 ms、Count 12–15 ms）。
+        // 前缀 sub_type 定位，后续三列直接按列表顺序排；路径筛选的 IN ('LocalPath','UncPath') 会在命中
+        // 行上再用 TEMP B-TREE 合并（命中集大时只排这一小撮，见报告）。
+        Execute("""
+            CREATE INDEX IF NOT EXISTS idx_entries_subtype
+            ON entries (sub_type, pinned DESC, created_at DESC, id DESC);
+            """);
+
+        // 类型筛选（文本/图片/文件）：Find(Kind) 之前靠 idx_entries_order 扫到够数为好，但 CountMatching(Kind)
+        // 每次筛选/重载都全表 COUNT（11–12 ms）；文件筛选无命中时 Find 还要扫完整表（27 ms）。前缀 kind
+        // 既让 Count 走覆盖索引（图片 0.2 ms、文件 0.006 ms、文本 1.5 ms），也让 Find 直接按序取前 N 行。
+        // 另：ImagesCreatedBetween/ImagesAwaitingText/ImagesWithOriginalsBefore 也因前缀 kind 受益（见报告）。
+        Execute("""
+            CREATE INDEX IF NOT EXISTS idx_entries_kind
+            ON entries (kind, pinned DESC, created_at DESC, id DESC);
+            """);
+
+        // 图片维护扫描（ImagesCreatedBetween / ImagesAwaitingText / ImagesWithOriginalsBefore）按 kind=1
+        // 加时间范围或按时间取最新 N 条：只有 idx_entries_kind（中间夹着 pinned）时计划器会选它再做
+        // 全量排序——100k 库里取 200 张待认图从 0.35 ms 变成 11.6 ms，保留清扫按批取 200 张从 0.36 ms
+        // 变成 20 ms。补一条 (kind, created_at DESC, id DESC)：图片范围与待认图走创建时间索引、不再排序；
+        // 同时 TranslationHistory/ExpressionBook 的 kind = 0 文本查找也不再排序（命中 20 ms → 0.02 ms）。
+        Execute("""
+            CREATE INDEX IF NOT EXISTS idx_entries_kind_created
+            ON entries (kind, created_at DESC, id DESC);
+            """);
+
+        // 翻译记录：LatestTranslationId(original)（词典卡点星/收词）按 original 等值 + 时间/编号倒序取第一条，
+        // 没有索引时全表扫 + 排序（100k 行 22 ms）。原表只有单列 created_at 索引。
+        Execute("""
+            CREATE INDEX IF NOT EXISTS idx_translation_log_original
+            ON translation_log (original, created_at DESC, id DESC);
+            """);
+
+        // 生词本相关查询（InVocabulary 每次开单词卡、RemoveFromVocabulary 取消星标、CountTranslationLog/
+        // TranslationLog(vocabularyOnly)、PlanLogExport(vocabularyOnly)）都只关心 vocabulary IS NOT NULL 的行。
+        // 用只覆盖非空行的部分索引（按列表顺序排）：不引入表达式索引/生成列，也不改 JSON 解析语义
+        // （json_extract 对 JSON5/坏 JSON 的行为保持原样）；计划器对 vocabulary IS NOT NULL 直接走这个
+        // 小索引（100k 行里 200 行生词），Count 0.01 ms、InVocabulary/RemoveFromVocabulary 0.1 ms 级。
+        // 注意：靠 vocabulary 列存在的迁移（from < 16）在本行之前跑完；旧库（v15）会先补列再建此索引。
+        Execute("""
+            CREATE INDEX IF NOT EXISTS idx_translation_log_vocab
+            ON translation_log (created_at DESC, id DESC)
+            WHERE vocabulary IS NOT NULL;
+            """);
+
         if (from != SchemaVersion)
         {
             Execute($"PRAGMA user_version = {SchemaVersion};");

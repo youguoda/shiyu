@@ -18,7 +18,7 @@ public sealed partial class EntryStore
             {
                 command.CommandText = """
                     SELECT id, source_app FROM entries
-                    WHERE kind = 0 AND translated_from IS NULL AND expression_original IS NULL AND text = $original
+                    WHERE +kind = 0 AND translated_from IS NULL AND expression_original IS NULL AND text = $original
                     ORDER BY created_at DESC, id DESC LIMIT 1;
                     """;
                 command.Parameters.AddWithValue("$original", original);
