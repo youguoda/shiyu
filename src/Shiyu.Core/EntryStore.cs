@@ -1,4 +1,4 @@
-﻿using Microsoft.Data.Sqlite;
+using Microsoft.Data.Sqlite;
 
 namespace Shiyu.Core;
 
@@ -753,9 +753,24 @@ public sealed partial class EntryStore : IDisposable
                 var match = TextContains(term, command, i);
                 var field = $"$field{i}";
                 command.Parameters.AddWithValue(field, $"%{EscapeForLike(term)}%");
-                // 只输入一个字母时，不让常见应用名淹没正文（例如 e 匹配 explorer）。
-                var source = term.Length > 1 ? $" OR source_app LIKE {field} ESCAPE '\\'" : "";
-                conditions.Add($"({match} OR {ExpressionContains(field)} OR note LIKE {field} ESCAPE '\\'{source})");
+                // 3+ 码点走索引分支（10WH 字段搜索）：note 走 entries_field_fts，source_app 走
+                // 名表 + idx_entries_source_app。其余分支仍用 LIKE，语义与旧版逐条一致；2 码点及以下
+                // 保留原来的 LIKE 路径（单字符 source_app 不参与，避免 e 匹配 explorer）。
+                if (term.EnumerateRunes().Take(3).Count() == 3)
+                {
+                    var fts = $"$fts{i}";
+                    command.Parameters.AddWithValue(fts, "\"" + term.Replace("\"", "\"\"") + "\"");
+                    var source = term.Length > 1
+                        ? $" OR source_app IN (SELECT name FROM entry_source_names WHERE name LIKE {field} ESCAPE '\\')"
+                        : "";
+                    conditions.Add($"({match} OR id IN (SELECT rowid FROM entries_field_fts WHERE entries_field_fts MATCH {fts}) OR {ExpressionContains(field)}{source})");
+                }
+                else
+                {
+                    // 只输入一个字母时，不让常见应用名淹没正文（例如 e 匹配 explorer）。
+                    var source = term.Length > 1 ? $" OR source_app LIKE {field} ESCAPE '\\'" : "";
+                    conditions.Add($"({match} OR {ExpressionContains(field)} OR note LIKE {field} ESCAPE '\\'{source})");
+                }
             }
         }
 
